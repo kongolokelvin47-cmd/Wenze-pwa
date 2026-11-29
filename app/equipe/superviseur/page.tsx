@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback } from "react";
+import React, { useEffect, useState, useCallback } from "react";
 import Link from "next/link";
 import { createClient } from "@supabase/supabase-js";
 import {
@@ -45,6 +45,40 @@ function lireConfigPublique(): Record<string, any> {
   }
 }
 
+function pousserJournalActiviteSup(message: string) {
+  try {
+    if (typeof window === "undefined") return;
+    const raw = localStorage.getItem("wenze_journal_activite");
+    const parsed = raw ? JSON.parse(raw) : [];
+    const prev = Array.isArray(parsed) ? parsed : [];
+    const last = prev[0];
+    if (
+      !last ||
+      last.message !== message ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      const entry = {
+        id: "act_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role: "superviseur",
+        type: "superviseur",
+        message,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prev].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
+  } catch {}
+}
+
 function tracerSuperviseurJournal(
   action: "SUP_CONNEXION" | "SUP_DECONNEXION",
   acteurWa: string,
@@ -64,6 +98,26 @@ function tracerSuperviseurJournal(
     });
     localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
   } catch {}
+
+  pousserJournalActiviteSup(
+    action === "SUP_CONNEXION"
+      ? `Superviseur • Connexion (${detail || acteurWa})`
+      : `Superviseur • Déconnexion (${detail || acteurWa})`
+  );
+
+  if (supabase) {
+    void supabase
+      .from("wenze_journal")
+      .insert({
+        acteur: acteurWa || "SUPERVISEUR",
+        acteur_role: "SUPERVISEUR",
+        action,
+        cible_type: "SESSION_SUPERVISEUR",
+        cible_id: detail || acteurWa || "SUP",
+        apres: { detail: detail || "" },
+      })
+      .then(() => {});
+  }
 }
 
 export default function Superviseur() {
@@ -76,16 +130,21 @@ export default function Superviseur() {
   const [loading, setLoading] = useState(false);
   const [ambassadeurs, setAmbassadeurs] = useState<any[]>([]);
   const [boutiques, setBoutiques] = useState<any[]>([]);
-  const [onglet, setOnglet] = useState<"ACCUEIL" | "AMBASSADEURS" | "BOUTIQUES">(
-    "ACCUEIL"
-  );
+  const [onglet, setOnglet] = useState<
+    "ACCUEIL" | "AMBASSADEURS" | "BOUTIQUES"
+  >("ACCUEIL");
   const [toast, setToast] = useState("");
   const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
+  const [tauxActif, setTauxActif] = useState<number>(Number(TAUX_CDF) || 2300);
+  const [latenceMs, setLatenceMs] = useState<number | null>(null);
+  const [derniereSync, setDerniereSync] = useState<string>("");
 
-  const showToast = (m: string) => {
+  const showToast = useCallback((m: string) => {
     setToast(m);
-    setTimeout(() => setToast(""), 3500);
-  };
+    setTimeout(() => {
+      setToast((prev) => (prev === m ? "" : prev));
+    }, 3500);
+  }, []);
 
   const initiales = (n: string) =>
     n
@@ -98,8 +157,44 @@ export default function Superviseur() {
           .toUpperCase()
       : "SU";
 
+  const synchroniserConfig = useCallback(async () => {
+    const localeCfg = lireConfigPublique();
+    setCfgPublique(localeCfg);
+    if (Number(localeCfg?.taux_cdf) > 0) {
+      setTauxActif(Number(localeCfg.taux_cdf));
+    }
+
+    if (!supabase) return;
+    try {
+      const { data } = await supabase
+        .from("config_publique")
+        .select("*")
+        .eq("id", 1)
+        .maybeSingle();
+      if (data) {
+        setCfgPublique((prev) => ({ ...prev, ...data }));
+        if (Number(data.taux_cdf) > 0) {
+          setTauxActif(Number(data.taux_cdf));
+        }
+        try {
+          localStorage.setItem(
+            "wenze_config_publique",
+            JSON.stringify({ ...localeCfg, ...data })
+          );
+        } catch {}
+      }
+    } catch {}
+  }, []);
+
   const chargerDonneesZone = useCallback(async (moiData: any) => {
-    if (!supabase || !moiData) return;
+    if (!moiData) return;
+    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+
+    if (!supabase) {
+      setDerniereSync(new Date().toLocaleTimeString("fr-FR"));
+      return;
+    }
+
     try {
       const { data: amb } = await supabase
         .from("membres")
@@ -108,56 +203,93 @@ export default function Superviseur() {
         )
         .eq("chef_code", moiData.codePro)
         .eq("role", "AMBASSADEUR");
+
       if (Array.isArray(amb)) {
         setAmbassadeurs(amb.slice(0, PLAFOND_ACTIVES));
       }
 
-      let qBoutiques = supabase
+      const { data: bout } = await supabase
         .from("boutiques")
         .select(
           "id, nom, proprietaire, telephone, province, commune, village, statut, abonnement, code_amb"
         )
-        .eq("commune", moiData.commune);
-
-      if (moiData.province) {
-        qBoutiques = qBoutiques.eq("province", moiData.province);
-      }
-
-      const { data: bout } = await qBoutiques
+        .eq("commune", moiData.commune)
         .order("created_at", { ascending: false })
-        .limit(PLAFOND_ACTIVES);
+        .limit(PLAFOND_ACTIVES * 2);
 
       if (Array.isArray(bout)) {
-        setBoutiques(bout.slice(0, PLAFOND_ACTIVES));
+        const zoneBout = moiData.province
+          ? bout.filter(
+              (b: any) =>
+                !b?.province ||
+                String(b.province).toLowerCase() ===
+                  String(moiData.province).toLowerCase()
+            )
+          : bout;
+        setBoutiques(zoneBout.slice(0, PLAFOND_ACTIVES));
       }
+
+      const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+      setLatenceMs(Math.max(1, Math.round(t1 - t0)));
+      setDerniereSync(new Date().toLocaleTimeString("fr-FR"));
     } catch {}
   }, []);
 
   useEffect(() => {
-    if (typeof window !== "undefined") {
-      setCfgPublique(lireConfigPublique());
-    }
+    void synchroniserConfig();
 
     const s: any = verifierSession();
-    if (s && s.role === "SUPERVISEUR" && s.data) {
-      const moiData = s.data;
+    let moiData = s && s.role === "SUPERVISEUR" && s.data ? s.data : null;
+
+    if (!moiData && typeof window !== "undefined") {
+      try {
+        const rawMembre = localStorage.getItem("wenze_membre");
+        const parsedMembre = rawMembre ? JSON.parse(rawMembre) : null;
+        if (parsedMembre?.role === "SUPERVISEUR") {
+          moiData = parsedMembre;
+        }
+      } catch {}
+    }
+
+    if (moiData) {
       setMoi(moiData);
       setCharge(false);
-      chargerDonneesZone(moiData);
+      void chargerDonneesZone(moiData);
 
-      if (!supabase) return;
+      const onSyncLocal = () => {
+        const localeCfg = lireConfigPublique();
+        setCfgPublique(localeCfg);
+        if (Number(localeCfg?.taux_cdf) > 0) {
+          setTauxActif(Number(localeCfg.taux_cdf));
+        }
+        void chargerDonneesZone(moiData);
+      };
+
+      window.addEventListener("storage", onSyncLocal);
+      window.addEventListener("wenze-update", onSyncLocal);
+      window.addEventListener("wenze_annonces_updated", onSyncLocal);
+      window.addEventListener("wenze_abonnements_updated", onSyncLocal);
+
+      if (!supabase) {
+        return () => {
+          window.removeEventListener("storage", onSyncLocal);
+          window.removeEventListener("wenze-update", onSyncLocal);
+          window.removeEventListener("wenze_annonces_updated", onSyncLocal);
+          window.removeEventListener("wenze_abonnements_updated", onSyncLocal);
+        };
+      }
 
       const ch = supabase
         .channel("sup-" + moiData.id)
         .on(
           "postgres_changes",
           { event: "*", schema: "public", table: "membres" },
-          () => chargerDonneesZone(moiData)
+          () => void chargerDonneesZone(moiData)
         )
         .on(
           "postgres_changes",
           { event: "*", schema: "public", table: "boutiques" },
-          () => chargerDonneesZone(moiData)
+          () => void chargerDonneesZone(moiData)
         )
         .subscribe();
 
@@ -172,16 +304,21 @@ export default function Superviseur() {
       return () => {
         supabase.removeChannel(ch);
         clearInterval(timer);
+        window.removeEventListener("storage", onSyncLocal);
+        window.removeEventListener("wenze-update", onSyncLocal);
+        window.removeEventListener("wenze_annonces_updated", onSyncLocal);
+        window.removeEventListener("wenze_abonnements_updated", onSyncLocal);
       };
     }
 
     setCharge(false);
-  }, [chargerDonneesZone]);
+  }, [chargerDonneesZone, synchroniserConfig, showToast]);
 
   const connecter = async () => {
     const telClean = tel.trim();
+    const normTel = cle9(telClean);
     const codeClean = code.trim().toUpperCase();
-    if (!telClean || !codeClean) {
+    if (!normTel || !codeClean) {
       setMsg("Veuillez saisir votre téléphone et votre code Superviseur.");
       return;
     }
@@ -194,21 +331,26 @@ export default function Superviseur() {
     setMsg("Vérification en cours...");
 
     try {
-      const { data, error } = await supabase
+      const { data: rows, error } = await supabase
         .from("membres")
         .select("*")
-        .eq("telephone", telClean)
         .eq("code_pro", codeClean)
         .eq("role", "SUPERVISEUR")
-        .single();
+        .limit(5);
+
+      const data = Array.isArray(rows)
+        ? rows.find(
+            (m: any) => cle9(m?.telephone || m?.whatsapp || "") === normTel
+          )
+        : null;
 
       if (error || !data) {
         setMsg("Identifiants Superviseur invalides.");
         setLoading(false);
         return;
       }
-      if (data.statut !== "ACTIF") {
-        setMsg("Compte Superviseur en attente de validation.");
+      if (String(data.statut || "").toUpperCase() !== "ACTIF") {
+        setMsg("Compte Superviseur inactif ou en attente de validation.");
         setLoading(false);
         return;
       }
@@ -226,9 +368,16 @@ export default function Superviseur() {
       };
 
       demarrerSession("SUPERVISEUR", membrePropre);
+      try {
+        if (typeof window !== "undefined") {
+          localStorage.setItem("wenze_membre", JSON.stringify(membrePropre));
+          localStorage.setItem("wenze_role", "SUPERVISEUR");
+        }
+      } catch {}
+
       tracerSuperviseurJournal(
         "SUP_CONNEXION",
-        cle9(membrePropre.telephone || ""),
+        normTel,
         membrePropre.codePro
       );
       setMoi(membrePropre);
@@ -248,8 +397,21 @@ export default function Superviseur() {
       moi?.codePro || ""
     );
     quitterSession();
+    try {
+      if (typeof window !== "undefined") {
+        localStorage.removeItem("wenze_membre");
+        if (localStorage.getItem("wenze_role") === "SUPERVISEUR") {
+          localStorage.removeItem("wenze_role");
+        }
+      }
+    } catch {}
     setMoi(null);
   };
+
+  const minCdfLabel =
+    Number(tauxActif) > 0 && Number(tauxActif) !== Number(TAUX_CDF)
+      ? `${(Math.round(Number(tauxActif) / 100) * 100).toLocaleString("fr-FR")} FC`
+      : toCDFString(1);
 
   if (!moi && !charge) {
     return (
@@ -257,7 +419,8 @@ export default function Superviseur() {
         <div className="bg-[#1A3A2F] text-white px-5 pt-10 pb-6 rounded-b-[28px]">
           <div className="flex items-center justify-between gap-2">
             <Link href="/" className="text-[18px] font-black">
-              WENZE WENZE<span className="text-[#FFD166]">.</span>
+              {cfgPublique?.title || "WENZE WENZE"}
+              <span className="text-[#FFD166]">.</span>
             </Link>
             <span className="text-[11px] bg-white/15 px-3 py-1 rounded-full">
               ESPACE SUPERVISEUR
@@ -267,13 +430,19 @@ export default function Superviseur() {
             {cfgPublique?.titreSuperviseur || "Connexion Superviseur"}
           </h1>
           <p className="text-[12px] opacity-75 mt-1">
-            0 % commission • Taux {TAUX_CDF} CDF/$ • Max {PLAFOND_ACTIVES}{" "}
-            actives
+            0 % commission • Taux {tauxActif.toLocaleString("fr-FR")} CDF/$ •
+            Max {PLAFOND_ACTIVES} actives
           </p>
         </div>
 
         <div className="px-4 mt-4 space-y-3">
-          <div className="bg-white border rounded-2xl p-4">
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void connecter();
+            }}
+            className="bg-white border rounded-2xl p-4"
+          >
             <label className="text-[11px] font-black block">
               NUMÉRO DE TÉLÉPHONE
             </label>
@@ -306,8 +475,7 @@ export default function Superviseur() {
             </div>
 
             <button
-              type="button"
-              onClick={connecter}
+              type="submit"
               disabled={loading}
               className="w-full bg-[#1A3A2F] text-white py-4 rounded-full font-black text-[13px] mt-4 disabled:opacity-50"
             >
@@ -319,12 +487,15 @@ export default function Superviseur() {
             {msg ? (
               <p className="text-[12px] font-bold text-center mt-3">{msg}</p>
             ) : null}
-          </div>
+          </form>
 
           <div className="bg-white border rounded-2xl p-3 text-[10px] text-gray-600 leading-relaxed">
-            Freemium : <b>{MAX_FREE_IMAGES} images max / {FREE_DAYS} jours</b>{" "}
-            puis <b>is_visible = false</b> • Minimum {usd(1)} (
-            {toCDFString(1)}) • 0 % commission.
+            Freemium :{" "}
+            <b>
+              {MAX_FREE_IMAGES} images max / {FREE_DAYS} jours
+            </b>{" "}
+            puis <b>is_visible = false</b> • Minimum {usd(1)} ({minCdfLabel}) •
+            0 % commission.
           </div>
         </div>
       </div>
@@ -355,17 +526,29 @@ export default function Superviseur() {
           <p className="text-[11px] opacity-75">
             WENZE WENZE • BUREAU SUPERVISEUR
           </p>
-          <button
-            type="button"
-            onClick={handleQuitter}
-            className="bg-white/15 px-3 py-1 rounded-full text-[11px] font-bold"
-          >
-            ↩ Quitter
-          </button>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => void chargerDonneesZone(moi)}
+              className="bg-white/15 px-2.5 py-1 rounded-full text-[11px] font-bold"
+              title="Synchroniser la zone"
+            >
+              🔄 {latenceMs !== null ? `${latenceMs}ms` : ""}
+            </button>
+            <button
+              type="button"
+              onClick={handleQuitter}
+              className="bg-white/15 px-3 py-1 rounded-full text-[11px] font-bold"
+            >
+              ↩ Quitter
+            </button>
+          </div>
         </div>
 
         <p className="text-[11px] opacity-75 mt-1">
-          Session : {tempsRestant()} • 0 % commission • Taux {TAUX_CDF} CDF/$
+          Session : {tempsRestant()} • 0 % commission • Taux{" "}
+          {tauxActif.toLocaleString("fr-FR")} CDF/$
+          {derniereSync ? ` • Synchro ${derniereSync}` : ""}
         </p>
 
         <div className="flex items-center gap-3 mt-3">
@@ -399,7 +582,12 @@ export default function Superviseur() {
           <button
             key={t}
             type="button"
-            onClick={() => setOnglet(t)}
+            onClick={() => {
+              setOnglet(t);
+              pousserJournalActiviteSup(
+                `Superviseur • Onglet ${t} (${moi.commune || moi.province || "RDC"})`
+              );
+            }}
             className={`px-3 py-2 rounded-full text-[11px] font-black ${
               onglet === t ? "bg-black text-white" : "bg-white border"
             }`}
@@ -493,5 +681,4 @@ export default function Superviseur() {
       </div>
     </div>
   );
- }
-                
+}
