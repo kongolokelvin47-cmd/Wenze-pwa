@@ -1,12 +1,9 @@
 "use client";
 
 import Link from "next/link";
-import { useState, useMemo, useEffect } from "react";
-import {
-  CATEGORIES_WENZE,
-  normalizeCategorie,
-} from "@/lib/categories";
-import { cle9 } from "@/lib/connexion";
+import { useState, useMemo, useEffect, useCallback } from "react";
+import { CATEGORIES_WENZE, normalizeCategorie } from "@/lib/categories";
+import { lireSession, cle9 } from "@/lib/connexion";
 import {
   PALIERS,
   TAUX_CDF,
@@ -58,16 +55,80 @@ function lireConfigPublique(): Record<string, any> {
   }
 }
 
+function tracerCategorieActivite(
+  roleActuel: string,
+  acteurWa: string,
+  categorieTitre: string
+) {
+  try {
+    if (typeof window === "undefined") return;
+    const jrnRaw = localStorage.getItem("wenze_journal");
+    const jrnParsed = jrnRaw ? JSON.parse(jrnRaw) : [];
+    const jrnArr = Array.isArray(jrnParsed) ? jrnParsed : [];
+    jrnArr.push({
+      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+      action: "CATEGORIE_OUVERTE",
+      acteurWhatsapp: acteurWa,
+      detail: categorieTitre,
+      createdAt: new Date().toISOString(),
+    });
+    localStorage.setItem("wenze_journal", JSON.stringify(jrnArr.slice(-500)));
+
+    const actRaw = localStorage.getItem("wenze_journal_activite");
+    const actParsed = actRaw ? JSON.parse(actRaw) : [];
+    const prevAct = Array.isArray(actParsed) ? actParsed : [];
+    const msg = `Catégorie explorée : ${categorieTitre}`;
+    const last = prevAct[0];
+    if (
+      !last ||
+      last.message !== msg ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      const entry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role: roleActuel || "client",
+        type: "categorie",
+        message: msg,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prevAct].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
+  } catch {}
+}
+
 export default function CategoriesPage() {
   const [search, setSearch] = useState("");
   const [counts, setCounts] = useState<Record<string, number>>({});
   const [countsPayes, setCountsPayes] = useState<Record<string, number>>({});
   const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
+  const [moi, setMoi] = useState<any>(null);
 
-  useEffect(() => {
+  const chargerCategories = useCallback(() => {
     try {
       if (typeof window === "undefined") return;
       setCfgPublique(lireConfigPublique());
+
+      const session: any = lireSession();
+      let currentUser = session;
+      if (!currentUser) {
+        try {
+          const rawU = localStorage.getItem("wenze_user");
+          currentUser = rawU ? JSON.parse(rawU) : null;
+        } catch {
+          currentUser = null;
+        }
+      }
+      setMoi(currentUser);
 
       const rawList = localStorage.getItem("wenze_annonces_list") || "[]";
       const parsedList = JSON.parse(rawList);
@@ -134,6 +195,22 @@ export default function CategoriesPage() {
     }
   }, []);
 
+  useEffect(() => {
+    chargerCategories();
+    if (typeof window === "undefined") return;
+    const onSync = () => chargerCategories();
+    window.addEventListener("storage", onSync);
+    window.addEventListener("wenze-update", onSync);
+    window.addEventListener("wenze_annonces_updated", onSync);
+    window.addEventListener("wenze_abonnements_updated", onSync);
+    return () => {
+      window.removeEventListener("storage", onSync);
+      window.removeEventListener("wenze-update", onSync);
+      window.removeEventListener("wenze_annonces_updated", onSync);
+      window.removeEventListener("wenze_abonnements_updated", onSync);
+    };
+  }, [chargerCategories]);
+
   const filtered = useMemo(() => {
     const q = search.toLowerCase().trim();
     if (!q) return CATEGORIES_WENZE;
@@ -144,7 +221,8 @@ export default function CategoriesPage() {
         (cat as any).description?.toLowerCase().includes(q) ||
         (cat as any).keywords?.some((k: string) =>
           k.toLowerCase().includes(q)
-        )
+        ) ||
+        (cat as any).zones?.some((z: string) => z.toLowerCase().includes(q))
     );
   }, [search]);
 
@@ -162,6 +240,11 @@ export default function CategoriesPage() {
     return g;
   }, [filtered]);
 
+  const roleActuel = String(moi?.role || "client").toLowerCase();
+  const waActuel = cle9(moi?.ownerWhatsapp || moi?.whatsapp || "");
+  const zoneLabel =
+    [moi?.commune, moi?.province].filter(Boolean).join(" • ") || "RDC";
+
   return (
     <div className="min-h-screen bg-[#FFFBF0] pb-24 max-w-[430px] mx-auto">
       <header className="sticky top-0 z-20 bg-white/95 backdrop-blur border-b p-4">
@@ -174,11 +257,11 @@ export default function CategoriesPage() {
           </Link>
           <div className="flex-1 min-w-0">
             <h1 className="font-black text-[16px] truncate">
-              {cfgPublique?.titreCategories || "Catégories • Kinshasa"}
+              {cfgPublique?.titreCategories || `Catégories • ${zoneLabel}`}
             </h1>
             <p className="text-[10px] text-gray-500 truncate">
-              0 % commission • Taux {TAUX_CDF} CDF/$ • Max {PLAFOND_ACTIVES}{" "}
-              actives
+              {zoneLabel} • 0 % commission • Taux {TAUX_CDF} CDF/$ • Max{" "}
+              {PLAFOND_ACTIVES} actives
             </p>
           </div>
           <span className="text-[10px] bg-black text-white px-2.5 py-1 rounded-full font-black shrink-0">
@@ -189,7 +272,7 @@ export default function CategoriesPage() {
         <input
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Rechercher une catégorie..."
+          placeholder="Rechercher une catégorie ou zone RDC..."
           className="w-full border rounded-xl px-4 py-2.5 text-sm bg-gray-50 focus:ring-2 focus:ring-black outline-none"
         />
 
@@ -221,6 +304,13 @@ export default function CategoriesPage() {
                   <Link
                     key={cat.id}
                     href={`/categorie/${encodeURIComponent(cat.id)}`}
+                    onClick={() =>
+                      tracerCategorieActivite(
+                        roleActuel,
+                        waActuel,
+                        cat.titre || cat.id
+                      )
+                    }
                     className="bg-white rounded-2xl border p-3 hover:shadow-md transition flex flex-col justify-between"
                   >
                     <div>
@@ -278,9 +368,7 @@ export default function CategoriesPage() {
               return (
                 <div key={k} className="bg-gray-50 border rounded-xl p-2">
                   <b className="block">{k}</b>
-                  <span className="font-bold text-black">
-                    {usd(pUSD)}
-                  </span>
+                  <span className="font-bold text-black">{usd(pUSD)}</span>
                   <br />
                   <span className="text-gray-500">{toCDFString(pUSD)}</span>
                   <br />
