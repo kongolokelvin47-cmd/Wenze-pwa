@@ -1,8 +1,9 @@
 "use client";
 
-import { useState, useEffect, useRef, Suspense } from "react";
+import { useState, useEffect, useRef, useCallback, Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
+import { lireSession } from "@/lib/connexion";
 import {
   FREEMIUM,
   PALIERS,
@@ -26,6 +27,43 @@ export const dynamic = "force-dynamic";
 const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+function tracerAbonnementActivite(
+  roleActuel: string,
+  message: string
+) {
+  try {
+    if (typeof window === "undefined") return;
+    const raw = localStorage.getItem("wenze_journal_activite");
+    const parsed = raw ? JSON.parse(raw) : [];
+    const prevAct = Array.isArray(parsed) ? parsed : [];
+    const last = prevAct[0];
+    if (
+      !last ||
+      last.message !== message ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      const entry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role: roleActuel || "vendeur",
+        type: "abonnement",
+        message,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prevAct].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
+  } catch {}
+}
+
 function AbonnementContent() {
   const router = useRouter();
   const sp = useSearchParams();
@@ -42,6 +80,8 @@ function AbonnementContent() {
   const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [ab, setAb] = useState<any>(null);
+  const [sessionZone, setSessionZone] = useState<string>("RDC");
+  const [roleActuel, setRoleActuel] = useState<string>("vendeur");
   const [palierId, setPalierId] = useState<string>(
     paramPalier in PALIERS ? paramPalier : "STANDARD"
   );
@@ -53,25 +93,44 @@ function AbonnementContent() {
   const [success, setSuccess] = useState<any>(null);
   const [error, setError] = useState("");
 
-  const refresh = () => {
+  const refresh = useCallback(() => {
     try {
       setAb(verifierAbonnement());
+      if (typeof window !== "undefined") {
+        const s: any =
+          lireSession() ||
+          (() => {
+            try {
+              const r = localStorage.getItem("wenze_user");
+              return r ? JSON.parse(r) : null;
+            } catch {
+              return null;
+            }
+          })();
+        if (s) {
+          setRoleActuel(String(s.role || "vendeur").toLowerCase());
+          const parts = [s.commune, s.province].filter(Boolean);
+          setSessionZone(parts.length > 0 ? parts.join(" • ") : "RDC");
+        }
+      }
     } catch {}
-  };
+  }, []);
 
   useEffect(() => {
     refresh();
     if (typeof window === "undefined") return;
     const onSync = () => refresh();
     window.addEventListener("storage", onSync);
+    window.addEventListener("wenze-update", onSync);
     window.addEventListener("wenze_abonnements_updated", onSync);
     return () => {
       window.removeEventListener("storage", onSync);
+      window.removeEventListener("wenze-update", onSync);
       window.removeEventListener("wenze_abonnements_updated", onSync);
       if (successTimerRef.current) clearTimeout(successTimerRef.current);
       if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
     };
-  }, []);
+  }, [refresh]);
 
   const palier: any = (PALIERS as any)[palierId] || PALIERS.STANDARD;
   const offre: any =
@@ -107,6 +166,14 @@ function AbonnementContent() {
     if (res.success) {
       setSuccess({ type: "palier", ticket: res.ticket });
       refresh();
+      tracerAbonnementActivite(
+        roleActuel,
+        `Abonnement activé : ${palierId} (${offre.jours}j - ${usd(offre.prixUSD)})`
+      );
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("wenze_abonnements_updated"));
+        window.dispatchEvent(new Event("wenze-update"));
+      }
       scheduleSuccessClear(3500);
     } else {
       setError(res.error || "Achat impossible");
@@ -157,6 +224,15 @@ function AbonnementContent() {
       } catch {}
       setSuccess({ type: "occasionnel", ticket: res.ticket, offre: offreOcc });
       refresh();
+      tracerAbonnementActivite(
+        roleActuel,
+        `Boost flash activé : ${offreOcc.label} (${offreOcc.jours}j - ${usd(offreOcc.prixUSD)})`
+      );
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("wenze_annonces_updated"));
+        window.dispatchEvent(new Event("wenze_abonnements_updated"));
+        window.dispatchEvent(new Event("wenze-update"));
+      }
       if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
       redirectTimerRef.current = setTimeout(
         () => router.push(annonceId ? "/produit/" + annonceId : "/"),
@@ -177,6 +253,14 @@ function AbonnementContent() {
     if (res.success) {
       refresh();
       setSuccess({ type: "renouvel", ticket: res.ticket });
+      tracerAbonnementActivite(
+        roleActuel,
+        `Renouvellement ticket : ${t.palierId || t.ticketId}`
+      );
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("wenze_abonnements_updated"));
+        window.dispatchEvent(new Event("wenze-update"));
+      }
       scheduleSuccessClear(2500);
     } else {
       setError(res.error || "Renouvellement impossible");
@@ -201,8 +285,8 @@ function AbonnementContent() {
           {isOccasionnel ? "Boost flash" : "Abonnements"} - 0% commission
         </h1>
         <p className="text-[9px] text-gray-600 mt-1">
-          Taux {TAUX_CDF} CDF/$ • Minimum de paiement 1 $ ({toCDFString(1)}) •
-          Achats cumulables
+          {sessionZone} • Taux {TAUX_CDF} CDF/$ • Minimum de paiement 1 $ (
+          {toCDFString(1)}) • Achats cumulables
         </p>
         {ab ? (
           <div
@@ -479,4 +563,3 @@ export default function PageAbonnement() {
     </Suspense>
   );
 }
-        
