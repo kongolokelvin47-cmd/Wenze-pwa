@@ -154,16 +154,26 @@ function lireConfigPublique(): Record<string, any> {
   }
 }
 
+function readList(k: string): any[] {
+  try {
+    if (typeof window === "undefined") return [];
+    const raw = localStorage.getItem(k);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 function tracerNotifJournal(
   action: "NOTIF_LUE" | "NOTIFS_TOUT_LU",
   acteurWa: string,
+  roleActuel: string,
   detail?: string
 ) {
   try {
     if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_journal");
-    const list = raw ? JSON.parse(raw) : [];
-    const arr = Array.isArray(list) ? list : [];
+    const arr = readList("wenze_journal");
     arr.push({
       id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
       action,
@@ -172,6 +182,37 @@ function tracerNotifJournal(
       createdAt: new Date().toISOString(),
     });
     localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
+
+    const prevAct = readList("wenze_journal_activite");
+    const msg =
+      action === "NOTIFS_TOUT_LU"
+        ? `Notifications marquées comme lues (${detail || "tout"})`
+        : `Notification ouverte (${detail || ""})`.trim();
+    const last = prevAct[0];
+    if (
+      !last ||
+      last.message !== msg ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      const entry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role: roleActuel || "client",
+        type: "notification",
+        message: msg,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prevAct].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
   } catch {}
 }
 
@@ -254,11 +295,7 @@ export default function NotificationsPage() {
         distantes = (data || [])
           .filter((n: any) => {
             if (monId && n.user_id === monId) return true;
-            if (
-              monWa &&
-              n.user_id &&
-              cle9(n.user_id) === monWa
-            ) {
+            if (monWa && n.user_id && cle9(n.user_id) === monWa) {
               return true;
             }
             if (n.type_compte === monType) return true;
@@ -310,7 +347,17 @@ export default function NotificationsPage() {
       checkAndNotifyExpirations();
     } catch {}
     load();
-    if (!supabase) return;
+    if (!supabase) {
+      const onSync = () => load();
+      window.addEventListener("storage", onSync);
+      window.addEventListener("wenze-update", onSync);
+      window.addEventListener("wenze_abonnements_updated", onSync);
+      return () => {
+        window.removeEventListener("storage", onSync);
+        window.removeEventListener("wenze-update", onSync);
+        window.removeEventListener("wenze_abonnements_updated", onSync);
+      };
+    }
 
     const ch = supabase
       .channel("notifs-perso")
@@ -339,9 +386,11 @@ export default function NotificationsPage() {
 
     const onStorage = (e: StorageEvent) => {
       if (
-        e.key?.includes("wenze_notif") ||
-        e.key?.includes("wenze_user") ||
-        e.key?.includes("wenze_config_publique")
+        !e.key ||
+        e.key.includes("wenze_notif") ||
+        e.key.includes("wenze_user") ||
+        e.key.includes("wenze_config_publique") ||
+        e.key.includes("wenze_abonnements")
       ) {
         load();
       }
@@ -349,11 +398,13 @@ export default function NotificationsPage() {
 
     window.addEventListener("storage", onStorage);
     window.addEventListener("wenze-update", load);
+    window.addEventListener("wenze_abonnements_updated", load);
     return () => {
       supabase.removeChannel(ch);
       clearInterval(interval);
       window.removeEventListener("storage", onStorage);
       window.removeEventListener("wenze-update", load);
+      window.removeEventListener("wenze_abonnements_updated", load);
     };
   }, [load]);
 
@@ -440,6 +491,8 @@ export default function NotificationsPage() {
     return { today, yesterday, older };
   }, [filtered]);
 
+  const roleActuel = String(moi?.role || "client").toLowerCase();
+
   const handleOpen = async (n: any) => {
     try {
       if (n.source === "DG" && supabase) {
@@ -453,7 +506,8 @@ export default function NotificationsPage() {
       tracerNotifJournal(
         "NOTIF_LUE",
         cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
-        String(n.id || "")
+        roleActuel,
+        n.titre || n.title || String(n.id || "")
       );
     } catch {}
     setNotifs((prev) =>
@@ -480,6 +534,7 @@ export default function NotificationsPage() {
       tracerNotifJournal(
         "NOTIFS_TOUT_LU",
         wa,
+        roleActuel,
         `${stats.unread} notif(s)`
       );
       load();
@@ -501,6 +556,8 @@ export default function NotificationsPage() {
     placesMax,
     Number(abInfo?.placesRestantes || 0)
   );
+  const zoneLabel =
+    [moi?.commune, moi?.province].filter(Boolean).join(" • ") || "RDC";
 
   return (
     <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] pb-24">
@@ -522,8 +579,8 @@ export default function NotificationsPage() {
               ) : null}
             </h1>
             <p className="text-[10px] text-gray-500 truncate">
-              {moi?.nom || moi?.proprietaire || "Compte Wenze Wenze"} • 0 %
-              commission • Taux {TAUX_CDF} CDF/$
+              {moi?.nom || moi?.proprietaire || "Compte Wenze Wenze"} •{" "}
+              {zoneLabel} • 0 % commission • Taux {TAUX_CDF} CDF/$
             </p>
           </div>
           <button
@@ -564,7 +621,12 @@ export default function NotificationsPage() {
 
         <div className="mt-3 bg-black text-white rounded-xl p-2.5 text-[9px] flex justify-between items-center gap-2">
           <span>
-            <b>0 % commission</b> • Freemium : <b>{MAX_FREE_IMAGES} images max / {FREE_DAYS} jours</b> puis <b>is_visible = false</b> • Max <b>{PLAFOND_ACTIVES}</b> actives
+            <b>0 % commission</b> • Freemium :{" "}
+            <b>
+              {MAX_FREE_IMAGES} images max / {FREE_DAYS} jours
+            </b>{" "}
+            puis <b>is_visible = false</b> • Max <b>{PLAFOND_ACTIVES}</b>{" "}
+            actives
           </span>
           <span className="bg-white text-black px-2 py-0.5 rounded-full font-black shrink-0">
             {usd(1)} = {toCDFString(1)}
@@ -606,7 +668,7 @@ export default function NotificationsPage() {
             </p>
             <p className="text-[11px] text-gray-500 mt-1">
               Vos alertes de boutique, rappels ({FREE_DAYS}j freemium) et
-              tombola à Kinshasa apparaîtront ici.
+              tombola en RDC apparaîtront ici.
             </p>
             <Link
               href="/"
