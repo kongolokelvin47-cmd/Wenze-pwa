@@ -33,7 +33,11 @@ export function extraireCle9(phoneE164: string): string {
 }
 
 export function hashOtp(identifier: string, code: string): string {
-  const pepper = process.env.OTP_HASH_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY || "wenze-otp";
+  const pepper =
+    process.env.OTP_HASH_SECRET || process.env.SUPABASE_SERVICE_ROLE_KEY;
+  if (!pepper) {
+    throw new Error("Clé secrète OTP_HASH_SECRET manquante.");
+  }
   return crypto
     .createHmac("sha256", pepper)
     .update(`${identifier.trim().toLowerCase()}:${code.trim()}`)
@@ -56,23 +60,28 @@ export async function envoyerViaResend(params: {
     return { ok: false, error: "RESEND_API_KEY absente." };
   }
 
-  const res = await fetch("https://api.resend.com/emails", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      from,
-      to: [params.to],
-      subject: params.subject,
-      html: params.html,
-    }),
-  });
+  try {
+    const res = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from,
+        to: [params.to],
+        subject: params.subject,
+        html: params.html,
+      }),
+      signal: AbortSignal.timeout(10000),
+    });
 
-  if (!res.ok) {
-    const errText = await res.text().catch(() => "Erreur Resend");
-    return { ok: false, error: errText };
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "Erreur Resend");
+      return { ok: false, error: errText };
+    }
+    return { ok: true };
+  } catch (e: any) {
+    return { ok: false, error: e?.message || "Erreur réseau Resend" };
   }
-  return { ok: true };
-  }
+}
