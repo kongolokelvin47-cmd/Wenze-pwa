@@ -8,6 +8,8 @@ import { lireSession, cle9 } from "@/lib/connexion";
 
 export const dynamic = "force-dynamic";
 
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 function tracerIdentiteJournal(message: string, role: string, wa: string) {
   try {
     if (typeof window === "undefined") return;
@@ -80,6 +82,19 @@ export default function IdentifiantsProfilPage() {
     return () => clearInterval(t);
   }, [cooldown]);
 
+  const basculerMode = (nextMode: "link_email" | "recover_phone") => {
+    setMode(nextMode);
+    setCodeSent(false);
+    setCodeOtp("");
+    setErreur("");
+    setSucces("");
+    if (nextMode === "recover_phone") {
+      setPhoneInput("");
+    } else if (session) {
+      setPhoneInput(cle9(session.ownerWhatsapp || session.whatsapp || ""));
+    }
+  };
+
   const demanderCode = async () => {
     if (loading || cooldown > 0) return;
     setErreur("");
@@ -88,7 +103,7 @@ export default function IdentifiantsProfilPage() {
     const emailClean = emailInput.trim().toLowerCase();
     const waDigits = cle9(phoneInput);
 
-    if (!emailClean || !emailClean.includes("@")) {
+    if (!emailClean || !EMAIL_REGEX.test(emailClean)) {
       setErreur("Saisissez une adresse Gmail valide.");
       return;
     }
@@ -250,12 +265,7 @@ export default function IdentifiantsProfilPage() {
         <div className="flex bg-white border rounded-full p-1">
           <button
             type="button"
-            onClick={() => {
-              setMode("link_email");
-              setCodeSent(false);
-              setErreur("");
-              setSucces("");
-            }}
+            onClick={() => basculerMode("link_email")}
             className={`flex-1 py-2 rounded-full text-xs font-black ${
               mode === "link_email" ? "bg-black text-white" : "text-gray-600"
             }`}
@@ -264,12 +274,7 @@ export default function IdentifiantsProfilPage() {
           </button>
           <button
             type="button"
-            onClick={() => {
-              setMode("recover_phone");
-              setCodeSent(false);
-              setErreur("");
-              setSucces("");
-            }}
+            onClick={() => basculerMode("recover_phone")}
             className={`flex-1 py-2 rounded-full text-xs font-black ${
               mode === "recover_phone" ? "bg-black text-white" : "text-gray-600"
             }`}
