@@ -1,4 +1,4 @@
-"use client";
+g"use client";
 
 import { useState, useEffect, useMemo, useCallback } from "react";
 import Link from "next/link";
@@ -45,7 +45,10 @@ type PanierItem = {
   ownerWhatsapp?: string;
   userId?: string;
   categorieId?: string;
+  province?: string;
   commune?: string;
+  quartier?: string;
+  avenue?: string;
   quantite?: number;
   qty?: number;
   _vendeurCache?: boolean;
@@ -64,16 +67,26 @@ function lireConfigPublique(): Record<string, any> {
   }
 }
 
+function safeParseList(key: string): any[] {
+  try {
+    if (typeof window === "undefined") return [];
+    const raw = localStorage.getItem(key);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 function tracerPanierJournal(
   action: "PANIER_COMMANDE_WA" | "PANIER_VIDE" | "PANIER_ARTICLE_SUPPRIME",
   acteurWa: string,
+  roleActuel: string,
   detail?: string
 ) {
   try {
     if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_journal");
-    const list = raw ? JSON.parse(raw) : [];
-    const arr = Array.isArray(list) ? list : [];
+    const arr = safeParseList("wenze_journal");
     arr.push({
       id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
       action,
@@ -82,7 +95,50 @@ function tracerPanierJournal(
       createdAt: new Date().toISOString(),
     });
     localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
+
+    const prevAct = safeParseList("wenze_journal_activite");
+    const labelAction =
+      action === "PANIER_COMMANDE_WA"
+        ? `Commande WhatsApp panier : ${detail || ""}`
+        : action === "PANIER_ARTICLE_SUPPRIME"
+        ? `Article retiré du panier (${detail || ""})`
+        : `Panier vidé (${detail || "0 article"})`;
+    const msg = labelAction.trim();
+    const last = prevAct[0];
+    if (
+      !last ||
+      last.message !== msg ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      const entry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role: roleActuel || "client",
+        type: "panier",
+        message: msg,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prevAct].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
   } catch {}
+}
+
+function formatZoneArticle(it: PanierItem): string {
+  const parts = [
+    it.commune || "Kinshasa",
+    it.quartier ? `Q/ ${it.quartier}` : "",
+    it.province && it.province !== "Kinshasa" ? it.province : "",
+  ].filter(Boolean);
+  return parts.join(" • ");
 }
 
 export default function Panier() {
@@ -146,9 +202,7 @@ export default function Panier() {
         PLAFOND_ACTIVES
       );
 
-      const allUsersRaw = localStorage.getItem("wenze_all_users") || "[]";
-      const allUsersParsed = JSON.parse(allUsersRaw);
-      const allUsers = Array.isArray(allUsersParsed) ? allUsersParsed : [];
+      const allUsers = safeParseList("wenze_all_users");
       const userMap = new Map<string, any>();
       for (const u of allUsers) {
         const wa = cle9(u?.ownerWhatsapp || u?.whatsapp || u?.telephone || "");
@@ -200,7 +254,7 @@ export default function Panier() {
           video: it?.video,
           typeMedia: it?.typeMedia,
           vendeur:
-            it?.vendeur || it?.nomBoutique || it?.user || "Boutique Kinshasa",
+            it?.vendeur || it?.nomBoutique || it?.user || "Boutique RDC",
           nomBoutique: it?.nomBoutique || it?.vendeur,
           whatsapp: it?.whatsapp || it?.ownerWhatsapp || "",
           ownerWhatsapp: it?.ownerWhatsapp || it?.whatsapp || "",
@@ -208,7 +262,10 @@ export default function Panier() {
           categorieId: normalizeCategorie(
             it?.categorieId || "commerces-services"
           ),
-          commune: it?.commune || "Kinshasa",
+          province: it?.province || uVendeur?.province || "Kinshasa",
+          commune: it?.commune || uVendeur?.commune || "Kinshasa",
+          quartier: it?.quartier || uVendeur?.quartier || "",
+          avenue: it?.avenue || uVendeur?.avenue || "",
           quantite: Math.max(1, Number(it?.quantite ?? it?.qty ?? 1)),
           qty: Math.max(1, Number(it?.qty ?? it?.quantite ?? 1)),
           _vendeurCache: vendeurCache,
@@ -226,9 +283,11 @@ export default function Panier() {
     load();
     const onStorage = (e: StorageEvent) => {
       if (
-        e.key?.includes("panier") ||
-        e.key?.includes("wenze_user") ||
-        e.key?.includes("wenze_config_publique")
+        !e.key ||
+        e.key.includes("panier") ||
+        e.key.includes("wenze_user") ||
+        e.key.includes("wenze_all_users") ||
+        e.key.includes("wenze_config_publique")
       ) {
         load();
       }
@@ -278,8 +337,11 @@ export default function Panier() {
       );
       if (idx >= 0) {
         const isGros = saved[idx]?.typeAnnonce === "gros";
-        const min = isGros ? Math.max(1, Number(saved[idx]?.minimumCommande || 10)) : 1;
-        const nextQ = Number(saved[idx]?.quantite ?? saved[idx]?.qty ?? 1) + delta;
+        const min = isGros
+          ? Math.max(1, Number(saved[idx]?.minimumCommande || 10))
+          : 1;
+        const nextQ =
+          Number(saved[idx]?.quantite ?? saved[idx]?.qty ?? 1) + delta;
         if (nextQ <= 0 && !isGros) {
           saved.splice(idx, 1);
         } else {
@@ -306,6 +368,7 @@ export default function Panier() {
       tracerPanierJournal(
         "PANIER_ARTICLE_SUPPRIME",
         cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
+        monRole,
         String(id)
       );
       window.dispatchEvent(new Event("wenze-update"));
@@ -322,6 +385,7 @@ export default function Panier() {
     tracerPanierJournal(
       "PANIER_VIDE",
       cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
+      monRole,
       `${items.length} article(s)`
     );
     window.dispatchEvent(new Event("wenze-update"));
@@ -364,7 +428,7 @@ export default function Panier() {
               href="/"
               className="mt-4 inline-block bg-black text-white px-6 py-3 rounded-full font-black text-[12px]"
             >
-              Découvrir à Kinshasa
+              Découvrir en RDC
             </Link>
           </div>
 
@@ -441,7 +505,8 @@ export default function Panier() {
               const q = i.quantite || 1;
               const uPrice = prixUnitairePour(i);
               const subUSD = uPrice * q;
-              return `• ${i.titre} x${q} — ${usd(subUSD)} / ${toCDFString(
+              const zone = formatZoneArticle(i);
+              return `• ${i.titre} x${q} (${zone}) — ${usd(subUSD)} / ${toCDFString(
                 subUSD
               )}`;
             })
@@ -497,6 +562,7 @@ export default function Panier() {
                     : 1;
                   const q = it.quantite || 1;
                   const lineTotalUSD = prixUnitairePour(it) * q;
+                  const zoneLabel = formatZoneArticle(it);
 
                   return (
                     <div key={it.id} className="p-3 flex gap-3">
@@ -517,6 +583,9 @@ export default function Panier() {
                       <div className="flex-1 min-w-0">
                         <p className="font-bold text-[12px] truncate">
                           {it.titre || it.name}
+                        </p>
+                        <p className="text-[10px] text-gray-400 truncate mt-0.5">
+                          📍 {zoneLabel}
                         </p>
                         {estGros ? (
                           <span className="text-[9px] bg-orange-500 text-white px-2 py-0.5 rounded-full font-black inline-block mt-0.5">
@@ -584,6 +653,7 @@ export default function Panier() {
                       tracerPanierJournal(
                         "PANIER_COMMANDE_WA",
                         cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
+                        monRole,
                         `${g.vendeur} (${usd(g.totalUSD)})`
                       )
                     }
@@ -654,6 +724,7 @@ export default function Panier() {
                   tracerPanierJournal(
                     "PANIER_COMMANDE_WA",
                     cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
+                    monRole,
                     `${g.vendeur} (${usd(g.totalUSD)})`
                   )
                 }
