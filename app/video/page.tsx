@@ -1,6 +1,13 @@
 "use client";
 
-import { useState, useEffect, useRef, useMemo, Suspense, useCallback } from "react";
+import {
+  useState,
+  useEffect,
+  useRef,
+  useMemo,
+  Suspense,
+  useCallback,
+} from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { lireSession, cle9 } from "@/lib/connexion";
@@ -70,16 +77,24 @@ function lireConfigPublique(): Record<string, any> {
   }
 }
 
+function formatZoneVideo(v: any): string {
+  const parts = [
+    v?.commune || "",
+    v?.quartier ? `Q/ ${v.quartier}` : "",
+    v?.province && v.province !== v.commune ? v.province : "",
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(" • ") : "RDC";
+}
+
 function tracerVideoJournal(
   action: "VIDEO_CONTACT_WA" | "VIDEO_OUVERTE",
   acteurWa: string,
+  roleActuel: string,
   detail?: string
 ) {
   try {
     if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_journal");
-    const list = raw ? JSON.parse(raw) : [];
-    const arr = Array.isArray(list) ? list : [];
+    const arr = safeParse("wenze_journal");
     arr.push({
       id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
       action,
@@ -88,6 +103,37 @@ function tracerVideoJournal(
       createdAt: new Date().toISOString(),
     });
     localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
+
+    const prevAct = safeParse("wenze_journal_activite");
+    const msg =
+      action === "VIDEO_CONTACT_WA"
+        ? `Contact WhatsApp depuis vidéo : ${detail || ""}`.trim()
+        : `Vidéo ouverte en plein écran : ${detail || ""}`.trim();
+    const last = prevAct[0];
+    if (
+      !last ||
+      last.message !== msg ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      const entry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role: roleActuel || "client",
+        type: "video",
+        message: msg,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prevAct].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
   } catch {}
 }
 
@@ -107,7 +153,7 @@ function VideoContent() {
   const videoRefs = useRef>(new Map());
   const pleinRef = useRef<HTMLVideoElement>(null);
 
-  useEffect(() => {
+  const chargerVideos = useCallback(() => {
     try {
       if (typeof window === "undefined") return;
       setCfgPublique(lireConfigPublique());
@@ -162,8 +208,10 @@ function VideoContent() {
           const hasVideo = Boolean(
             a?.isVideo ||
               a?.videoUrl ||
-              (typeof a?.photo === "string" && a.photo.startsWith("data:video")) ||
-              (typeof firstImg === "string" && firstImg.startsWith("data:video"))
+              (typeof a?.photo === "string" &&
+                a.photo.startsWith("data:video")) ||
+              (typeof firstImg === "string" &&
+                firstImg.startsWith("data:video"))
           );
           if (!hasVideo) return false;
 
@@ -179,7 +227,9 @@ function VideoContent() {
           const wa = cle9(a?.ownerWhatsapp || a?.whatsapp || a?.userId || "");
           const vendeur = usersMap.get(wa);
           const cat: any = getCategorieById(
-            normalizeCategorie(a?.categorieId || a?.categorie || "commerces-services")
+            normalizeCategorie(
+              a?.categorieId || a?.categorie || "commerces-services"
+            )
           );
 
           let ab: any = null;
@@ -193,9 +243,7 @@ function VideoContent() {
           const videoSec =
             palierId === "PREMIUM" ? 60 : palierId === "PRO" ? 30 : 15;
 
-          const firstImg = Array.isArray(a?.images)
-            ? a.images[0]
-            : undefined;
+          const firstImg = Array.isArray(a?.images) ? a.images[0] : undefined;
           const src =
             a?.videoUrl ||
             (typeof a?.photo === "string" && a.photo.startsWith("data:video")
@@ -248,6 +296,22 @@ function VideoContent() {
     }
   }, [focusId]);
 
+  useEffect(() => {
+    chargerVideos();
+    if (typeof window === "undefined") return;
+    const onSync = () => chargerVideos();
+    window.addEventListener("storage", onSync);
+    window.addEventListener("wenze-update", onSync);
+    window.addEventListener("wenze_annonces_updated", onSync);
+    window.addEventListener("wenze_abonnements_updated", onSync);
+    return () => {
+      window.removeEventListener("storage", onSync);
+      window.removeEventListener("wenze-update", onSync);
+      window.removeEventListener("wenze_annonces_updated", onSync);
+      window.removeEventListener("wenze_abonnements_updated", onSync);
+    };
+  }, [chargerVideos]);
+
   const monRole = String(moi?.role || "client").toLowerCase();
   const jeSuisDG =
     moi?.roleAdmin === "dg" ||
@@ -269,7 +333,8 @@ function VideoContent() {
     let f = videos;
     if (filter !== "all") {
       f = f.filter(
-        (v: any) => normalizeCategorie(v.categorieId || v.categorie || "") === filter
+        (v: any) =>
+          normalizeCategorie(v.categorieId || v.categorie || "") === filter
       );
     }
     if (search.trim()) {
@@ -279,7 +344,13 @@ function VideoContent() {
           String(v.titre || v.title || "")
             .toLowerCase()
             .includes(q) ||
+          String(v.province || "")
+            .toLowerCase()
+            .includes(q) ||
           String(v.commune || "")
+            .toLowerCase()
+            .includes(q) ||
+          String(v.quartier || "")
             .toLowerCase()
             .includes(q) ||
           String(v._vendeurNom || "")
@@ -293,7 +364,9 @@ function VideoContent() {
   const getIndexPlein = useCallback(
     () =>
       filtered.findIndex(
-        (v: any) => String(v.id || v.annonceId) === String(pleinEcran?.id || pleinEcran?.annonceId)
+        (v: any) =>
+          String(v.id || v.annonceId) ===
+          String(pleinEcran?.id || pleinEcran?.annonceId)
       ),
     [filtered, pleinEcran]
   );
@@ -314,7 +387,8 @@ function VideoContent() {
     tracerVideoJournal(
       "VIDEO_OUVERTE",
       cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
-      String(pleinEcran.id || "")
+      monRole,
+      String(pleinEcran.titre || pleinEcran.id || "")
     );
     const t = setTimeout(() => {
       pleinRef.current?.play().catch(() => {});
@@ -330,7 +404,7 @@ function VideoContent() {
       clearTimeout(t);
       window.removeEventListener("keydown", onKey);
     };
-  }, [pleinEcran, videoSuivante, videoPrecedente, moi]);
+  }, [pleinEcran, videoSuivante, videoPrecedente, moi, monRole]);
 
   const handlePlay = (id: string) => {
     const vid = videoRefs.current.get(id);
@@ -368,6 +442,9 @@ function VideoContent() {
     setPleinEcran(v);
   };
 
+  const zoneSession =
+    [moi?.commune, moi?.province].filter(Boolean).join(" • ") || "RDC";
+
   return (
     <div className="max-w-[430px] mx-auto min-h-screen bg-black pb-24">
       <header className="sticky top-0 bg-black/90 backdrop-blur z-20 p-3 border-b border-white/10 flex items-center gap-2">
@@ -382,7 +459,7 @@ function VideoContent() {
             {cfgPublique?.titreVideo || "Wenze Wenze Vidéo 🎬"}
           </h1>
           <p className="text-[8px] text-white/60 leading-[10px] mt-0.5 truncate">
-            Kinshasa • 0 % commission • Taux {TAUX_CDF} CDF/$ • Max{" "}
+            {zoneSession} • 0 % commission • Taux {TAUX_CDF} CDF/$ • Max{" "}
             {PLAFOND_ACTIVES} actives
           </p>
         </div>
@@ -400,7 +477,7 @@ function VideoContent() {
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Rechercher vidéo, commune, boutique..."
+              placeholder="Rechercher vidéo, province, commune, boutique..."
               className="w-full bg-white/10 border border-white/20 rounded-full pl-9 pr-4 py-2.5 text-[12px] text-white placeholder-white/50 focus:ring-2 focus:ring-white outline-none"
             />
             <span className="absolute left-3 top-1/2 -translate-y-1/2 text-white/50">
@@ -563,8 +640,8 @@ function VideoContent() {
                         {v.titre || v.title}
                       </p>
                       <p className="text-[11px] text-white/75 mt-1">
-                        {v.commune || "Kinshasa"} • {v._vendeurNom} •{" "}
-                        {v._palier} • {v._videoSec}s
+                        {formatZoneVideo(v)} • {v._vendeurNom} • {v._palier} •{" "}
+                        {v._videoSec}s
                       </p>
                     </div>
                   </div>
@@ -596,7 +673,8 @@ function VideoContent() {
                           tracerVideoJournal(
                             "VIDEO_CONTACT_WA",
                             cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
-                            vidId
+                            monRole,
+                            String(v.titre || vidId)
                           )
                         }
                         className="bg-[#25D366] text-white px-5 py-3 rounded-full font-black text-[11px] flex items-center"
@@ -693,7 +771,8 @@ function VideoContent() {
                     tracerVideoJournal(
                       "VIDEO_CONTACT_WA",
                       cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
-                      String(pleinEcran.id || "")
+                      monRole,
+                      String(pleinEcran.titre || pleinEcran.id || "")
                     )
                   }
                   className="w-11 h-11 bg-[#25D366] rounded-full flex items-center justify-center text-[18px]"
@@ -716,7 +795,7 @@ function VideoContent() {
                 {pleinEcran.titre || pleinEcran.title}
               </p>
               <p className="text-[11px] text-white/80 mt-1">
-                {pleinEcran._vendeurNom} • {pleinEcran.commune || "Kinshasa"} •{" "}
+                {pleinEcran._vendeurNom} • {formatZoneVideo(pleinEcran)} •{" "}
                 {pleinEcran._palier} • {pleinEcran._videoSec}s
               </p>
               {getPrixVideoUSD(pleinEcran) > 0 ? (
@@ -815,4 +894,3 @@ export default function VideoPage() {
     </Suspense>
   );
 }
-                    
