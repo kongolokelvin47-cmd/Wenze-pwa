@@ -29,6 +29,49 @@ const dateFr = (iso?: string) => {
   return d ? d.toLocaleDateString("fr-FR") : "—";
 };
 
+function tracerPublicationDepuisTicket(ticket: any) {
+  try {
+    if (typeof window === "undefined") return;
+    const raw = localStorage.getItem("wenze_journal_activite");
+    const parsed = raw ? JSON.parse(raw) : [];
+    const prevAct = Array.isArray(parsed) ? parsed : [];
+    const msg = `Publication lancée via ticket ${ticket?.palierId || ticket?.ticketId || ""}`.trim();
+    const last = prevAct[0];
+    if (
+      !last ||
+      last.message !== msg ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      let role = "vendeur";
+      try {
+        const uRaw = localStorage.getItem("wenze_user");
+        if (uRaw) {
+          const u = JSON.parse(uRaw);
+          if (u?.role) role = String(u.role).toLowerCase();
+        }
+      } catch {}
+      const entry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role,
+        type: "abonnement",
+        message: msg,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prevAct].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
+  } catch {}
+}
+
 /* ---------- Fenêtre de confirmation d'achat ---------- */
 export function SuccessModal({ success }: { success: any }) {
   if (!success) return null;
@@ -56,7 +99,8 @@ export function SuccessModal({ success }: { success: any }) {
               </p>
               <p className="text-[9px] text-gray-500 mt-1">
                 S&apos;ajoute à vos achats actifs. Expire le{" "}
-                {dateFr(success.ticket.expireAt)}. 0 % commission.
+                {dateFr(success.ticket.expireAt)}. Couverture RDC • 0 %
+                commission.
               </p>
             </>
           ) : null}
@@ -148,6 +192,7 @@ export function MesAbonnements({
                       </button>
                       <Link
                         href={"/publier?ticket=" + encodeURIComponent(t.ticketId)}
+                        onClick={() => tracerPublicationDepuisTicket(t)}
                         className="bg-green-600 text-white px-3 py-1.5 rounded-full text-[9px] font-black text-center"
                       >
                         📤 Publier
@@ -231,5 +276,4 @@ export function Comparatif() {
       </div>
     </div>
   );
-  }
-                  
+}
