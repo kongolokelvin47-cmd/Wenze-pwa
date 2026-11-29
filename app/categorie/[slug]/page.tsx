@@ -2,7 +2,7 @@
 
 import { useParams } from "next/navigation";
 import Link from "next/link";
-import { useMemo, useState, useEffect } from "react";
+import { useMemo, useState, useEffect, useCallback } from "react";
 import {
   getCategorieById,
   normalizeCategorie,
@@ -59,6 +59,67 @@ function lireConfigPublique(): Record<string, any> {
   }
 }
 
+function formatZoneAnnonce(a: any): string {
+  const parts = [
+    a?.commune || "",
+    a?.quartier ? `Q/ ${a.quartier}` : "",
+    a?.province && a.province !== a.commune ? a.province : "",
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(" • ") : "RDC";
+}
+
+function tracerAnnonceClicCategorie(
+  roleActuel: string,
+  acteurWa: string,
+  titreAnnonce: string,
+  catTitre: string
+) {
+  try {
+    if (typeof window === "undefined") return;
+    const jrnRaw = localStorage.getItem("wenze_journal");
+    const jrnParsed = jrnRaw ? JSON.parse(jrnRaw) : [];
+    const jrnArr = Array.isArray(jrnParsed) ? jrnParsed : [];
+    jrnArr.push({
+      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+      action: "ANNONCE_CATEGORIE_OUVERTE",
+      acteurWhatsapp: acteurWa,
+      detail: `${catTitre} • ${titreAnnonce}`,
+      createdAt: new Date().toISOString(),
+    });
+    localStorage.setItem("wenze_journal", JSON.stringify(jrnArr.slice(-500)));
+
+    const actRaw = localStorage.getItem("wenze_journal_activite");
+    const actParsed = actRaw ? JSON.parse(actRaw) : [];
+    const prevAct = Array.isArray(actParsed) ? actParsed : [];
+    const msg = `Annonce ouverte (${catTitre}) : "${titreAnnonce}"`;
+    const last = prevAct[0];
+    if (
+      !last ||
+      last.message !== msg ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      const entry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role: roleActuel || "client",
+        type: "categorie",
+        message: msg,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prevAct].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
+  } catch {}
+}
+
 export default function CategorieSlugPage() {
   const params = useParams();
   const rawSlug = String((params?.slug as string) || "").toLowerCase();
@@ -68,7 +129,7 @@ export default function CategorieSlugPage() {
     getCategorieById(rawSlug) || {
       id: slug,
       titre: slug || "Catégorie",
-      description: "Annonces actives à Kinshasa.",
+      description: "Annonces actives en RDC.",
       icone: "📦",
       groupe: "commerces-services",
     };
@@ -78,11 +139,20 @@ export default function CategorieSlugPage() {
   const [user, setUser] = useState<any>(null);
   const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
 
-  useEffect(() => {
+  const chargerAnnoncesCategorie = useCallback(() => {
     try {
       if (typeof window === "undefined") return;
       const session: any = lireSession();
-      setUser(session);
+      let currentUser = session;
+      if (!currentUser) {
+        try {
+          const rawU = localStorage.getItem("wenze_user");
+          currentUser = rawU ? JSON.parse(rawU) : null;
+        } catch {
+          currentUser = null;
+        }
+      }
+      setUser(currentUser);
       setCfgPublique(lireConfigPublique());
 
       const rawList = localStorage.getItem("wenze_annonces_list") || "[]";
@@ -201,11 +271,28 @@ export default function CategorieSlugPage() {
     }
   }, [slug, rawSlug]);
 
+  useEffect(() => {
+    chargerAnnoncesCategorie();
+    if (typeof window === "undefined") return;
+    const onSync = () => chargerAnnoncesCategorie();
+    window.addEventListener("storage", onSync);
+    window.addEventListener("wenze-update", onSync);
+    window.addEventListener("wenze_annonces_updated", onSync);
+    window.addEventListener("wenze_abonnements_updated", onSync);
+    return () => {
+      window.removeEventListener("storage", onSync);
+      window.removeEventListener("wenze-update", onSync);
+      window.removeEventListener("wenze_annonces_updated", onSync);
+      window.removeEventListener("wenze_abonnements_updated", onSync);
+    };
+  }, [chargerAnnoncesCategorie]);
+
   const monRole = String(user?.role || "client").toLowerCase();
   const jeSuisDG =
     user?.roleAdmin === "dg" ||
     monRole === "dg" ||
     Boolean(user?.dgSessionActive);
+  const waActuel = cle9(user?.ownerWhatsapp || user?.whatsapp || "");
 
   const filteredSearch = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -215,11 +302,15 @@ export default function CategorieSlugPage() {
       const titre = String(a?.titre || a?.title || "").toLowerCase();
       const desc = String(a?.description || "").toLowerCase();
       const commune = String(a?.commune || "").toLowerCase();
+      const province = String(a?.province || "").toLowerCase();
+      const quartier = String(a?.quartier || "").toLowerCase();
       const wa = cle9(a?.ownerWhatsapp || a?.whatsapp || "");
       return (
         titre.includes(q) ||
         desc.includes(q) ||
         commune.includes(q) ||
+        province.includes(q) ||
+        quartier.includes(q) ||
         (qWa && wa.includes(qWa))
       );
     });
@@ -243,8 +334,8 @@ export default function CategorieSlugPage() {
               {cfgPublique?.titreCategorieSlug || cat?.titre || slug}
             </h1>
             <p className="text-[10px] text-gray-500 truncate">
-              {annonces.length}/{PLAFOND_ACTIVES} actives • 0 % commission •
-              Taux {TAUX_CDF} CDF/$
+              {annonces.length}/{PLAFOND_ACTIVES} actives • RDC • 0 %
+              commission • Taux {TAUX_CDF} CDF/$
             </p>
           </div>
           <span className="text-[10px] bg-black text-white px-2.5 py-1 rounded-full font-black shrink-0">
@@ -256,7 +347,7 @@ export default function CategorieSlugPage() {
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder={`Rechercher dans ${cat?.titre || slug}...`}
+            placeholder={`Rechercher dans ${cat?.titre || slug} (RDC)...`}
             className="flex-1 border rounded-xl px-4 py-2 text-sm bg-gray-50 focus:ring-2 focus:ring-black outline-none"
           />
           <Link
@@ -307,18 +398,27 @@ export default function CategorieSlugPage() {
           const waShort = cle9(
             a?.ownerWhatsapp || a?.whatsapp || a?.userId || ""
           ).slice(-9);
+          const titreAffiche = a?.titre || a?.title || "Annonce";
 
           return (
             <Link
               key={a.id || a.annonceId}
               href={`/produit/${encodeURIComponent(a.id || a.annonceId)}`}
+              onClick={() =>
+                tracerAnnonceClicCategorie(
+                  monRole,
+                  waActuel,
+                  titreAffiche,
+                  cat?.titre || slug
+                )
+              }
               className="bg-white rounded-2xl border overflow-hidden hover:shadow-md transition flex flex-col"
             >
               <div className="aspect-square bg-gray-100 relative">
                 {a._safeImages?.[0] ? (
                   <img
                     src={a._safeImages[0]}
-                    alt={a.titre || a.title || "Annonce"}
+                    alt={titreAffiche}
                     className="w-full h-full object-cover"
                   />
                 ) : (
@@ -341,7 +441,7 @@ export default function CategorieSlugPage() {
               <div className="p-2.5 flex-1 flex flex-col justify-between">
                 <div>
                   <div className="font-bold text-xs line-clamp-2">
-                    {a.titre || a.title || "Annonce"}
+                    {titreAffiche}
                   </div>
                   <div className="text-xs text-orange-600 font-black mt-1">
                     {montantUSD > 0 ? usd(montantUSD) : "Sur demande"}
@@ -353,7 +453,7 @@ export default function CategorieSlugPage() {
                   ) : null}
                 </div>
                 <div className="text-[10px] text-gray-500 mt-1.5 truncate">
-                  {a.commune || "Kinshasa"}
+                  {formatZoneAnnonce(a)}
                   {waShort ? ` • 0${waShort}` : ""}
                 </div>
               </div>
@@ -382,5 +482,4 @@ export default function CategorieSlugPage() {
       ) : null}
     </div>
   );
- }
-          
+}
