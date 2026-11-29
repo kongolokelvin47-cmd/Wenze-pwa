@@ -30,7 +30,12 @@ function readList(k: string): any[] {
 }
 
 function isAnnonceVisible(a: any): boolean {
-  if (!a || a.is_visible === false || a.statut === "masque" || a.statut === "expire") {
+  if (
+    !a ||
+    a.is_visible === false ||
+    a.statut === "masque" ||
+    a.statut === "expire"
+  ) {
     return false;
   }
   if (a.isFreemium || a.plan === "GRATUIT" || a.palier === "GRATUIT") {
@@ -68,21 +73,66 @@ function getBoutiqueIdentite(u: any, wa: string) {
   };
 }
 
-function tracerRecommandationDG(waCible: string, recommande: boolean, acteurWa: string) {
+function formatZoneBoutique(b: any): string {
+  const parts = [
+    b?.commune || "Kinshasa",
+    b?.quartier ? `Q/ ${b.quartier}` : "",
+    b?.province && b.province !== "Kinshasa" ? b.province : "",
+  ].filter(Boolean);
+  return parts.join(" • ");
+}
+
+function tracerRecommandationDG(
+  waCible: string,
+  recommande: boolean,
+  acteurWa: string,
+  nomBoutique?: string
+) {
   try {
     if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_journal");
-    const list = raw ? JSON.parse(raw) : [];
-    const arr = Array.isArray(list) ? list : [];
+    const arr = readList("wenze_journal");
     arr.push({
       id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action: recommande ? "BOUTIQUE_RECOMMANDEE_DG" : "BOUTIQUE_RETIRER_RECOMMANDATION_DG",
+      action: recommande
+        ? "BOUTIQUE_RECOMMANDEE_DG"
+        : "BOUTIQUE_RETIRER_RECOMMANDATION_DG",
       cibleWhatsapp: waCible,
       acteurWhatsapp: acteurWa,
       role: "dg",
       createdAt: new Date().toISOString(),
     });
     localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
+
+    const prevAct = readList("wenze_journal_activite");
+    const label = nomBoutique || `Boutique ${waCible.slice(-4)}`;
+    const msg = recommande
+      ? `Boutique recommandée par DG : "${label}"`
+      : `Recommandation DG retirée : "${label}"`;
+    const last = prevAct[0];
+    if (
+      !last ||
+      last.message !== msg ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      const entry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role: "dg",
+        type: "moderation",
+        message: msg,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prevAct].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
   } catch {}
 }
 
@@ -93,14 +143,16 @@ export default function BoutiquesPage() {
   const [filtre, setFiltre] = useState<"tout" | "recommande" | "gros">("tout");
 
   const chargerBoutiques = useCallback(() => {
-    const u: any = lireSession() || (() => {
-      try {
-        const r = localStorage.getItem("wenze_user");
-        return r ? JSON.parse(r) : null;
-      } catch {
-        return null;
-      }
-    })();
+    const u: any =
+      lireSession() ||
+      (() => {
+        try {
+          const r = localStorage.getItem("wenze_user");
+          return r ? JSON.parse(r) : null;
+        } catch {
+          return null;
+        }
+      })();
     setMoi(u);
 
     const annoncesBrutes = readList("wenze_annonces_list")
@@ -132,7 +184,10 @@ export default function BoutiquesPage() {
           wa,
           nom: ident.nom,
           marque: ident.marque,
+          province: a.province || vendeur.province || "Kinshasa",
           commune: a.commune || vendeur.commune || "Kinshasa",
+          quartier: a.quartier || vendeur.quartier || "",
+          avenue: a.avenue || vendeur.avenue || "",
           photo: vendeur.photo || vendeur.avatar || a.photo || "",
           annonces: [],
           recommandeParDG: false,
@@ -154,9 +209,11 @@ export default function BoutiquesPage() {
     if (typeof window === "undefined") return;
     const onSync = () => chargerBoutiques();
     window.addEventListener("storage", onSync);
+    window.addEventListener("wenze-update", onSync);
     window.addEventListener("wenze_annonces_updated", onSync);
     return () => {
       window.removeEventListener("storage", onSync);
+      window.removeEventListener("wenze-update", onSync);
       window.removeEventListener("wenze_annonces_updated", onSync);
     };
   }, [chargerBoutiques]);
@@ -169,6 +226,7 @@ export default function BoutiquesPage() {
   const peutVoirPrixGros = jeSuisDG || monRole === "grossiste";
   const voirTout = monRole !== "client" || jeSuisDG;
   const maCommune = moi?.commune || "Kinshasa";
+  const maProvince = moi?.province || "Kinshasa";
 
   const filtered = useMemo(() => {
     let list = [...boutiques];
@@ -190,22 +248,34 @@ export default function BoutiquesPage() {
         (b: any) =>
           (b.nom || "").toLowerCase().includes(s) ||
           (b.marque || "").toLowerCase().includes(s) ||
-          (b.commune || "").toLowerCase().includes(s)
+          (b.province || "").toLowerCase().includes(s) ||
+          (b.commune || "").toLowerCase().includes(s) ||
+          (b.quartier || "").toLowerCase().includes(s) ||
+          (b.avenue || "").toLowerCase().includes(s)
       );
     }
 
     return list.sort((a: any, b: any) => {
-      const aIci = (a.commune || "") === maCommune ? 0 : 1;
-      const bIci = (b.commune || "") === maCommune ? 0 : 1;
-      if (aIci !== bIci) return aIci - bIci;
+      const aCommune = (a.commune || "") === maCommune ? 0 : 1;
+      const bCommune = (b.commune || "") === maCommune ? 0 : 1;
+      if (aCommune !== bCommune) return aCommune - bCommune;
+
+      const aProv = (a.province || "") === maProvince ? 0 : 1;
+      const bProv = (b.province || "") === maProvince ? 0 : 1;
+      if (aProv !== bProv) return aProv - bProv;
+
       if (a.recommandeParDG !== b.recommandeParDG) {
         return a.recommandeParDG ? -1 : 1;
       }
       return b.annonces.length - a.annonces.length;
     });
-  }, [boutiques, voirTout, filtre, search, maCommune]);
+  }, [boutiques, voirTout, filtre, search, maCommune, maProvince]);
 
-  const toggleRecommandeBoutique = (wa: string, actuel: boolean) => {
+  const toggleRecommandeBoutique = (
+    wa: string,
+    actuel: boolean,
+    nomBoutique?: string
+  ) => {
     if (!jeSuisDG) return;
     const prochainEtat = !actuel;
     const list = readList("wenze_annonces_list").map((a: any) => {
@@ -217,8 +287,10 @@ export default function BoutiquesPage() {
     tracerRecommandationDG(
       wa,
       prochainEtat,
-      cleanWa(moi?.ownerWhatsapp || moi?.whatsapp || "dg")
+      cleanWa(moi?.ownerWhatsapp || moi?.whatsapp || "dg"),
+      nomBoutique
     );
+    window.dispatchEvent(new Event("wenze_annonces_updated"));
     chargerBoutiques();
   };
 
@@ -247,7 +319,7 @@ export default function BoutiquesPage() {
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Recherche boutique, Gombe, Lemba..."
+            placeholder="Recherche boutique, province, commune, quartier..."
             className="w-full border-2 pl-10 pr-4 py-3 rounded-full text-[13px] bg-[#FFFBF0] outline-none"
           />
           <span className="absolute left-3.5 top-1/2 -translate-y-1/2 text-gray-400">
@@ -303,7 +375,7 @@ export default function BoutiquesPage() {
         ) : peutVoirPrixGros && monRole === "grossiste" ? (
           <div className="bg-orange-50 border border-orange-200 rounded-2xl p-3.5">
             <p className="font-black text-[13px]">
-              🏭 Boutiques gros - Tout Kinshasa
+              🏭 Boutiques gros - Toute la RDC
             </p>
             <p className="text-[11px] text-gray-600 mt-0.5">
               Accès activé aux tarifs gros (Grossistes + DG) • 0 % commission.
@@ -388,7 +460,7 @@ export default function BoutiquesPage() {
                       {b.nom}
                     </p>
                     <p className="text-[11px] text-gray-500 truncate">
-                      {b.marque} • {b.commune}
+                      {b.marque} • {formatZoneBoutique(b)}
                     </p>
                     <p className="text-[11px] font-bold mt-0.5">
                       {b.annonces.length} annonce(s) • Dès {usd(prixMin)} /{" "}
@@ -407,7 +479,11 @@ export default function BoutiquesPage() {
                   <button
                     type="button"
                     onClick={() =>
-                      toggleRecommandeBoutique(b.wa, Boolean(b.recommandeParDG))
+                      toggleRecommandeBoutique(
+                        b.wa,
+                        Boolean(b.recommandeParDG),
+                        b.nom
+                      )
                     }
                     className={
                       "w-full py-2 text-[10px] font-black border-t " +
@@ -426,5 +502,4 @@ export default function BoutiquesPage() {
       </div>
     </div>
   );
- }
-          
+}
