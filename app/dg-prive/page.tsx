@@ -15,6 +15,35 @@ const prixCDFHelper = (usd: number, taux: number) => {
 
 const normaliserTel = (tel?: string) => String(tel || "").replace(/\D/g, "");
 
+const PROVINCES_RDC = [
+  "Kinshasa",
+  "Bas-Uele",
+  "Équateur",
+  "Haut-Katanga",
+  "Haut-Lomami",
+  "Haut-Uele",
+  "Ituri",
+  "Kasaï",
+  "Kasaï-Central",
+  "Kasaï-Oriental",
+  "Kongo-Central",
+  "Kwango",
+  "Kwilu",
+  "Lomami",
+  "Lualaba",
+  "Mai-Ndombe",
+  "Maniema",
+  "Mongala",
+  "Nord-Kivu",
+  "Nord-Ubangi",
+  "Sankuru",
+  "Sud-Kivu",
+  "Sud-Ubangi",
+  "Tanganyika",
+  "Tshopo",
+  "Tshuapa",
+];
+
 const COMMUNES_KIN = [
   "Gombe",
   "Kintambo",
@@ -80,7 +109,6 @@ export default function DashboardDG() {
     btn: "#111111",
   });
   const [filtreType, setFiltreType] = useState("TOUS");
-  const [motif, setMotif] = useState("");
   const [tombolaCfg, setTombolaCfg] = useState<any>({
     lot: "1 Telephone + 50.000 CDF",
     plafond: 100,
@@ -90,13 +118,13 @@ export default function DashboardDG() {
     statut: "FERMEE",
   });
   const [tempsTombola, setTempsTombola] = useState("");
-  const [notifsPerso, setNotifsPerso] = useState<any[]>([]);
   const [titreAnnonce, setTitreAnnonce] = useState("");
   const [msgAnnonce, setMsgAnnonce] = useState("");
   const [cibleAnnonce, setCibleAnnonce] = useState("TOUS");
   const [personneAnnonce, setPersonneAnnonce] = useState("");
   const [nomNouveau, setNomNouveau] = useState("");
   const [telNouveau, setTelNouveau] = useState("");
+  const [provinceNouveau, setProvinceNouveau] = useState("Kinshasa");
   const [communeNouveau, setCommuneNouveau] = useState("Gombe");
   const [roleNouveau, setRoleNouveau] = useState("SUPERVISEUR");
   const [membreSelectionne, setMembreSelectionne] = useState<any>(null);
@@ -127,7 +155,6 @@ export default function DashboardDG() {
     (() => void) | null
   >(null);
   const [derniereSauvegarde, setDerniereSauvegarde] = useState("");
-  const [sauvegardeAuto, setSauvegardeAuto] = useState(true);
   const [periodeStats, setPeriodeStats] = useState("MOIS");
   const [journal, setJournal] = useState<any[]>([]);
   const [commissions, setCommissions] = useState<any[]>([]);
@@ -140,8 +167,15 @@ export default function DashboardDG() {
   const [showPreuve, setShowPreuve] = useState<any>(null);
   const [showTransfertZone, setShowTransfertZone] = useState<any>(null);
   const [politiqueNotes, setPolitiqueNotes] = useState(
-    "Validation sous 24h max • Preuve de paiement obligatoire • Zéro doublon Tombola"
+    "Validation sous 24h max • Preuve de paiement obligatoire • Zéro doublon Tombola • Couverture RDC"
   );
+
+  // ===== STATISTIQUES CONSOMMATION SERVEUR & CONTRÔLE =====
+  const [latenceMs, setLatenceMs] = useState<number | null>(null);
+  const [nbRequetesSync, setNbRequetesSync] = useState(0);
+  const [nbErreursSync, setNbErreursSync] = useState(0);
+  const [derniereSyncAt, setDerniereSyncAt] = useState<string>("");
+  const [stockageLocalKo, setStockageLocalKo] = useState<number>(0);
 
   // ===== HELPERS =====
   const show = useCallback((m: string) => {
@@ -156,22 +190,80 @@ export default function DashboardDG() {
     [tauxCDF]
   );
 
-  const ajouterFileAttente = useCallback((item: any) => {
-    setFileAttente((prev) => {
-      const maj = [
-        {
-          id: "queue-" + Date.now() + "-" + Math.random().toString(36).slice(2, 5),
-          date: new Date().toISOString(),
-          ...item,
-        },
-        ...prev,
-      ];
-      try {
-        localStorage.setItem("wenze_file_attente", JSON.stringify(maj));
-      } catch {}
-      return maj;
-    });
+  const calculerStockageLocalKo = useCallback(() => {
+    if (typeof window === "undefined") return 0;
+    try {
+      let totalOctets = 0;
+      for (let i = 0; i < localStorage.length; i++) {
+        const k = localStorage.key(i) || "";
+        const v = localStorage.getItem(k) || "";
+        totalOctets += (k.length + v.length) * 2;
+      }
+      return Math.round((totalOctets / 1024) * 10) / 10;
+    } catch {
+      return 0;
+    }
   }, []);
+
+  const pousserJournalActiviteDG = useCallback((message: string) => {
+    if (typeof window === "undefined") return;
+    try {
+      const rawAct = localStorage.getItem("wenze_journal_activite");
+      const parsedAct = rawAct ? JSON.parse(rawAct) : [];
+      const prevAct = Array.isArray(parsedAct) ? parsedAct : [];
+      const last = prevAct[0];
+      if (
+        !last ||
+        last.message !== message ||
+        Date.now() - Number(last.ts || 0) >= 4000
+      ) {
+        const entry = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          ts: Date.now(),
+          date: new Date().toLocaleString("fr-FR", {
+            day: "2-digit",
+            month: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          role: "dg",
+          type: "dg",
+          message,
+        };
+        localStorage.setItem(
+          "wenze_journal_activite",
+          JSON.stringify([entry, ...prevAct].slice(0, 60))
+        );
+        window.dispatchEvent(new Event("wenze-update"));
+      }
+    } catch {}
+  }, []);
+
+  const ajouterFileAttente = useCallback(
+    (item: any) => {
+      setFileAttente((prev) => {
+        const maj = [
+          {
+            id:
+              "queue-" +
+              Date.now() +
+              "-" +
+              Math.random().toString(36).slice(2, 5),
+            date: new Date().toISOString(),
+            ...item,
+          },
+          ...prev,
+        ];
+        try {
+          localStorage.setItem("wenze_file_attente", JSON.stringify(maj));
+          setStockageLocalKo(calculerStockageLocalKo());
+          window.dispatchEvent(new Event("wenze-update"));
+        } catch {}
+        return maj;
+      });
+    },
+    [calculerStockageLocalKo]
+  );
 
   const envoyerAlerteTelegram = useCallback(
     async (titre: string, message: string, forcer = false) => {
@@ -214,6 +306,9 @@ export default function DashboardDG() {
       apres: any,
       avant?: any
     ) => {
+      pousserJournalActiviteDG(
+        `DG • ${action}${cible_type ? ` (${cible_type})` : ""}`
+      );
       if (!supabase) return;
       const { error } = await supabase.from("wenze_journal").insert({
         acteur: "DG",
@@ -226,7 +321,7 @@ export default function DashboardDG() {
       });
       if (error) console.error("Erreur journal DG:", error.message);
     },
-    []
+    [pousserJournalActiviteDG]
   );
 
   const demanderCodeTelegram = useCallback(
@@ -241,6 +336,7 @@ export default function DashboardDG() {
         });
         const data = await res.json().catch(() => ({}));
         if (!res.ok || !data.ok) {
+          setNbErreursSync((e) => e + 1);
           show(`❌ Telegram : ${data?.error || "échec d'envoi du code"}`);
           return;
         }
@@ -249,6 +345,7 @@ export default function DashboardDG() {
         setShowTelegramModal(true);
         show("📲 Code OTP à 6 chiffres envoyé sur ton Telegram");
       } catch {
+        setNbErreursSync((e) => e + 1);
         show("❌ API /api/dg-telegram indisponible");
       } finally {
         setEnvoiTelegramEnCours(false);
@@ -273,6 +370,7 @@ export default function DashboardDG() {
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data.ok) {
+        setNbErreursSync((e) => e + 1);
         return show(`❌ ${data?.error || "Code Telegram incorrect"}`);
       }
 
@@ -283,6 +381,7 @@ export default function DashboardDG() {
       if (callback) callback();
       show("✅ Vérification Telegram OK");
     } catch {
+      setNbErreursSync((e) => e + 1);
       show("❌ Erreur lors de la vérification Telegram");
     } finally {
       setEnvoiTelegramEnCours(false);
@@ -291,14 +390,36 @@ export default function DashboardDG() {
 
   // ===== CHARGER =====
   const charger = useCallback(async () => {
+    setStockageLocalKo(calculerStockageLocalKo());
     if (!supabase) return;
+    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+    setNbRequetesSync((n) => n + 11);
+
     const [m, b, c, p, a, pr, cfg, t, np, j, comm] = await Promise.all([
-      supabase.from("membres").select("*").order("created_at", { ascending: false }),
-      supabase.from("boutiques").select("*").order("created_at", { ascending: false }),
-      supabase.from("clients").select("*").order("created_at", { ascending: false }),
-      supabase.from("paiements").select("*").order("created_at", { ascending: false }),
-      supabase.from("annonces").select("*").order("created_at", { ascending: false }),
-      supabase.from("problemes").select("*").order("created_at", { ascending: false }),
+      supabase
+        .from("membres")
+        .select("*")
+        .order("created_at", { ascending: false }),
+      supabase
+        .from("boutiques")
+        .select("*")
+        .order("created_at", { ascending: false }),
+      supabase
+        .from("clients")
+        .select("*")
+        .order("created_at", { ascending: false }),
+      supabase
+        .from("paiements")
+        .select("*")
+        .order("created_at", { ascending: false }),
+      supabase
+        .from("annonces")
+        .select("*")
+        .order("created_at", { ascending: false }),
+      supabase
+        .from("problemes")
+        .select("*")
+        .order("created_at", { ascending: false }),
       supabase.from("config_publique").select("*").eq("id", 1).maybeSingle(),
       supabase.from("tombola_config").select("*").eq("id", 1).maybeSingle(),
       supabase
@@ -316,6 +437,18 @@ export default function DashboardDG() {
         .select("*")
         .order("created_at", { ascending: false }),
     ]);
+
+    const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+    setLatenceMs(Math.max(1, Math.round(t1 - t0)));
+    setDerniereSyncAt(new Date().toLocaleTimeString("fr-FR"));
+
+    const erreursLot = [m, b, c, p, a, pr, cfg, t, np, j, comm].filter(
+      (r) => r?.error
+    ).length;
+    if (erreursLot > 0) {
+      setNbErreursSync((e) => e + erreursLot);
+    }
+
     if (m.data) setMembres(m.data);
     if (b.data) setBoutiques(b.data);
     if (c.data) setClients(c.data);
@@ -352,18 +485,31 @@ export default function DashboardDG() {
       }
     }
     if (t.data) setTombolaCfg((prev: any) => ({ ...prev, ...t.data }));
-    if (np.data) setNotifsPerso(np.data);
     if (j.data) setJournal(j.data);
     if (comm.data) setCommissions(comm.data);
-  }, []);
+  }, [calculerStockageLocalKo]);
 
-  // ===== EFFETS =====
+  // ===== EFFETS & SYNCHRONISATION TEMPS RÉEL =====
   useEffect(() => {
-    charger();
+    void charger();
     setEnLigne(typeof navigator !== "undefined" ? navigator.onLine : true);
     const majLigne = () => setEnLigne(navigator.onLine);
+    const onLocalSync = () => {
+      setStockageLocalKo(calculerStockageLocalKo());
+      try {
+        setFileAttente(
+          JSON.parse(localStorage.getItem("wenze_file_attente") || "[]")
+        );
+      } catch {}
+    };
+
     window.addEventListener("online", majLigne);
     window.addEventListener("offline", majLigne);
+    window.addEventListener("storage", onLocalSync);
+    window.addEventListener("wenze-update", onLocalSync);
+    window.addEventListener("wenze_annonces_updated", onLocalSync);
+    window.addEventListener("wenze_abonnements_updated", onLocalSync);
+
     try {
       setFileAttente(
         JSON.parse(localStorage.getItem("wenze_file_attente") || "[]")
@@ -371,40 +517,91 @@ export default function DashboardDG() {
       const savedDate = localStorage.getItem("wenze_derniere_sauvegarde");
       if (savedDate) setDerniereSauvegarde(savedDate);
     } catch {}
+
     if (!supabase) {
       return () => {
         window.removeEventListener("online", majLigne);
         window.removeEventListener("offline", majLigne);
+        window.removeEventListener("storage", onLocalSync);
+        window.removeEventListener("wenze-update", onLocalSync);
+        window.removeEventListener("wenze_annonces_updated", onLocalSync);
+        window.removeEventListener("wenze_abonnements_updated", onLocalSync);
       };
     }
+
     const ch = supabase
       .channel("wenze-dg")
-      .on("postgres_changes", { event: "*", schema: "public", table: "membres" }, charger)
-      .on("postgres_changes", { event: "*", schema: "public", table: "boutiques" }, charger)
-      .on("postgres_changes", { event: "*", schema: "public", table: "clients" }, charger)
-      .on("postgres_changes", { event: "*", schema: "public", table: "paiements" }, charger)
-      .on("postgres_changes", { event: "*", schema: "public", table: "annonces" }, charger)
-      .on("postgres_changes", { event: "*", schema: "public", table: "problemes" }, charger)
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "membres" },
+        charger
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "boutiques" },
+        charger
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "clients" },
+        charger
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "paiements" },
+        charger
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "annonces" },
+        charger
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "problemes" },
+        charger
+      )
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "tombola_config" },
         (pay: any) => {
-          if (pay.new) setTombolaCfg((prev: any) => ({ ...prev, ...pay.new }));
-          charger();
+          if (pay.new)
+            setTombolaCfg((prev: any) => ({ ...prev, ...pay.new }));
+          void charger();
         }
       )
-      .on("postgres_changes", { event: "*", schema: "public", table: "notifications_perso" }, charger)
-      .on("postgres_changes", { event: "*", schema: "public", table: "wenze_journal" }, charger)
-      .on("postgres_changes", { event: "*", schema: "public", table: "wenze_commissions" }, charger)
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "notifications_perso" },
+        charger
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "wenze_journal" },
+        charger
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: "wenze_commissions" },
+        charger
+      )
       .subscribe();
-    const interval = setInterval(charger, 15000);
+
+    const interval = setInterval(() => {
+      void charger();
+    }, 15000);
+
     return () => {
       supabase.removeChannel(ch);
       clearInterval(interval);
       window.removeEventListener("online", majLigne);
       window.removeEventListener("offline", majLigne);
+      window.removeEventListener("storage", onLocalSync);
+      window.removeEventListener("wenze-update", onLocalSync);
+      window.removeEventListener("wenze_annonces_updated", onLocalSync);
+      window.removeEventListener("wenze_abonnements_updated", onLocalSync);
     };
-  }, [charger]);
+  }, [charger, calculerStockageLocalKo]);
 
   useEffect(() => {
     if (!tombolaCfg?.date_fin || !tombolaCfg?.active) return;
@@ -425,7 +622,11 @@ export default function DashboardDG() {
   useEffect(() => {
     const el = document.getElementById("onglet-" + onglet);
     if (el) {
-      el.scrollIntoView({ behavior: "smooth", inline: "center", block: "nearest" });
+      el.scrollIntoView({
+        behavior: "smooth",
+        inline: "center",
+        block: "nearest",
+      });
     }
   }, [onglet]);
 
@@ -455,6 +656,19 @@ export default function DashboardDG() {
     .reduce((s: number, c: any) => s + Number(c.montant_commission_cdf || 0), 0);
   const benefice = revenuWenze - totalCommissionsValidees;
 
+  const totalEnregistrementsServeur =
+    membres.length +
+    boutiques.length +
+    clients.length +
+    paiements.length +
+    annonces.length +
+    problemes.length +
+    commissions.length +
+    journal.length;
+
+  const volumeEstimeKo =
+    Math.round(totalEnregistrementsServeur * 1.4 * 10) / 10;
+
   // ===== FILTRE PERIODE =====
   const dansPeriode = (dateStr: string) => {
     if (!dateStr) return true;
@@ -478,7 +692,8 @@ export default function DashboardDG() {
     (codeInvitation: string) => {
       const boutInv = boutiques.filter(
         (b) =>
-          (b.code_invitation === codeInvitation || b.code_amb === codeInvitation) &&
+          (b.code_invitation === codeInvitation ||
+            b.code_amb === codeInvitation) &&
           estActif(b.statut) &&
           estPublic(b.type_public || b.type || "BOUTIQUE")
       );
@@ -557,7 +772,7 @@ export default function DashboardDG() {
     });
   }, [participants]);
 
-  // ===== LOGISTIQUE : COUVERTURE DES 23 COMMUNES =====
+  // ===== LOGISTIQUE : COUVERTURE DES 23 COMMUNES & RDC =====
   const statsZones = useMemo(() => {
     return COMMUNES_KIN.map((commune) => {
       const supsZone = sup.filter(
@@ -566,13 +781,16 @@ export default function DashboardDG() {
           m.statut === "ACTIF"
       );
       const ambsZone = amb.filter(
-        (m) => String(m.commune || "").toLowerCase() === commune.toLowerCase()
+        (m) =>
+          String(m.commune || "").toLowerCase() === commune.toLowerCase()
       );
       const boutsZone = boutiques.filter(
-      (b) => String(b.commune || "").toLowerCase() === commune.toLowerCase()
+        (b) =>
+          String(b.commune || "").toLowerCase() === commune.toLowerCase()
       );
       const clisZone = clients.filter(
-        (c) => String(c.commune || "").toLowerCase() === commune.toLowerCase()
+        (c) =>
+          String(c.commune || "").toLowerCase() === commune.toLowerCase()
       );
       return {
         commune,
@@ -586,6 +804,14 @@ export default function DashboardDG() {
   }, [sup, amb, boutiques, clients]);
 
   const zonesSansSuperviseur = statsZones.filter((z) => !z.couverte);
+
+  const provincesCouvertesRDC = useMemo(() => {
+    const actives = new Set<string>();
+    [...membres, ...boutiques, ...clients].forEach((row: any) => {
+      if (row?.province) actives.add(String(row.province).trim());
+    });
+    return actives.size;
+  }, [membres, boutiques, clients]);
 
   // ===== DETTES / CACHEES =====
   const boutiquesCachees = boutiques.filter((b) => {
@@ -661,10 +887,12 @@ export default function DashboardDG() {
       });
       const j = await res.json().catch(() => ({}));
       if (!res.ok || !j.ok) {
+        setNbErreursSync((e) => e + 1);
         setLoadingAuth(false);
         return show(j?.error ? `❌ ${j.error}` : "❌ PIN incorrect");
       }
     } catch {
+      setNbErreursSync((e) => e + 1);
       setLoadingAuth(false);
       return show("❌ API /api/dg-login indisponible");
     }
@@ -673,7 +901,9 @@ export default function DashboardDG() {
     await demanderCodeTelegram(() => {
       setOk(true);
       setPin("");
-      ecrireJournalDG("CONNEXION", "DG", null, { via: "PIN + Telegram OTP" });
+      void ecrireJournalDG("CONNEXION", "DG", null, {
+        via: "PIN + Telegram OTP",
+      });
       void envoyerAlerteTelegram(
         "Connexion Bureau DG",
         `Accès validé sur WENZE DG Privé le ${new Date().toLocaleString("fr-FR")}.`,
@@ -738,7 +968,7 @@ export default function DashboardDG() {
       nom: nomNouveau.trim(),
       telephone: telNouveau.trim(),
       commune: communeNouveau,
-      province: "Kinshasa",
+      province: provinceNouveau || "Kinshasa",
       role: roleNouveau,
       code_pro: codePro,
       statut: "ACTIF",
@@ -759,13 +989,19 @@ export default function DashboardDG() {
       .single();
 
     if (error) {
+      setNbErreursSync((e) => e + 1);
       return show("❌ Erreur création membre : " + error.message);
     }
 
-    await ecrireJournalDG("CREATION_MEMBRE", "MEMBRE", data?.id || codePro, data);
+    await ecrireJournalDG(
+      "CREATION_MEMBRE",
+      "MEMBRE",
+      data?.id || codePro,
+      data
+    );
     void envoyerAlerteTelegram(
       `Nouveau ${roleNouveau}`,
-      `Nom : ${nouveauMembre.nom}\nZone : ${communeNouveau}\nCode Pro : <code>${codePro}</code>`
+      `Nom : ${nouveauMembre.nom}\nZone : ${communeNouveau} (${provinceNouveau})\nCode Pro : <code>${codePro}</code>`
     );
 
     setNomNouveau("");
@@ -781,7 +1017,10 @@ export default function DashboardDG() {
       .from("membres")
       .update({ statut: nouveauStatut })
       .eq("id", m.id);
-    if (error) return show("❌ Erreur : " + error.message);
+    if (error) {
+      setNbErreursSync((e) => e + 1);
+      return show("❌ Erreur : " + error.message);
+    }
     await ecrireJournalDG(
       "STATUT_MEMBRE",
       "MEMBRE",
@@ -800,7 +1039,10 @@ export default function DashboardDG() {
       .from("boutiques")
       .update({ statut: "VALIDEE", motif_suspension: null })
       .eq("id", b.id);
-    if (error) return show("❌ Erreur : " + error.message);
+    if (error) {
+      setNbErreursSync((e) => e + 1);
+      return show("❌ Erreur : " + error.message);
+    }
     await ecrireJournalDG("VALIDATION_BOUTIQUE", "BOUTIQUE", b.id, {
       statut: "VALIDEE",
     });
@@ -835,7 +1077,10 @@ export default function DashboardDG() {
       })
       .eq("id", item.id);
 
-    if (error) return show("❌ Erreur suspension : " + error.message);
+    if (error) {
+      setNbErreursSync((e) => e + 1);
+      return show("❌ Erreur suspension : " + error.message);
+    }
 
     await ecrireJournalDG("SUSPENSION", table.toUpperCase(), item.id, {
       motif: motifFinal,
@@ -857,9 +1102,16 @@ export default function DashboardDG() {
     if (!supabase) return;
     const { error } = await supabase
       .from("paiements")
-      .update({ statut: "PAYE", valide_par: "DG", valide_le: new Date().toISOString() })
+      .update({
+        statut: "PAYE",
+        valide_par: "DG",
+        valide_le: new Date().toISOString(),
+      })
       .eq("id", p.id);
-    if (error) return show("❌ Erreur paiement : " + error.message);
+    if (error) {
+      setNbErreursSync((e) => e + 1);
+      return show("❌ Erreur paiement : " + error.message);
+    }
 
     if (p.boutique_id) {
       await supabase
@@ -886,7 +1138,10 @@ export default function DashboardDG() {
       .from("wenze_commissions")
       .update({ statut })
       .eq("id", c.id);
-    if (error) return show("❌ Erreur commission : " + error.message);
+    if (error) {
+      setNbErreursSync((e) => e + 1);
+      return show("❌ Erreur commission : " + error.message);
+    }
     await ecrireJournalDG("COMMISSION_" + statut, "COMMISSION", c.id, {
       statut,
       montant: c.montant_commission_cdf,
@@ -940,7 +1195,10 @@ export default function DashboardDG() {
     };
 
     const { error } = await supabase.from("tombola_config").upsert(maj);
-    if (error) return show("❌ Erreur tombola : " + error.message);
+    if (error) {
+      setNbErreursSync((e) => e + 1);
+      return show("❌ Erreur tombola : " + error.message);
+    }
 
     await ecrireJournalDG(
       lancer ? "TOMBOLA_OUVERTE" : "TOMBOLA_CLOTUREE",
@@ -955,7 +1213,8 @@ export default function DashboardDG() {
     show(lancer ? "🎉 Tombola ouverte" : "🏁 Tombola clôturée");
     await charger();
   };
-    // ===== PARAMETRES, POLITIQUE & CHANGEMENT PIN =====
+
+  // ===== PARAMETRES, POLITIQUE & CHANGEMENT PIN =====
   const sauvegarderParametres = async () => {
     if (!supabase) return;
     const payload = {
@@ -975,12 +1234,16 @@ export default function DashboardDG() {
     };
 
     const { error } = await supabase.from("config_publique").upsert(payload);
-    if (error) return show("❌ Erreur sauvegarde : " + error.message);
+    if (error) {
+      setNbErreursSync((e) => e + 1);
+      return show("❌ Erreur sauvegarde : " + error.message);
+    }
 
     const horodatage = new Date().toLocaleString("fr-FR");
     setDerniereSauvegarde(horodatage);
     try {
       localStorage.setItem("wenze_derniere_sauvegarde", horodatage);
+      setStockageLocalKo(calculerStockageLocalKo());
     } catch {}
 
     await ecrireJournalDG("MAJ_PARAMETRES", "CONFIG", 1, {
@@ -1016,6 +1279,7 @@ export default function DashboardDG() {
         });
         const j = await res.json().catch(() => ({}));
         if (!res.ok || !j.ok) {
+          setNbErreursSync((e) => e + 1);
           return show(`❌ ${j?.error || "Échec changement PIN"}`);
         }
         setPinActuel("");
@@ -1031,6 +1295,7 @@ export default function DashboardDG() {
         );
         show("✅ PIN DG mis à jour avec succès");
       } catch {
+        setNbErreursSync((e) => e + 1);
         show("❌ API /api/dg-change-pin indisponible");
       }
     });
@@ -1049,7 +1314,10 @@ export default function DashboardDG() {
     setFileAttente([]);
     try {
       localStorage.removeItem("wenze_file_attente");
+      setStockageLocalKo(calculerStockageLocalKo());
+      window.dispatchEvent(new Event("wenze-update"));
     } catch {}
+    await ecrireJournalDG("SYNC_FILE_HORS_LIGNE", "FILE", null, { traites });
     show(`✅ ${traites} opération(s) synchronisée(s)`);
     await charger();
   };
@@ -1066,6 +1334,14 @@ export default function DashboardDG() {
       paiements,
       commissions,
       tombolaCfg,
+      serveurStats: {
+        latenceMs,
+        nbRequetesSync,
+        nbErreursSync,
+        totalEnregistrementsServeur,
+        volumeEstimeKo,
+        stockageLocalKo,
+      },
     };
     const blob = new Blob([JSON.stringify(snapshot, null, 2)], {
       type: "application/json",
@@ -1076,6 +1352,9 @@ export default function DashboardDG() {
     a.download = `wenze-dg-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
+    void ecrireJournalDG("EXPORT_SAUVEGARDE_JSON", "BACKUP", null, {
+      lignes: totalEnregistrementsServeur,
+    });
     show("💾 Sauvegarde JSON téléchargée");
   };
 
@@ -1086,7 +1365,7 @@ export default function DashboardDG() {
         <div className="w-full max-w-[420px] bg-[#181B22] border border-white/10 rounded-3xl p-6 shadow-2xl">
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-bold tracking-widest uppercase px-3 py-1 rounded-full bg-orange-500/20 text-orange-400">
-              Direction Générale • Kinshasa
+              Direction Générale • RDC
             </span>
             <span
               className={`text-[11px] font-bold ${
@@ -1157,7 +1436,9 @@ export default function DashboardDG() {
                 inputMode="numeric"
                 maxLength={6}
                 value={codeTelegram}
-                onChange={(e) => setCodeTelegram(e.target.value.replace(/\D/g, ""))}
+                onChange={(e) =>
+                  setCodeTelegram(e.target.value.replace(/\D/g, ""))
+                }
                 placeholder="000000"
                 className="w-full mt-4 bg-[#0F1115] border border-white/20 rounded-2xl px-4 py-3 text-center text-2xl tracking-[0.35em] font-black"
               />
@@ -1187,6 +1468,7 @@ export default function DashboardDG() {
       </div>
     );
   }
+
   // ===== FILTRES DE RECHERCHE =====
   const q = recherche.trim().toLowerCase();
   const membresFiltres = membres.filter(
@@ -1195,6 +1477,7 @@ export default function DashboardDG() {
       String(m.nom || "").toLowerCase().includes(q) ||
       String(m.code_pro || "").toLowerCase().includes(q) ||
       String(m.commune || "").toLowerCase().includes(q) ||
+      String(m.province || "").toLowerCase().includes(q) ||
       String(m.telephone || "").includes(q)
   );
   const boutiquesFiltrees = boutiques.filter(
@@ -1202,6 +1485,7 @@ export default function DashboardDG() {
       !q ||
       String(b.nomEtablissement || b.nom || "").toLowerCase().includes(q) ||
       String(b.commune || "").toLowerCase().includes(q) ||
+      String(b.province || "").toLowerCase().includes(q) ||
       String(b.telephone || "").includes(q)
   );
   const clientsFiltres = clients.filter(
@@ -1209,6 +1493,7 @@ export default function DashboardDG() {
       !q ||
       String(c.nom || "").toLowerCase().includes(q) ||
       String(c.commune || "").toLowerCase().includes(q) ||
+      String(c.province || "").toLowerCase().includes(q) ||
       String(c.telephone || "").includes(q)
   );
   const paiementsFiltres = paiements.filter((p) => {
@@ -1243,12 +1528,17 @@ export default function DashboardDG() {
               >
                 {enLigne ? "EN LIGNE" : "HORS-LIGNE"}
               </span>
+              {latenceMs !== null && (
+                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-white/10 text-sky-300">
+                  ⚡ {latenceMs} ms
+                </span>
+              )}
             </div>
             <p className="text-[11px] text-gray-400">
               1 USD = {tauxCDF.toLocaleString("fr-FR")} CDF • Comm. Amb :{" "}
-              {commissionAmb}% • Zones couvertes :{" "}
+              {commissionAmb}% • Kinshasa :{" "}
               {COMMUNES_KIN.length - zonesSansSuperviseur.length}/
-              {COMMUNES_KIN.length}
+              {COMMUNES_KIN.length} • RDC : {provincesCouvertesRDC}/26 prov.
             </p>
           </div>
 
@@ -1310,7 +1600,7 @@ export default function DashboardDG() {
           <input
             value={recherche}
             onChange={(e) => setRecherche(e.target.value)}
-            placeholder="🔍 Rechercher membre, code pro, boutique, commune, téléphone..."
+            placeholder="🔍 Rechercher membre, code pro, boutique, commune, province, téléphone..."
             className="flex-1 bg-white border border-gray-200 rounded-2xl px-4 py-2.5 text-xs font-medium"
           />
           {recherche && (
@@ -1324,11 +1614,13 @@ export default function DashboardDG() {
           )}
         </div>
 
-        {/* ===== 1. DASHBOARD EXÉCUTIF ===== */}
+        {/* ===== 1. DASHBOARD EXÉCUTIF & CONSOMMATION SERVEUR ===== */}
         {onglet === "DASH" && (
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="font-black text-base">📊 Pilotage & Statistiques</h2>
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <h2 className="font-black text-base">
+                📊 Pilotage, Contrôle &amp; Consommation Serveur
+              </h2>
               <div className="flex gap-1 bg-white p-1 rounded-xl border">
                 {["JOUR", "SEMAINE", "MOIS", "ANNEE", "TOUT"].map((p) => (
                   <button
@@ -1375,7 +1667,7 @@ export default function DashboardDG() {
 
               <div className="bg-white p-4 rounded-2xl border">
                 <p className="text-[11px] text-gray-500 font-bold">
-                  Réseau Kinshasa
+                  Réseau RDC ({provincesCouvertesRDC}/26 prov.)
                 </p>
                 <p className="text-lg font-black mt-1">
                   {boutiques.length} Boutiques • {clients.length} Clients
@@ -1388,7 +1680,7 @@ export default function DashboardDG() {
 
               <div className="bg-white p-4 rounded-2xl border">
                 <p className="text-[11px] text-gray-500 font-bold">
-                  Force Terrain & Alertes
+                  Force Terrain &amp; Alertes
                 </p>
                 <p className="text-lg font-black mt-1">
                   {sup.length} Sup • {amb.length} Amb
@@ -1397,6 +1689,89 @@ export default function DashboardDG() {
                   {paiementsEnAttente.length} paie. attente •{" "}
                   {boutiquesCachees.length} dettes
                 </p>
+              </div>
+            </div>
+
+            {/* CONSOMMATION SERVEUR & CONTRÔLE TECHNIQUE */}
+            <div className="bg-white p-4 rounded-2xl border space-y-3">
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <h3 className="text-xs font-black uppercase tracking-wider text-gray-800">
+                  🖥️ Statistiques Consommation Serveur &amp; Contrôle Flux
+                </h3>
+                <span className="text-[11px] font-bold text-gray-500">
+                  {derniereSyncAt
+                    ? `Dernière synchro : ${derniereSyncAt}`
+                    : "En attente de synchro"}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
+                <div className="bg-gray-50 p-3 rounded-xl border">
+                  <span className="text-[11px] text-gray-500 block">
+                    Latence Réponse Serveur
+                  </span>
+                  <b className="text-base font-black text-sky-700">
+                    {latenceMs !== null ? `${latenceMs} ms` : "—"}
+                  </b>
+                  <span className="text-[10px] text-gray-400 block">
+                    Poller auto : 15s + Realtime
+                  </span>
+                </div>
+
+                <div className="bg-gray-50 p-3 rounded-xl border">
+                  <span className="text-[11px] text-gray-500 block">
+                    Requêtes &amp; Erreurs Session
+                  </span>
+                  <b className="text-base font-black">
+                    {nbRequetesSync} req.
+                  </b>
+                  <span
+                    className={`text-[10px] font-bold block ${
+                      nbErreursSync > 0 ? "text-red-600" : "text-emerald-600"
+                    }`}
+                  >
+                    {nbErreursSync} erreur(s) détectée(s)
+                  </span>
+                </div>
+
+                <div className="bg-gray-50 p-3 rounded-xl border">
+                  <span className="text-[11px] text-gray-500 block">
+                    Volume Lignes &amp; Estimation DB
+                  </span>
+                  <b className="text-base font-black">
+                    {totalEnregistrementsServeur} lignes
+                  </b>
+                  <span className="text-[10px] text-gray-500 block">
+                    ~{volumeEstimeKo} Ko payload cumulé
+                  </span>
+                </div>
+
+                <div className="bg-gray-50 p-3 rounded-xl border">
+                  <span className="text-[11px] text-gray-500 block">
+                    Cache Local &amp; File Hors-Ligne
+                  </span>
+                  <b className="text-base font-black">
+                    {stockageLocalKo} Ko
+                  </b>
+                  <span className="text-[10px] text-amber-700 font-bold block">
+                    {fileAttente.length} opération(s) en file
+                  </span>
+                </div>
+              </div>
+
+              <div className="text-[11px] text-gray-600 bg-[#FFFBF0] border border-amber-200/70 rounded-xl p-2.5 flex flex-wrap gap-x-4 gap-y-1">
+                <span>
+                  Annonces : <b>{annonces.length}</b>
+                </span>
+                <span>
+                  Journal audit : <b>{journal.length}</b>
+                </span>
+                <span>
+                  Commissions : <b>{commissions.length}</b>
+                </span>
+                <span>
+                  Problèmes : <b>{problemes.length}</b>
+                </span>
               </div>
             </div>
 
@@ -1411,7 +1786,7 @@ export default function DashboardDG() {
               </div>
 
               <div className="bg-white p-4 rounded-2xl border">
-                <p className="text-xs font-black">Surveillance & Conformité</p>
+                <p className="text-xs font-black">Surveillance &amp; Conformité</p>
                 <p className="text-xs text-gray-600 mt-2">
                   • Suspects doublons Tombola :{" "}
                   <b className="text-red-600">{suspectsTombola.length}</b>
@@ -1428,14 +1803,15 @@ export default function DashboardDG() {
             </div>
           </div>
         )}
-     {/* ===== 2. MEMBRES (SUPERVISEURS & AMBASSADEURS) ===== */}
+
+        {/* ===== 2. MEMBRES (SUPERVISEURS & AMBASSADEURS) ===== */}
         {onglet === "MEMBRES" && (
           <div className="space-y-4">
             <div className="bg-white p-4 rounded-2xl border space-y-3">
               <h2 className="font-black text-sm">
-                ➕ Créer un Superviseur ou Ambassadeur
+                ➕ Créer un Superviseur ou Ambassadeur (RDC)
               </h2>
-              <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
+              <div className="grid grid-cols-1 md:grid-cols-5 gap-2">
                 <input
                   value={nomNouveau}
                   onChange={(e) => setNomNouveau(e.target.value)}
@@ -1448,6 +1824,17 @@ export default function DashboardDG() {
                   placeholder="WhatsApp (+243...)"
                   className="border rounded-xl px-3 py-2 text-xs"
                 />
+                <select
+                  value={provinceNouveau}
+                  onChange={(e) => setProvinceNouveau(e.target.value)}
+                  className="border rounded-xl px-3 py-2 text-xs"
+                >
+                  {PROVINCES_RDC.map((pr) => (
+                    <option key={pr} value={pr}>
+                      {pr}
+                    </option>
+                  ))}
+                </select>
                 <select
                   value={communeNouveau}
                   onChange={(e) => setCommuneNouveau(e.target.value)}
@@ -1473,7 +1860,7 @@ export default function DashboardDG() {
                 onClick={() => void creerMembre(false)}
                 className="bg-black text-white px-4 py-2.5 rounded-xl text-xs font-black"
               >
-                Créer & Générer Code Pro
+                Créer &amp; Générer Code Pro
               </button>
             </div>
 
@@ -1519,8 +1906,8 @@ export default function DashboardDG() {
                       <span className="text-orange-600">({m.code_pro})</span>
                     </p>
                     <p className="text-[11px] text-gray-500">
-                      {m.role} • {m.commune} • {m.telephone} • Statut :{" "}
-                      <b>{m.statut}</b>
+                      {m.role} • {m.commune} ({m.province || "RDC"}) •{" "}
+                      {m.telephone} • Statut : <b>{m.statut}</b>
                     </p>
                   </div>
                   <div className="flex gap-1.5">
@@ -1546,6 +1933,7 @@ export default function DashboardDG() {
             </div>
           </div>
         )}
+
         {/* ===== 3. BOUTIQUES ===== */}
         {onglet === "BOUTIQUES" && (
           <div className="space-y-2">
@@ -1562,8 +1950,8 @@ export default function DashboardDG() {
                     {b.nomEtablissement || b.nom || "Boutique"}
                   </p>
                   <p className="text-[11px] text-gray-500">
-                    {b.commune} • {b.telephone || b.whatsapp} • Statut :{" "}
-                    <b>{b.statut}</b>
+                    {b.commune} ({b.province || "RDC"}) •{" "}
+                    {b.telephone || b.whatsapp} • Statut : <b>{b.statut}</b>
                   </p>
                 </div>
                 <div className="flex gap-1.5">
@@ -1603,7 +1991,8 @@ export default function DashboardDG() {
                 <div>
                   <p className="font-black text-xs">{c.nom || "Client"}</p>
                   <p className="text-[11px] text-gray-500">
-                    {c.commune} • {c.telephone} • Statut : <b>{c.statut}</b>
+                    {c.commune} ({c.province || "RDC"}) • {c.telephone} •
+                    Statut : <b>{c.statut}</b>
                   </p>
                 </div>
                 <button
@@ -1624,20 +2013,24 @@ export default function DashboardDG() {
         {onglet === "PAIEMENTS" && (
           <div className="space-y-4">
             <div className="flex flex-wrap gap-1.5">
-              {["TOUS", "EN_ATTENTE", "PREMIER", "OCCASIONNELLE", "RENOUVELLEMENT"].map(
-                (f) => (
-                  <button
-                    key={f}
-                    type="button"
-                    onClick={() => setFiltreType(f)}
-                    className={`px-3 py-1.5 rounded-xl text-xs font-black ${
-                      filtreType === f ? "bg-black text-white" : "bg-white border"
-                    }`}
-                  >
-                    {f}
-                  </button>
-                )
-              )}
+              {[
+                "TOUS",
+                "EN_ATTENTE",
+                "PREMIER",
+                "OCCASIONNELLE",
+                "RENOUVELLEMENT",
+              ].map((f) => (
+                <button
+                  key={f}
+                  type="button"
+                  onClick={() => setFiltreType(f)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-black ${
+                    filtreType === f ? "bg-black text-white" : "bg-white border"
+                  }`}
+                >
+                  {f}
+                </button>
+              ))}
             </div>
 
             <div className="space-y-2">
@@ -1764,7 +2157,10 @@ export default function DashboardDG() {
 
             <div className="space-y-2">
               {annonces.map((a) => (
-                <div key={a.id} className="bg-white p-3 rounded-2xl border text-xs">
+                <div
+                  key={a.id}
+                  className="bg-white p-3 rounded-2xl border text-xs"
+                >
                   <b>{a.titre || "Annonce"}</b> —{" "}
                   <span className="text-gray-500">{a.statut || "ACTIVE"}</span>
                 </div>
@@ -1772,7 +2168,8 @@ export default function DashboardDG() {
             </div>
           </div>
         )}
-           {/* ===== 7. TOMBOLA & ANTI-TRICHE ===== */}
+
+        {/* ===== 7. TOMBOLA & ANTI-TRICHE ===== */}
         {onglet === "TOMBOLA" && (
           <div className="space-y-4">
             <div className="bg-white p-4 rounded-2xl border space-y-3">
@@ -1799,7 +2196,10 @@ export default function DashboardDG() {
                   type="number"
                   value={tombolaCfg.plafond || 100}
                   onChange={(e) =>
-                    setTombolaCfg({ ...tombolaCfg, plafond: Number(e.target.value) })
+                    setTombolaCfg({
+                      ...tombolaCfg,
+                      plafond: Number(e.target.value),
+                    })
                   }
                   placeholder="Plafond points"
                   className="border rounded-xl px-3 py-2 text-xs"
@@ -1838,8 +2238,8 @@ export default function DashboardDG() {
             {suspectsTombola.length > 0 && (
               <div className="bg-red-50 border border-red-200 p-4 rounded-2xl">
                 <h3 className="font-black text-xs text-red-800">
-                  🚨 Anti-triche : {suspectsTombola.length} compte(s) avec numéro
-                  en doublon
+                  🚨 Anti-triche : {suspectsTombola.length} compte(s) avec
+                  numéro en doublon
                 </h3>
                 {suspectsTombola.map((s) => (
                   <p key={s.id} className="text-[11px] text-red-700 mt-1">
@@ -1859,7 +2259,7 @@ export default function DashboardDG() {
                   className="flex justify-between text-xs border-b py-1.5"
                 >
                   <span>
-                    #{idx + 1} <b>{p.nom}</b> ({p.commune || "Kinshasa"})
+                    #{idx + 1} <b>{p.nom}</b> ({p.commune || "RDC"})
                   </span>
                   <span className="font-black text-orange-600">
                     {p.pts.total} pts
@@ -1886,7 +2286,7 @@ export default function DashboardDG() {
                     {b.nomEtablissement || b.nom}
                   </p>
                   <p className="text-[11px] text-gray-500">
-                    {b.commune} • {b.telephone}
+                    {b.commune} ({b.province || "RDC"}) • {b.telephone}
                   </p>
                 </div>
                 <button
@@ -1903,12 +2303,13 @@ export default function DashboardDG() {
           </div>
         )}
 
-        {/* ===== 9. LOGISTIQUE & ZONES KINSHASA ===== */}
+        {/* ===== 9. LOGISTIQUE & ZONES KINSHASA / RDC ===== */}
         {onglet === "ZONES" && (
           <div className="space-y-3">
             <div className="bg-white p-4 rounded-2xl border">
               <h2 className="font-black text-sm">
-                🗺️ Maillage Logistique Kinshasa ({COMMUNES_KIN.length} communes)
+                🗺️ Maillage Logistique RDC ({provincesCouvertesRDC}/26
+                provinces) • Kinshasa ({COMMUNES_KIN.length} communes)
               </h2>
               <p className="text-xs text-gray-500 mt-1">
                 Communes sans superviseur actif :{" "}
@@ -1975,7 +2376,9 @@ export default function DashboardDG() {
         {/* ===== 11. VITRINE PUBLIQUE (PUB) ===== */}
         {onglet === "PUB" && (
           <div className="bg-white p-4 rounded-2xl border space-y-3">
-            <h2 className="font-black text-sm">🎨 Identité & Vitrine Publique</h2>
+            <h2 className="font-black text-sm">
+              🎨 Identité &amp; Vitrine Publique
+            </h2>
             <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
               <input
                 value={config.title}
@@ -2012,16 +2415,19 @@ export default function DashboardDG() {
             </button>
           </div>
         )}
-             {/* ===== 12. PARAMETRES, SÉCURITÉ, TELEGRAM & POLITIQUE ===== */}
+
+        {/* ===== 12. PARAMETRES, SÉCURITÉ, TELEGRAM & POLITIQUE ===== */}
         {onglet === "PARAMETRES" && (
           <div className="space-y-4">
             <div className="bg-white p-4 rounded-2xl border space-y-3">
               <h2 className="font-black text-sm">
-                💱 Taux, Commissions & Politique Tarifaire
+                💱 Taux, Commissions &amp; Politique Tarifaire
               </h2>
               <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
                 <div>
-                  <label className="text-[11px] font-bold">Taux 1 USD (CDF)</label>
+                  <label className="text-[11px] font-bold">
+                    Taux 1 USD (CDF)
+                  </label>
                   <input
                     type="number"
                     value={tauxCDF}
@@ -2056,7 +2462,8 @@ export default function DashboardDG() {
                     className="w-full border rounded-xl px-3 py-2 text-xs mt-1"
                   />
                   <p className="text-[10px] text-gray-500">
-                    = {prixCDF(tarifs.standard_30j_usd).toLocaleString("fr-FR")} FC
+                    = {prixCDF(tarifs.standard_30j_usd).toLocaleString("fr-FR")}{" "}
+                    FC
                   </p>
                 </div>
                 <div>
@@ -2080,7 +2487,7 @@ export default function DashboardDG() {
 
               <div>
                 <label className="text-[11px] font-bold">
-                  Règles de gouvernance & politique interne
+                  Règles de gouvernance &amp; politique interne
                 </label>
                 <textarea
                   value={politiqueNotes}
@@ -2164,7 +2571,7 @@ export default function DashboardDG() {
             {/* SAUVEGARDE */}
             <div className="bg-white p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-2">
               <div className="text-xs">
-                <b>Sauvegarde locale & export</b>
+                <b>Sauvegarde locale &amp; export</b>
                 {derniereSauvegarde && (
                   <p className="text-[11px] text-gray-500">
                     Dernière sauvegarde : {derniereSauvegarde}
@@ -2202,7 +2609,8 @@ export default function DashboardDG() {
                   </span>
                 </div>
                 <p className="text-[11px] text-gray-600 mt-0.5">
-                  Cible : {j.cible_type || "-"} {j.cible_id ? `#${j.cible_id}` : ""}
+                  Cible : {j.cible_type || "-"}{" "}
+                  {j.cible_id ? `#${j.cible_id}` : ""}
                 </p>
               </div>
             ))}
@@ -2296,7 +2704,8 @@ export default function DashboardDG() {
           </div>
         </div>
       )}
-                        {/* MODAL PREUVE PAIEMENT */}
+
+      {/* MODAL PREUVE PAIEMENT */}
       {showPreuve && (
         <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
           <div className="bg-white rounded-3xl p-5 max-w-md w-full space-y-3">
@@ -2337,7 +2746,9 @@ export default function DashboardDG() {
               inputMode="numeric"
               maxLength={6}
               value={codeTelegram}
-              onChange={(e) => setCodeTelegram(e.target.value.replace(/\D/g, ""))}
+              onChange={(e) =>
+                setCodeTelegram(e.target.value.replace(/\D/g, ""))
+              }
               placeholder="000000"
               className="w-full border rounded-xl px-3 py-2.5 text-center text-xl tracking-[0.35em] font-black"
             />
@@ -2366,4 +2777,4 @@ export default function DashboardDG() {
       )}
     </div>
   );
-              }
+}
