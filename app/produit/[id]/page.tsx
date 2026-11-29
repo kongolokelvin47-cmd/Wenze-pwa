@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState, useMemo, useCallback } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { lireSession, cle9 } from "@/lib/connexion";
@@ -73,7 +73,9 @@ function isAnnonceVisible(a: any): boolean {
 function tracerProduitJournal(
   action: "PRODUIT_WHATSAPP_CLIC" | "PRODUIT_PANIER_AJOUT" | "PRODUIT_LIEN_COPIE",
   produitId: string,
-  acteurWa: string
+  acteurWa: string,
+  roleActuel?: string,
+  titreProduit?: string
 ) {
   try {
     const arr = readList("wenze_journal");
@@ -85,7 +87,50 @@ function tracerProduitJournal(
       createdAt: new Date().toISOString(),
     });
     writeList("wenze_journal", arr.slice(-500));
+
+    if (typeof window !== "undefined") {
+      const prevAct = readList("wenze_journal_activite");
+      const labelAction =
+        action === "PRODUIT_WHATSAPP_CLIC"
+          ? "Contact WhatsApp produit"
+          : action === "PRODUIT_PANIER_AJOUT"
+          ? "Ajout au panier"
+          : "Copie du lien produit";
+      const msg = `${labelAction} : "${titreProduit || produitId}"`;
+      const last = prevAct[0];
+      if (
+        !last ||
+        last.message !== msg ||
+        Date.now() - Number(last.ts || 0) >= 4000
+      ) {
+        const entry = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          ts: Date.now(),
+          date: new Date().toLocaleString("fr-FR", {
+            day: "2-digit",
+            month: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          role: roleActuel || "client",
+          type: action === "PRODUIT_PANIER_AJOUT" ? "panier" : "contact",
+          message: msg,
+        };
+        writeList("wenze_journal_activite", [entry, ...prevAct].slice(0, 60));
+        window.dispatchEvent(new Event("wenze-update"));
+      }
+    }
   } catch {}
+}
+
+function formatZoneDetaillee(item: any): string {
+  const parts = [
+    item?.commune || "Kinshasa",
+    item?.quartier ? `Q/ ${item.quartier}` : "",
+    item?.avenue ? `Av. ${item.avenue}` : "",
+    item?.province && item.province !== "Kinshasa" ? item.province : "",
+  ].filter(Boolean);
+  return parts.join(" • ");
 }
 
 function scoreSimilarite(base: any, cand: any): number {
@@ -94,6 +139,8 @@ function scoreSimilarite(base: any, cand: any): number {
   if (base.categorieId && base.categorieId === cand.categorieId) s += 50;
   if (base.categorie && base.categorie === cand.categorie) s += 30;
   if (base.commune && base.commune === cand.commune) s += 25;
+  if (base.province && base.province === cand.province) s += 15;
+  if (base.quartier && base.quartier === cand.quartier) s += 10;
   if (
     cle9(base.ownerWhatsapp || base.whatsapp) ===
     cle9(cand.ownerWhatsapp || cand.whatsapp)
@@ -122,7 +169,9 @@ function saveVu(a: any) {
   list.unshift({
     id: a.id,
     categorieId: a.categorieId || a.categorie,
+    province: a.province,
     commune: a.commune,
+    quartier: a.quartier,
     titre: a.titre,
     prix: safePrix(a.prixUSD || a.prix),
     at: Date.now(),
@@ -151,12 +200,13 @@ export default function ProduitPage() {
   const [loading, setLoading] = useState(true);
   const [notFound, setNotFound] = useState(false);
   const [bloqueClient, setBloqueClient] = useState(false);
+  const [syncTick, setSyncTick] = useState(0);
   const [designPub, setDesignPub] = useState<any>({
     main: "#FF6B00",
     title: "WENZE WENZE",
   });
 
-  useEffect(() => {
+  const chargerProduit = useCallback(() => {
     try {
       try {
         let d: any = null;
@@ -206,6 +256,9 @@ export default function ProduitPage() {
         setLoading(false);
         return;
       }
+
+      setNotFound(false);
+      setBloqueClient(false);
 
       const monRole = String(u?.role || "client").toLowerCase();
       const jeSuisDG =
@@ -310,6 +363,22 @@ export default function ProduitPage() {
     setLoading(false);
   }, [id]);
 
+  useEffect(() => {
+    chargerProduit();
+    if (typeof window === "undefined") return;
+    const onSync = () => setSyncTick((t) => t + 1);
+    window.addEventListener("storage", onSync);
+    window.addEventListener("wenze-update", onSync);
+    return () => {
+      window.removeEventListener("storage", onSync);
+      window.removeEventListener("wenze-update", onSync);
+    };
+  }, [chargerProduit]);
+
+  useEffect(() => {
+    if (syncTick > 0) chargerProduit();
+  }, [syncTick, chargerProduit]);
+
   const isOwnerMe = useMemo(() => {
     if (!user || !a) return false;
     try {
@@ -368,7 +437,9 @@ export default function ProduitPage() {
       tracerProduitJournal(
         "PRODUIT_WHATSAPP_CLIC",
         String(a.id),
-        cle9(user?.ownerWhatsapp || user?.whatsapp || "")
+        cle9(user?.ownerWhatsapp || user?.whatsapp || ""),
+        monRole,
+        a.titre
       );
       window.open(
         `https://wa.me/${phone}?text=${encodeURIComponent(msg)}`,
@@ -412,7 +483,9 @@ export default function ProduitPage() {
       tracerProduitJournal(
         "PRODUIT_PANIER_AJOUT",
         String(a.id),
-        cle9(user?.ownerWhatsapp || user?.whatsapp || "")
+        cle9(user?.ownerWhatsapp || user?.whatsapp || ""),
+        monRole,
+        a.titre
       );
       if (typeof window !== "undefined") {
         window.dispatchEvent(new Event("wenze-update"));
@@ -435,7 +508,9 @@ export default function ProduitPage() {
       tracerProduitJournal(
         "PRODUIT_LIEN_COPIE",
         String(id),
-        cle9(user?.ownerWhatsapp || user?.whatsapp || "")
+        cle9(user?.ownerWhatsapp || user?.whatsapp || ""),
+        monRole,
+        a?.titre
       );
       setAdded(true);
       setTimeout(() => setAdded(false), 2000);
@@ -510,6 +585,7 @@ export default function ProduitPage() {
     `Boutique ${waVendeur.slice(-4)}`;
   const prixPrincipal = safePrix(a.prixUSD || a.prix);
   const prixGrosPrincipal = safePrix(a.prixGrosUSD || a.prixGros);
+  const zoneLabel = formatZoneDetaillee(a);
 
   return (
     <div className="max-w-[430px] mx-auto bg-[#FFFBF0] min-h-screen pb-28">
@@ -572,8 +648,8 @@ export default function ProduitPage() {
 
             <p className="font-black text-[16px] mt-2">{a.titre}</p>
             <p className="text-[11px] text-gray-500 mt-1">
-              {a.commune || "Kinshasa"} •{" "}
-              {a.marque || vendeurInfo?.marque || "Commerce général"}
+              {zoneLabel} •{" "}
+                    {a.marque || vendeurInfo?.marque || "Commerce général"}
             </p>
             <p className="font-black text-[17px] mt-2">
               {usd(prixPrincipal)} / {safeCDF(prixPrincipal)}
@@ -608,7 +684,7 @@ export default function ProduitPage() {
 
             <p className="text-[11px] text-gray-600 mt-2 leading-relaxed">
               {a.description ||
-                "Article disponible à Kinshasa. Contactez le vendeur pour disponibilité et stock."}
+                "Article disponible en RDC. Contactez le vendeur pour disponibilité et stock."}
             </p>
 
             <div className="bg-[#FFF2CC] rounded-xl p-3 mt-3 text-[10px]">
@@ -630,7 +706,7 @@ export default function ProduitPage() {
                 src={vendeurInfo.photo}
                 alt={nomBoutique}
                 className="w-full h-full object-cover"
-                         />
+              />
             ) : (
               nomBoutique.replace(/^Boutiques\s*/i, "")[0] || "B"
             )}
@@ -714,7 +790,7 @@ export default function ProduitPage() {
             <div className="bg-white border rounded-[20px] p-3">
               <p className="font-black text-[13px]">🔥 Produits similaires</p>
               <p className="text-[10px] text-gray-500">
-                Même catégorie • Même commune • Prix proche
+                Même catégorie • Même zone • Prix proche
               </p>
               <div className="grid grid-cols-2 gap-2 mt-3">
                 {similaires.map((r: any) => {
@@ -741,7 +817,7 @@ export default function ProduitPage() {
                           {r.titre}
                         </p>
                         <p className="text-[10px] text-gray-500">
-                          {r.commune || "Kinshasa"}
+                          {r.commune || r.province || "RDC"}
                         </p>
                         <p className="text-[11px] font-black">
                           {usd(pSim)} / {safeCDF(pSim)}
@@ -804,7 +880,7 @@ export default function ProduitPage() {
           className="w-full mt-4 py-3 rounded-full font-black text-[11px] text-white"
           style={{ background: designPub.main || "#FF6B00" }}
         >
-          🔔 Voir plus de suggestions à Kinshasa →
+          🔔 Voir plus de suggestions en RDC →
         </button>
       </div>
 
@@ -813,4 +889,4 @@ export default function ProduitPage() {
       </div>
     </div>
   );
-}
+ }
