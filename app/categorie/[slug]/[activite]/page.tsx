@@ -2,7 +2,7 @@
 
 import { useParams } from "next/navigation";
 import Link from "next/link";
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useCallback } from "react";
 import {
   getCategorieById,
   getActiviteById,
@@ -60,6 +60,67 @@ function lireConfigPublique(): Record<string, any> {
   }
 }
 
+function formatZoneActivite(a: any): string {
+  const parts = [
+    a?.commune || "",
+    a?.quartier ? `Q/ ${a.quartier}` : "",
+    a?.province && a.province !== a.commune ? a.province : "",
+  ].filter(Boolean);
+  return parts.length > 0 ? parts.join(" • ") : "RDC";
+}
+
+function tracerAnnonceClicActivite(
+  roleActuel: string,
+  acteurWa: string,
+  titreAnnonce: string,
+  activiteTitre: string
+) {
+  try {
+    if (typeof window === "undefined") return;
+    const jrnRaw = localStorage.getItem("wenze_journal");
+    const jrnParsed = jrnRaw ? JSON.parse(jrnRaw) : [];
+    const jrnArr = Array.isArray(jrnParsed) ? jrnParsed : [];
+    jrnArr.push({
+      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+      action: "ANNONCE_ACTIVITE_OUVERTE",
+      acteurWhatsapp: acteurWa,
+      detail: `${activiteTitre} • ${titreAnnonce}`,
+      createdAt: new Date().toISOString(),
+    });
+    localStorage.setItem("wenze_journal", JSON.stringify(jrnArr.slice(-500)));
+
+    const actRaw = localStorage.getItem("wenze_journal_activite");
+    const actParsed = actRaw ? JSON.parse(actRaw) : [];
+    const prevAct = Array.isArray(actParsed) ? actParsed : [];
+    const msg = `Annonce ouverte (${activiteTitre}) : "${titreAnnonce}"`;
+    const last = prevAct[0];
+    if (
+      !last ||
+      last.message !== msg ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      const entry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role: roleActuel || "client",
+        type: "categorie",
+        message: msg,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prevAct].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
+  } catch {}
+}
+
 export default function ActivitePage() {
   const params = useParams();
   const rawCatId = String((params?.slug as string) || "").toLowerCase();
@@ -93,11 +154,20 @@ export default function ActivitePage() {
   const [user, setUser] = useState<any>(null);
   const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
 
-  useEffect(() => {
+  const chargerAnnoncesActivite = useCallback(() => {
     try {
       if (typeof window === "undefined") return;
       const session: any = lireSession();
-      setUser(session);
+      let currentUser = session;
+      if (!currentUser) {
+        try {
+          const rawU = localStorage.getItem("wenze_user");
+          currentUser = rawU ? JSON.parse(rawU) : null;
+        } catch {
+          currentUser = null;
+        }
+      }
+      setUser(currentUser);
       setCfgPublique(lireConfigPublique());
 
       const rawList = localStorage.getItem("wenze_annonces_list") || "[]";
@@ -207,11 +277,28 @@ export default function ActivitePage() {
     }
   }, [catId, actSlug, rawCatId, rawActSlug]);
 
+  useEffect(() => {
+    chargerAnnoncesActivite();
+    if (typeof window === "undefined") return;
+    const onSync = () => chargerAnnoncesActivite();
+    window.addEventListener("storage", onSync);
+    window.addEventListener("wenze-update", onSync);
+    window.addEventListener("wenze_annonces_updated", onSync);
+    window.addEventListener("wenze_abonnements_updated", onSync);
+    return () => {
+      window.removeEventListener("storage", onSync);
+      window.removeEventListener("wenze-update", onSync);
+      window.removeEventListener("wenze_annonces_updated", onSync);
+      window.removeEventListener("wenze_abonnements_updated", onSync);
+    };
+  }, [chargerAnnoncesActivite]);
+
   const monRole = String(user?.role || "client").toLowerCase();
   const jeSuisDG =
     user?.roleAdmin === "dg" ||
     monRole === "dg" ||
     Boolean(user?.dgSessionActive);
+  const waActuel = cle9(user?.ownerWhatsapp || user?.whatsapp || "");
 
   const filteredSearch = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -220,7 +307,15 @@ export default function ActivitePage() {
       const titre = String(a?.titre || a?.title || "").toLowerCase();
       const desc = String(a?.description || "").toLowerCase();
       const commune = String(a?.commune || "").toLowerCase();
-      return titre.includes(q) || desc.includes(q) || commune.includes(q);
+      const province = String(a?.province || "").toLowerCase();
+      const quartier = String(a?.quartier || "").toLowerCase();
+      return (
+        titre.includes(q) ||
+        desc.includes(q) ||
+        commune.includes(q) ||
+        province.includes(q) ||
+        quartier.includes(q)
+      );
     });
   }, [allAnnonces, search]);
 
@@ -243,8 +338,8 @@ export default function ActivitePage() {
                 `${act?.titre || actSlug} • ${cat?.titre || catId}`}
             </h1>
             <p className="text-[10px] text-gray-500 truncate">
-              {allAnnonces.length}/{PLAFOND_ACTIVES} actives • 0 % commission •
-              Taux {TAUX_CDF} CDF/$
+              {allAnnonces.length}/{PLAFOND_ACTIVES} actives • RDC • 0 %
+              commission • Taux {TAUX_CDF} CDF/$
             </p>
           </div>
           <span className="text-[10px] bg-black text-white px-2.5 py-1 rounded-full font-black shrink-0">
@@ -256,7 +351,7 @@ export default function ActivitePage() {
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder={`Rechercher dans ${act?.titre || actSlug}...`}
+            placeholder={`Rechercher dans ${act?.titre || actSlug} (RDC)...`}
             className="flex-1 border rounded-xl px-4 py-2 text-sm bg-gray-50 focus:ring-2 focus:ring-black outline-none"
           />
           <Link
@@ -315,18 +410,27 @@ export default function ActivitePage() {
           const waShort = cle9(
             a?.ownerWhatsapp || a?.whatsapp || a?.userId || ""
           ).slice(-9);
+          const titreAffiche = a?.titre || a?.title || "Annonce";
 
           return (
             <Link
               key={a.id || a.annonceId}
               href={`/produit/${encodeURIComponent(a.id || a.annonceId)}`}
+              onClick={() =>
+                tracerAnnonceClicActivite(
+                  monRole,
+                  waActuel,
+                  titreAffiche,
+                  act?.titre || actSlug
+                )
+              }
               className="bg-white rounded-2xl border overflow-hidden hover:shadow-md transition flex flex-col"
             >
               <div className="aspect-square bg-gray-100 relative">
                 {a._safeImages?.[0] ? (
                   <img
                     src={a._safeImages[0]}
-                    alt={a.titre || a.title || "Annonce"}
+                    alt={titreAffiche}
                     className="w-full h-full object-cover"
                   />
                 ) : (
@@ -349,7 +453,7 @@ export default function ActivitePage() {
               <div className="p-2.5 flex-1 flex flex-col justify-between">
                 <div>
                   <div className="font-bold text-xs line-clamp-2">
-                    {a.titre || a.title || "Annonce"}
+                    {titreAffiche}
                   </div>
                   <div className="text-xs text-orange-600 font-black mt-1">
                     {montantUSD > 0 ? usd(montantUSD) : "Sur demande"}
@@ -361,7 +465,7 @@ export default function ActivitePage() {
                   ) : null}
                 </div>
                 <div className="text-[10px] text-gray-500 mt-1.5 truncate">
-                  {a.commune || "Kinshasa"}
+                  {formatZoneActivite(a)}
                   {waShort ? ` • 0${waShort}` : ""}
                 </div>
               </div>
