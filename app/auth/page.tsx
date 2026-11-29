@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import React, { useState, useEffect, useRef, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { supabase } from "@/lib/supabase";
 import { lireSession, cle9 } from "@/lib/connexion";
@@ -20,15 +20,68 @@ const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
 const MAX_FREE_IMAGES = Math.min(3, Number(FREEMIUM?.maxImages || 3));
 const FREE_DAYS = Number(FREEMIUM?.dureeJours || 30);
 
-type RoleUtilisateur = "client" | "vendeur" | "prestataire" | "grossiste" | "dg";
+type RoleUtilisateur =
+  | "client"
+  | "vendeur"
+  | "prestataire"
+  | "grossiste"
+  | "dg";
 
 function normaliserRole(rawRole: any): RoleUtilisateur {
-  const r = String(rawRole || "vendeur").toLowerCase().trim();
+  const r = String(rawRole || "vendeur")
+    .toLowerCase()
+    .trim();
   if (r === "dg") return "dg";
   if (r === "client") return "client";
   if (r === "prestataire") return "prestataire";
   if (r === "grossiste") return "grossiste";
   return "vendeur";
+}
+
+function lireConfigPubliqueLocale(): Record<string, any> {
+  try {
+    if (typeof window === "undefined") return {};
+    const raw = localStorage.getItem("wenze_config_publique");
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function pousserJournalActiviteAuth(message: string, role: string) {
+  try {
+    if (typeof window === "undefined") return;
+    const raw = localStorage.getItem("wenze_journal_activite");
+    const parsed = raw ? JSON.parse(raw) : [];
+    const prev = Array.isArray(parsed) ? parsed : [];
+    const last = prev[0];
+    if (
+      !last ||
+      last.message !== message ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      const entry = {
+        id: "act_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role: (role || "vendeur").toLowerCase(),
+        type: "auth",
+        message,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prev].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
+  } catch {}
 }
 
 function tracerAuthJournal(
@@ -52,6 +105,14 @@ function tracerAuthJournal(
     });
     localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
   } catch {}
+
+  const msg =
+    action === "AUTH_CONNEXION_OK"
+      ? `Connexion réussie (${role}${waDigits ? ` • ${waDigits}` : ""})`
+      : action === "AUTH_INSCRIPTION_OK"
+      ? `Inscription réussie (${role}${waDigits ? ` • ${waDigits}` : ""})`
+      : `Échec authentification (${role}${detail ? ` • ${detail}` : ""})`;
+  pousserJournalActiviteAuth(msg, role);
 }
 
 export default function AuthPage() {
@@ -68,8 +129,46 @@ export default function AuthPage() {
   const [showDgPin, setShowDgPin] = useState(false);
   const [dgPinInput, setDgPinInput] = useState("");
   const [userRole, setUserRole] = useState<RoleUtilisateur | null>(null);
+  const [tauxActif, setTauxActif] = useState<number>(Number(TAUX_CDF) || 2300);
+  const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
+  const [latenceMs, setLatenceMs] = useState<number | null>(null);
+
+  const synchroniserConfig = useCallback(async () => {
+    const locale = lireConfigPubliqueLocale();
+    setCfgPublique(locale);
+    if (Number(locale?.taux_cdf) > 0) {
+      setTauxActif(Number(locale.taux_cdf));
+    }
+
+    if (!supabase) return;
+    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+    try {
+      const { data } = await supabase
+        .from("config_publique")
+        .select("*")
+        .eq("id", 1)
+        .maybeSingle();
+      const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+      setLatenceMs(Math.max(1, Math.round(t1 - t0)));
+      if (data) {
+        const merged = { ...locale, ...data };
+        setCfgPublique(merged);
+        if (Number(data.taux_cdf) > 0) {
+          setTauxActif(Number(data.taux_cdf));
+        }
+        try {
+          localStorage.setItem(
+            "wenze_config_publique",
+            JSON.stringify(merged)
+          );
+        } catch {}
+      }
+    } catch {}
+  }, []);
 
   useEffect(() => {
+    void synchroniserConfig();
+
     try {
       const session: any = lireSession();
       if (session?.dgSessionActive) {
@@ -82,10 +181,22 @@ export default function AuthPage() {
       }
     } catch {}
 
+    const onSync = () => {
+      const locale = lireConfigPubliqueLocale();
+      setCfgPublique(locale);
+      if (Number(locale?.taux_cdf) > 0) {
+        setTauxActif(Number(locale.taux_cdf));
+      }
+    };
+    window.addEventListener("storage", onSync);
+    window.addEventListener("wenze-update", onSync);
+
     return () => {
       if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
+      window.removeEventListener("storage", onSync);
+      window.removeEventListener("wenze-update", onSync);
     };
-  }, [router]);
+  }, [router, synchroniserConfig]);
 
   const syncWenzeUser = async (
     supaUserId: string,
@@ -102,14 +213,16 @@ export default function AuthPage() {
       const existing = existingRaw ? JSON.parse(existingRaw) : null;
 
       let profile: any = null;
-      try {
-        const { data } = await supabase
-          .from("profiles")
-          .select("*")
-          .eq("id", supaUserId)
-          .single();
-        profile = data;
-      } catch {}
+      if (supabase) {
+        try {
+          const { data } = await supabase
+            .from("profiles")
+            .select("*")
+            .eq("id", supaUserId)
+            .single();
+          profile = data;
+        } catch {}
+      }
 
       const wa = cle9(
         waFromProfile ||
@@ -157,8 +270,12 @@ export default function AuthPage() {
           );
           if (idx >= 0) arr[idx] = { ...arr[idx], ...wenzeUser };
           else arr.push(wenzeUser);
-          localStorage.setItem("wenze_all_users", JSON.stringify(arr.slice(0, 500)));
+          localStorage.setItem(
+            "wenze_all_users",
+            JSON.stringify(arr.slice(0, 500))
+          );
         } catch {}
+        window.dispatchEvent(new Event("wenze-update"));
       }
 
       return wenzeUser;
@@ -185,8 +302,13 @@ export default function AuthPage() {
       );
       return;
     }
+    if (!supabase?.auth) {
+      setErreur("Service d'authentification indisponible.");
+      return;
+    }
 
     setLoading(true);
+    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
 
     try {
       if (isLogin) {
@@ -207,7 +329,12 @@ export default function AuthPage() {
           profile = p;
         } catch {}
 
-        const role = normaliserRole(profile?.user_type || profile?.role || "vendeur");
+        const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+        setLatenceMs(Math.max(1, Math.round(t1 - t0)));
+
+        const role = normaliserRole(
+          profile?.user_type || profile?.role || "vendeur"
+        );
         setUserRole(role);
 
         if (role === "dg") {
@@ -221,7 +348,12 @@ export default function AuthPage() {
               ? Boolean(verifierPinDG(dgPinInput.trim()))
               : false;
           if (!pinOk) {
-            tracerAuthJournal("AUTH_ECHEC", "dg", waDigits || cle9(profile?.whatsapp), "PIN DG invalide");
+            tracerAuthJournal(
+              "AUTH_ECHEC",
+              "dg",
+              waDigits || cle9(profile?.whatsapp),
+              "PIN DG invalide"
+            );
             setErreur("Code PIN Bureau DG invalide.");
             setLoading(false);
             return;
@@ -238,7 +370,11 @@ export default function AuthPage() {
               })
             );
           } catch {}
-          tracerAuthJournal("AUTH_CONNEXION_OK", "dg", cle9(profile?.whatsapp || waDigits));
+          tracerAuthJournal(
+            "AUTH_CONNEXION_OK",
+            "dg",
+            cle9(profile?.whatsapp || waDigits)
+          );
           router.push("/dg-prive");
           return;
         }
@@ -282,7 +418,11 @@ export default function AuthPage() {
           password,
         });
         if (error) throw error;
-        if (!data.user) throw new Error("Erreur lors de la création du compte.");
+        if (!data.user)
+          throw new Error("Erreur lors de la création du compte.");
+
+        const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+        setLatenceMs(Math.max(1, Math.round(t1 - t0)));
 
         const now = new Date().toISOString();
         try {
@@ -309,28 +449,43 @@ export default function AuthPage() {
         }, 900);
       }
     } catch (e: any) {
-      tracerAuthJournal("AUTH_ECHEC", isLogin ? "connexion" : "inscription", waDigits);
+      tracerAuthJournal(
+        "AUTH_ECHEC",
+        isLogin ? "connexion" : "inscription",
+        waDigits,
+        e?.message || ""
+      );
       setErreur(e?.message || "Erreur d'authentification.");
     } finally {
       setLoading(false);
     }
   };
 
+  const minCdfLabel =
+    Number(tauxActif) > 0 && Number(tauxActif) !== Number(TAUX_CDF)
+      ? `${(Math.round(Number(tauxActif) / 100) * 100).toLocaleString("fr-FR")} FC`
+      : toCDFString(1);
+
   return (
     <div className="min-h-screen bg-gradient-to-br from-[#FFFBF0] to-white flex items-center justify-center p-4">
       <div className="w-full max-w-md bg-white rounded-2xl shadow-xl border border-gray-200 p-6">
         <div className="text-center mb-6">
           <h1 className="text-2xl font-black">
-            WENZE WENZE<span className="text-[#FF6B00]">.</span>
+            {cfgPublique?.title || "WENZE WENZE"}
+            <span className="text-[#FF6B00]">.</span>
           </h1>
           <p className="text-xs text-gray-500 mt-1">
-            Kinshasa • 0 % commission • Taux {TAUX_CDF} CDF/$ • Max{" "}
-            {PLAFOND_ACTIVES} annonces actives
+            RDC • 0 % commission • Taux {tauxActif.toLocaleString("fr-FR")} CDF/$
+            • Max {PLAFOND_ACTIVES} annonces actives
+            {latenceMs !== null ? ` • ${latenceMs} ms` : ""}
           </p>
           <div className="mt-2 text-[11px] bg-[#FFFBF0] border p-2.5 rounded-xl text-gray-700">
-            Freemium : <b>{MAX_FREE_IMAGES} images max / {FREE_DAYS} jours</b>{" "}
+            Freemium :{" "}
+            <b>
+              {MAX_FREE_IMAGES} images max / {FREE_DAYS} jours
+            </b>{" "}
             puis masquage (<b>is_visible = false</b>) • Tarif minimum{" "}
-            <b>{usd(1)}</b> ({toCDFString(1)})
+            <b>{usd(1)}</b> ({minCdfLabel})
           </div>
         </div>
 
@@ -385,7 +540,7 @@ export default function AuthPage() {
             onChange={(e) => setPassword(e.target.value)}
             placeholder="Mot de passe"
             type="password"
-            onKeyDown={(e) => e.key === "Enter" && handleAuth()}
+            onKeyDown={(e) => e.key === "Enter" && void handleAuth()}
             className="w-full border rounded-xl px-4 py-3 text-sm focus:ring-2 focus:ring-black outline-none"
           />
 
@@ -421,7 +576,7 @@ export default function AuthPage() {
 
           <button
             type="button"
-            onClick={handleAuth}
+            onClick={() => void handleAuth()}
             disabled={loading}
             className="w-full bg-black text-white rounded-xl py-3 text-sm font-bold disabled:opacity-50"
           >
@@ -448,4 +603,4 @@ export default function AuthPage() {
       </div>
     </div>
   );
- }
+}
