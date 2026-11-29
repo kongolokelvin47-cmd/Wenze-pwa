@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, Suspense, useRef } from "react";
+import { useState, useEffect, Suspense, useRef } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { cle9 } from "@/lib/connexion";
@@ -75,6 +75,7 @@ function journaliserConnexion(
     | "CONNEXION_APPAREIL_CONFIANCE"
     | "CONNEXION_ROBOT_HONEYPOT",
   identifiant: string,
+  roleActuel?: string,
   detail?: string
 ) {
   try {
@@ -90,6 +91,48 @@ function journaliserConnexion(
       createdAt: new Date().toISOString(),
     });
     localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
+
+    const actRaw = localStorage.getItem("wenze_journal_activite");
+    const actParsed = actRaw ? JSON.parse(actRaw) : [];
+    const prevAct = Array.isArray(actParsed) ? actParsed : [];
+    const msg =
+      action === "CONNEXION_OK"
+        ? `Connexion réussie (${identifiant})`
+        : action === "CONNEXION_APPAREIL_CONFIANCE"
+        ? `Connexion sur appareil de confiance (${identifiant})`
+        : action === "CONNEXION_OTP_DEMANDE"
+        ? `Code OTP demandé (${identifiant})`
+        : action === "CONNEXION_BLOQUE_15M"
+        ? `Connexion bloquée 15 min après échecs (${identifiant})`
+        : action === "CONNEXION_OTP_ECHEC"
+        ? `Échec code OTP (${identifiant})`
+        : `Tentative suspecte bloquée (${identifiant})`;
+
+    const last = prevAct[0];
+    if (
+      !last ||
+      last.message !== msg ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      const entry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role: (roleActuel || "client").toLowerCase(),
+        type: "connexion",
+        message: msg,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prevAct].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
   } catch {}
 }
 
@@ -144,6 +187,12 @@ function ConnexionContent() {
   const honeypotRef = useRef<HTMLInputElement>(null);
   const timerRef = useRef<any>(null);
 
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearInterval(timerRef.current);
+    };
+  }, []);
+
   const plafondActives = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
   const maxFreeImages = Math.min(3, Number(FREEMIUM?.maxImages || 3));
   const freeDays = Number(FREEMIUM?.dureeJours || 30);
@@ -178,7 +227,12 @@ function ConnexionContent() {
     }
 
     if (honeypotRef.current?.value) {
-      journaliserConnexion("CONNEXION_ROBOT_HONEYPOT", idNorm.cle, getDeviceId());
+      journaliserConnexion(
+        "CONNEXION_ROBOT_HONEYPOT",
+        idNorm.cle,
+        "client",
+        getDeviceId()
+      );
       showToast("Si ce compte existe, un code d'authentification a été envoyé.");
       return;
     }
@@ -216,7 +270,15 @@ function ConnexionContent() {
       Number(devEntry.expiresAt || 0) > Date.now()
     ) {
       localStorage.setItem("wenze_user", JSON.stringify(found));
-      journaliserConnexion("CONNEXION_APPAREIL_CONFIANCE", idNorm.cle, deviceId);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("wenze-update"));
+      }
+      journaliserConnexion(
+        "CONNEXION_APPAREIL_CONFIANCE",
+        idNorm.cle,
+        found?.role || "client",
+        deviceId
+      );
       showToast(
         `Bienvenue ${found.nomEtablissement || found.nom || ""}`.trim()
       );
@@ -244,15 +306,18 @@ function ConnexionContent() {
         console.log("🔐 CODE CONNEXION WENZE pour", idNorm.cle, ":", code);
       }
 
-      journaliserConnexion("CONNEXION_OTP_DEMANDE", idNorm.cle, idNorm.type);
+      journaliserConnexion(
+        "CONNEXION_OTP_DEMANDE",
+        idNorm.cle,
+        found?.role || "client",
+        idNorm.type
+      );
       setCibleAffichage(idNorm.affichage);
       setEssais(0);
       setOtp("");
       setEtape("otp");
       startTimer();
-      showToast(
-        `Code d'authentification envoyé vers ${idNorm.affichage}.`
-      );
+      showToast(`Code d'authentification envoyé vers ${idNorm.affichage}.`);
     } finally {
       setChargement(false);
     }
@@ -260,7 +325,11 @@ function ConnexionContent() {
 
   const handleVerifConnexion = async () => {
     const stored = JSON.parse(localStorage.getItem("wenze_otp_temp") || "{}");
-    if (!stored.codeHash || stored.used || Date.now() > Number(stored.expires || 0)) {
+    if (
+      !stored.codeHash ||
+      stored.used ||
+      Date.now() > Number(stored.expires || 0)
+    ) {
       localStorage.removeItem("wenze_otp_temp");
       showToast("Code expiré. Redemande un nouveau code.");
       setEtape("saisie");
@@ -274,12 +343,16 @@ function ConnexionContent() {
     }
 
     const saisieHash = await hashOtp(otp.trim(), stored.cle);
+    const idNorm = normaliserIdentifiant(stored.cle);
+    const found = trouverUtilisateur(idNorm);
+
     if (saisieHash !== stored.codeHash) {
       const nextEssais = essais + 1;
       setEssais(nextEssais);
       journaliserConnexion(
         "CONNEXION_OTP_ECHEC",
         stored.cle,
+        found?.role || "client",
         `essai:${nextEssais}/${MAX_ESSAIS_OTP}`
       );
 
@@ -289,7 +362,12 @@ function ConnexionContent() {
           "wenze_blocked_" + stored.cle,
           String(Date.now() + DUREE_BLOCAGE_MS)
         );
-        journaliserConnexion("CONNEXION_BLOQUE_15M", stored.cle, "3_echecs");
+        journaliserConnexion(
+          "CONNEXION_BLOQUE_15M",
+          stored.cle,
+          found?.role || "client",
+          "3_echecs"
+        );
         showToast("Trop d'essais. Bloqué 15 minutes.");
         setEtape("saisie");
         return;
@@ -306,9 +384,6 @@ function ConnexionContent() {
       JSON.stringify({ ...stored, used: true })
     );
     if (timerRef.current) clearInterval(timerRef.current);
-
-    const idNorm = normaliserIdentifiant(stored.cle);
-    const found = trouverUtilisateur(idNorm);
 
     if (!found) {
       localStorage.removeItem("wenze_otp_temp");
@@ -346,7 +421,10 @@ function ConnexionContent() {
 
     localStorage.setItem("wenze_user", JSON.stringify(found));
     localStorage.removeItem("wenze_otp_temp");
-    journaliserConnexion("CONNEXION_OK", stored.cle, `role:${roleMembre}`);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new Event("wenze-update"));
+    }
+    journaliserConnexion("CONNEXION_OK", stored.cle, roleMembre, `role:${roleMembre}`);
 
     showToast(
       `Bienvenue ${found.nomEtablissement || found.nom || ""}`.trim()
@@ -375,15 +453,15 @@ function ConnexionContent() {
         {/* GRANDE TABLE ÉCRAN D'ACCUEIL */}
         <section className="rounded-[28px] bg-black text-white p-6 shadow-md">
           <span className="inline-block rounded-full bg-white/15 px-3 py-1 text-[10px] font-black uppercase tracking-wider text-orange-300">
-            Wenze Wenze • Kinshasa RDC
+            Wenze Wenze • RDC
           </span>
           <h1 className="mt-4 text-[24px] font-black leading-tight">
             Bienvenue chez Wenze Wenze Business
           </h1>
           <p className="mt-2 text-xs text-white/80 leading-relaxed">
-            La plateforme commerciale de Kinshasa • 0 % commission sur vos
-            ventes • Visibilité freemium ({maxFreeImages} images max /{" "}
-            {freeDays}j) • Max {plafondActives} annonces actives.
+            La plateforme commerciale de la RDC • 0 % commission sur vos ventes
+            • Visibilité freemium ({maxFreeImages} images max / {freeDays}j) •
+            Max {plafondActives} annonces actives.
           </p>
         </section>
 
@@ -517,5 +595,4 @@ export default function ConnexionPage() {
       <ConnexionContent />
     </Suspense>
   );
- }
-        
+}
