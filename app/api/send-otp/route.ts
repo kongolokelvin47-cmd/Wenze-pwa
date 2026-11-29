@@ -7,15 +7,27 @@ import {
   envoyerViaResend,
 } from "@/lib/otp-server";
 
+export const dynamic = "force-dynamic";
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
 export async function POST(req: NextRequest) {
   try {
     const body = await req.json();
     const phoneE164 = normaliserRdcE164(body?.phone || "");
     const emailInput = String(body?.email || "").trim().toLowerCase();
 
-    if (!phoneE164 || phoneE164.length !== 13 || !phoneE164.startsWith("+243")) {
+    if (
+      !phoneE164 ||
+      phoneE164.length !== 13 ||
+      !phoneE164.startsWith("+243")
+    ) {
       return NextResponse.json(
-        { ok: false, error: "Numéro WhatsApp RDC invalide (ex. : +243810000000 ou 0810000000)." },
+        {
+          ok: false,
+          error:
+            "Numéro WhatsApp RDC invalide (ex. : +243810000000 ou 0810000000).",
+        },
         { status: 400 }
       );
     }
@@ -25,25 +37,26 @@ export async function POST(req: NextRequest) {
     // 1. Vérifier si un profil existe déjà pour récupérer son email enregistré
     const { data: existingProfile } = await supabaseAdmin
       .from("profiles")
-      .select("email, role")
+      .select("email")
       .eq("phone_e164", phoneE164)
       .maybeSingle();
 
-    const targetEmail = emailInput || String(existingProfile?.email || "").trim().toLowerCase();
+    const targetEmail =
+      emailInput || String(existingProfile?.email || "").trim().toLowerCase();
 
-    if (!targetEmail || !targetEmail.includes("@")) {
+    if (!targetEmail || !EMAIL_REGEX.test(targetEmail)) {
       return NextResponse.json(
         {
           ok: false,
           needEmail: true,
           error:
-            "Renseignez votre adresse Gmail une première fois pour recevoir votre code à 6 chiffres.",
+            "Renseignez une adresse Gmail valide une première fois pour recevoir votre code à 6 chiffres.",
         },
         { status: 400 }
       );
     }
 
-    // 2. Rate-limit : max 3 envois / 10 minutes pour ce numéro
+    // 2. Rate-limit : max 3 envois / 10 minutes pour cette adresse
     const tenMinAgo = new Date(Date.now() - 10 * 60 * 1000).toISOString();
     const { count: recentCount } = await supabaseAdmin
       .from("email_queue")
@@ -54,30 +67,42 @@ export async function POST(req: NextRequest) {
 
     if ((recentCount || 0) >= 3) {
       return NextResponse.json(
-        { ok: false, error: "Trop de demandes. Attends 10 minutes avant de redemander un code." },
+        {
+          ok: false,
+          error:
+            "Trop de demandes. Attends 10 minutes avant de redemander un code.",
+        },
         { status: 429 }
       );
     }
 
-    // 3. Générer le code à 6 chiffres et remplacer l'ancien OTP actif
+    // 3. Générer le code à 6 chiffres et insérer le nouvel OTP avant de purger les anciens
     const code = genererCode6();
     const codeHash = hashOtp(phoneE164, code);
     const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
 
-    await supabaseAdmin.from("otps").delete().eq("identifier", phoneE164);
+    const { data: insertedOtp, error: otpError } = await supabaseAdmin
+      .from("otps")
+      .insert({
+        identifier: phoneE164,
+        channel: "email",
+        target_email: targetEmail,
+        code_hash: codeHash,
+        expires_at: expiresAt,
+        attempts: 0,
+      })
+      .select("id")
+      .single();
 
-    const { error: otpError } = await supabaseAdmin.from("otps").insert({
-      identifier: phoneE164,
-      channel: "email",
-      target_email: targetEmail,
-      code_hash: codeHash,
-      expires_at: expiresAt,
-      attempts: 0,
-    });
-
-    if (otpError) {
+    if (otpError || !insertedOtp?.id) {
       throw new Error("Impossible d'enregistrer le code OTP.");
     }
+
+    await supabaseAdmin
+      .from("otps")
+      .delete()
+      .eq("identifier", phoneE164)
+      .neq("id", insertedOtp.id);
 
     const subject = `Ton code WENZE est ${code}`;
     const html = `
@@ -91,7 +116,7 @@ export async function POST(req: NextRequest) {
       </div>
     `;
 
-    // 4. Insertion dans email_queue + envoi immédiat via Resend (le cron rattrape en cas d'échec)
+    // 4. Insertion dans email_queue + envoi immédiat via Resend
     const { data: queued } = await supabaseAdmin
       .from("email_queue")
       .insert({
@@ -131,8 +156,11 @@ export async function POST(req: NextRequest) {
     });
   } catch (e: any) {
     return NextResponse.json(
-      { ok: false, error: e?.message || "Erreur serveur lors de l'envoi du code." },
+      {
+        ok: false,
+        error: e?.message || "Erreur serveur lors de l'envoi du code.",
+      },
       { status: 500 }
     );
   }
-}
+  }
