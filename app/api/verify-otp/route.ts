@@ -1,10 +1,21 @@
 import { NextRequest, NextResponse } from "next/server";
+import crypto from "crypto";
 import {
   getSupabaseAdmin,
   normaliserRdcE164,
   extraireCle9,
   hashOtp,
 } from "@/lib/otp-server";
+
+export const dynamic = "force-dynamic";
+
+function hashesEgaux(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -25,7 +36,7 @@ export async function POST(req: NextRequest) {
     // 1. Récupérer le dernier OTP pour ce numéro
     const { data: otpRow } = await supabaseAdmin
       .from("otps")
-      .select("*")
+      .select("id, target_email, code_hash, expires_at, attempts")
       .eq("identifier", phoneE164)
       .order("created_at", { ascending: false })
       .limit(1)
@@ -57,9 +68,9 @@ export async function POST(req: NextRequest) {
       );
     }
 
-    // 4. Comparer le hash
+    // 4. Comparer le hash à temps constant
     const expectedHash = hashOtp(phoneE164, code);
-    if (expectedHash !== otpRow.code_hash) {
+    if (!hashesEgaux(expectedHash, String(otpRow.code_hash || ""))) {
       const nextAttempts = currentAttempts + 1;
       if (nextAttempts >= 3) {
         await supabaseAdmin.from("otps").delete().eq("id", otpRow.id);
@@ -91,7 +102,7 @@ export async function POST(req: NextRequest) {
     // 6. Rechercher ou créer le profil + auth.users
     let { data: profile } = await supabaseAdmin
       .from("profiles")
-      .select("*")
+      .select("id, phone_e164, whatsapp, email, role, user_type, preferred_lang")
       .eq("phone_e164", phoneE164)
       .maybeSingle();
 
@@ -111,18 +122,38 @@ export async function POST(req: NextRequest) {
         });
 
       if (authErr && !createdAuth?.user) {
-        // Si l'email existe déjà dans auth.users, on le retrouve via profiles ou listUsers
-        const { data: listData } = await supabaseAdmin.auth.admin.listUsers();
-        const found = listData?.users?.find(
-          (u) => u.email?.toLowerCase() === targetEmail
-        );
-        if (!found) {
-          throw new Error(authErr.message || "Erreur création compte utilisateur.");
+        let existingUserId: string | null = null;
+
+        const { data: profileByEmail } = await supabaseAdmin
+          .from("profiles")
+          .select("id")
+          .eq("email", targetEmail)
+          .limit(1)
+          .maybeSingle();
+
+        if (profileByEmail?.id) {
+          existingUserId = profileByEmail.id;
+        } else {
+          const { data: listData } = await supabaseAdmin.auth.admin.listUsers({
+            page: 1,
+            perPage: 50,
+          });
+          const found = listData?.users?.find(
+            (u) => u.email?.toLowerCase() === targetEmail
+          );
+          if (found?.id) existingUserId = found.id;
         }
-        const { data: inserted } = await supabaseAdmin
+
+        if (!existingUserId) {
+          throw new Error(
+            authErr.message || "Erreur création compte utilisateur."
+          );
+        }
+
+        const { data: upserted } = await supabaseAdmin
           .from("profiles")
           .upsert({
-            id: found.id,
+            id: existingUserId,
             phone_e164: phoneE164,
             whatsapp: waCle9,
             email: targetEmail,
@@ -131,9 +162,9 @@ export async function POST(req: NextRequest) {
             user_type: requestedRole === "vendor" ? "vendeur" : "client",
             is_visible: true,
           })
-          .select("*")
+          .select("id, phone_e164, whatsapp, email, role, user_type, preferred_lang")
           .single();
-        profile = inserted;
+        profile = upserted;
       } else if (createdAuth?.user) {
         const { data: inserted } = await supabaseAdmin
           .from("profiles")
@@ -147,7 +178,7 @@ export async function POST(req: NextRequest) {
             user_type: requestedRole === "vendor" ? "vendeur" : "client",
             is_visible: true,
           })
-          .select("*")
+          .select("id, phone_e164, whatsapp, email, role, user_type, preferred_lang")
           .single();
         profile = inserted;
       }
@@ -189,4 +220,5 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     );
   }
-  }
+        }
+          
