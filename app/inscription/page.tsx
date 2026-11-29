@@ -1,8 +1,9 @@
 "use client";
 
-import { useState, useEffect, Suspense, useRef } from "react";
+import React, { useState, useEffect, Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
+import { supabase } from "@/lib/supabase";
 import { cle9 } from "@/lib/connexion";
 import {
   TAUX_CDF,
@@ -120,19 +121,6 @@ const ACTIVITES_PAR_TYPE: Record<
   ],
 };
 
-async function hashOtp(code: string, wa: string): Promise<string> {
-  try {
-    if (typeof window !== "undefined" && window.crypto?.subtle) {
-      const data = new TextEncoder().encode(`${wa}:${code}`);
-      const buf = await window.crypto.subtle.digest("SHA-256", data);
-      return Array.from(new Uint8Array(buf))
-        .map((b) => b.toString(16).padStart(2, "0"))
-        .join("");
-    }
-  } catch {}
-  return `${wa}:${code}`;
-}
-
 function journaliserInscription(
   action:
     | "INSCRIPTION_OTP_ENVOYE"
@@ -161,9 +149,9 @@ function journaliserInscription(
     const prevAct = Array.isArray(actParsed) ? actParsed : [];
     const msg =
       action === "INSCRIPTION_OTP_ENVOYE"
-        ? `Code OTP envoyé pour inscription (0${cle9(wa).slice(-9)})`
+        ? `Code OTP envoyé pour inscription (+243${cle9(wa).slice(-9)})`
         : action === "INSCRIPTION_OTP_VALIDE"
-        ? `Numéro validé par OTP (0${cle9(wa).slice(-9)})`
+        ? `Numéro validé par OTP (+243${cle9(wa).slice(-9)})`
         : `Compte créé (${roleActuel || "client"}) • ${detail || ""}`.trim();
     const last = prevAct[0];
     if (
@@ -197,12 +185,12 @@ function InscriptionContent() {
   const router = useRouter();
   const sp = useSearchParams();
 
-  const [etape, setEtape] = useState<"numero" | "auth" | "activite">("numero");
-  const [telephone, setTelephone] = useState(sp.get("tel") || "");
-  const [otp, setOtp] = useState("");
-  const [essais, setEssais] = useState(0);
-  const [tempsRestant, setTempsRestant] = useState(120);
+  // Étape 1 : toutes les coordonnées d'abord • Étape 2 : authentification finale
+  const [etape, setEtape] = useState<"coordonnees" | "authentification">(
+    "coordonnees"
+  );
 
+  // Coordonnées & activité
   const [typeCompte, setTypeCompte] = useState<TypeComptePublic>("client");
   const [nomPrenom, setNomPrenom] = useState("");
   const [nomProfilPublic, setNomProfilPublic] = useState("");
@@ -215,22 +203,31 @@ function InscriptionContent() {
   const [communeOuVillage, setCommuneOuVillage] = useState("");
   const [quartier, setQuartier] = useState("");
 
+  // Identifiants & parrainage
+  const [telephone, setTelephone] = useState(sp.get("tel") || "");
   const [gmail, setGmail] = useState(sp.get("email") || "");
   const [codeAmbassadeur, setCodeAmbassadeur] = useState(
     sp.get("amb") || sp.get("invite") || ""
   );
 
+  // Authentification OTP finale (envoyé par Gmail)
+  const [otpEnvoye, setOtpEnvoye] = useState(false);
+  const [otp, setOtp] = useState("");
+  const [maskedEmail, setMaskedEmail] = useState("");
+  const [cooldown, setCooldown] = useState(0);
+  const [bienvenueVisible, setBienvenueVisible] = useState(false);
+
   const [toast, setToast] = useState("");
   const [erreur, setErreur] = useState("");
   const [chargement, setChargement] = useState(false);
 
-  const timerRef = useRef<any>(null);
-
   useEffect(() => {
-    return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
-    };
-  }, []);
+    if (cooldown <= 0) return;
+    const t = setInterval(() => {
+      setCooldown((prev) => (prev > 0 ? prev - 1 : 0));
+    }, 1000);
+    return () => clearInterval(t);
+  }, [cooldown]);
 
   const plafondActives = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
   const maxFreeImages = Math.min(3, Number(FREEMIUM?.maxImages || 3));
@@ -244,87 +241,6 @@ function InscriptionContent() {
     setTimeout(() => setToast(""), 4000);
   };
 
-  const startTimer = () => {
-    setTempsRestant(120);
-    if (timerRef.current) clearInterval(timerRef.current);
-    timerRef.current = setInterval(() => {
-      setTempsRestant((t) => {
-        if (t <= 1) {
-          clearInterval(timerRef.current);
-          localStorage.removeItem("wenze_reg_otp");
-          setErreur("Code expiré. Redemande un nouveau code.");
-          setEtape("numero");
-          return 0;
-        }
-        return t - 1;
-      });
-    }, 1000);
-  };
-
-  const handleEnvoyerCode = async () => {
-    setErreur("");
-    const telClean = cle9(telephone);
-    if (telClean.length < 9) {
-      setErreur("Saisis un numéro de téléphone valide (ex: 0825000000).");
-      return;
-    }
-
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
-    const codeHash = await hashOtp(code, telClean);
-
-    localStorage.setItem(
-      "wenze_reg_otp",
-      JSON.stringify({
-        wa: telClean,
-        codeHash,
-        expires: Date.now() + 120 * 1000,
-      })
-    );
-
-    if (process.env.NODE_ENV !== "production") {
-      console.log("🔐 CODE INSCRIPTION WENZE pour", telClean, ":", code);
-    }
-
-    journaliserInscription("INSCRIPTION_OTP_ENVOYE", telClean, "client");
-    setEssais(0);
-    setOtp("");
-    setEtape("auth");
-    startTimer();
-    showToast(`Code d'authentification envoyé au 0${telClean.slice(-9)}.`);
-  };
-
-  const handleValiderOtp = async () => {
-    setErreur("");
-    const stored = JSON.parse(localStorage.getItem("wenze_reg_otp") || "{}");
-    if (!stored.codeHash || Date.now() > Number(stored.expires || 0)) {
-      localStorage.removeItem("wenze_reg_otp");
-      setErreur("Code expiré. Recommence avec ton numéro.");
-      setEtape("numero");
-      return;
-    }
-
-    const hashSaisi = await hashOtp(otp.trim(), stored.wa);
-    if (hashSaisi !== stored.codeHash) {
-      const nextEssais = essais + 1;
-      setEssais(nextEssais);
-      if (nextEssais >= 3) {
-        localStorage.removeItem("wenze_reg_otp");
-        setErreur("3 essais échoués. Redemande un code.");
-        setEtape("numero");
-        return;
-      }
-      setErreur(`Code incorrect (${3 - nextEssais} essai(s) restant(s)).`);
-      return;
-    }
-
-    if (timerRef.current) clearInterval(timerRef.current);
-    localStorage.removeItem("wenze_reg_otp");
-    journaliserInscription("INSCRIPTION_OTP_VALIDE", stored.wa, "client");
-
-    setTypeCompte("client");
-    setEtape("activite");
-  };
-
   const choisirTypeCompte = (nouveauType: TypeComptePublic) => {
     setTypeCompte(nouveauType);
     setErreur("");
@@ -336,15 +252,9 @@ function InscriptionContent() {
     }
   };
 
-  const handleFinaliserInscription = async (e: React.FormEvent) => {
+  const handlePasserAuthentification = (e: React.FormEvent) => {
     e.preventDefault();
     setErreur("");
-
-    const telClean = cle9(telephone);
-    if (telClean.length < 9) {
-      setErreur("Numéro de téléphone invalide.");
-      return;
-    }
 
     if (!nomPrenom.trim()) {
       setErreur("Indique ton nom et prénom.");
@@ -367,10 +277,7 @@ function InscriptionContent() {
       return;
     }
 
-    const communeFinale = estKinshasa
-      ? communeKin
-      : communeOuVillage.trim();
-
+    const communeFinale = estKinshasa ? communeKin : communeOuVillage.trim();
     if (!communeFinale) {
       setErreur(
         estKinshasa
@@ -385,22 +292,126 @@ function InscriptionContent() {
       return;
     }
 
+    const telClean = cle9(telephone);
+    if (telClean.length !== 9) {
+      setErreur(
+        "Saisis un numéro WhatsApp RDC valide (ex. : +243810000000 ou 0810000000)."
+      );
+      return;
+    }
+
     const emailPropre = gmail.trim().toLowerCase();
-    if (emailPropre && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailPropre)) {
-      setErreur("L'adresse Gmail facultative n'est pas valide.");
+    if (!emailPropre || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailPropre)) {
+      setErreur(
+        "Indique une adresse Gmail valide pour recevoir ton code de vérification à 6 chiffres."
+      );
+      return;
+    }
+
+    setOtpEnvoye(false);
+    setOtp("");
+    setEtape("authentification");
+  };
+
+  const handleEnvoyerOtp = async () => {
+    if (chargement || cooldown > 0) return;
+    setErreur("");
+
+    const telClean = cle9(telephone);
+    const emailPropre = gmail.trim().toLowerCase();
+
+    if (telClean.length !== 9) {
+      setErreur("Numéro WhatsApp RDC invalide.");
+      return;
+    }
+    if (!emailPropre || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailPropre)) {
+      setErreur("Adresse Gmail invalide.");
       return;
     }
 
     setChargement(true);
     try {
+      const res = await fetch("/api/send-otp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          phone: `+243${telClean}`,
+          email: emailPropre,
+        }),
+      });
+      const payload = await res.json().catch(() => ({}));
+      if (!res.ok || payload?.ok === false) {
+        throw new Error(payload?.error || "Impossible d'envoyer le code OTP.");
+      }
+
+      setOtpEnvoye(true);
+      setCooldown(60);
+      setMaskedEmail(payload?.maskedEmail || emailPropre);
+      journaliserInscription("INSCRIPTION_OTP_ENVOYE", telClean, typeCompte);
+      showToast(
+        `Code à 6 chiffres envoyé sur ${payload?.maskedEmail || emailPropre}.`
+      );
+    } catch (err: any) {
+      setErreur(err?.message || "Erreur lors de l'envoi du code.");
+    } finally {
+      setChargement(false);
+    }
+  };
+
+  const handleValiderEtTerminer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (chargement) return;
+    setErreur("");
+
+    const telClean = cle9(telephone);
+    const codeClean = otp.replace(/\D/g, "").slice(0, 6);
+    const emailPropre = gmail.trim().toLowerCase();
+
+    if (telClean.length !== 9) {
+      setErreur("Numéro WhatsApp RDC invalide.");
+      return;
+    }
+    if (codeClean.length !== 6) {
+      setErreur("Saisis le code à 6 chiffres reçu par Gmail.");
+      return;
+    }
+
+    setChargement(true);
+    try {
+      const verifyRes = await fetch("/api/verify-otp", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          phone: `+243${telClean}`,
+          code: codeClean,
+          role: typeCompte === "client" ? "customer" : "vendor",
+        }),
+      });
+      const verifyPayload = await verifyRes.json().catch(() => ({}));
+      if (!verifyRes.ok || verifyPayload?.ok === false) {
+        throw new Error(verifyPayload?.error || "Code OTP invalide.");
+      }
+
+      if (verifyPayload?.tokenHash && supabase?.auth) {
+        try {
+          await supabase.auth.verifyOtp({
+            token_hash: verifyPayload.tokenHash,
+            type: "magiclink",
+          });
+        } catch {}
+      }
+
+      journaliserInscription("INSCRIPTION_OTP_VALIDE", telClean, typeCompte);
+
       const nowIso = new Date().toISOString();
       const nomAfficheProfil =
         typeCompte === "client" ? nomPrenom.trim() : nomProfilPublic.trim();
       const codeAmbPropre = codeAmbassadeur.trim().toUpperCase();
       const provinceFinale = estRDC ? province : pays;
+      const communeFinale = estKinshasa ? communeKin : communeOuVillage.trim();
 
       const nouveauMembre = {
-        id: `usr_${telClean}_${Date.now()}`,
+        id: verifyPayload?.userId || `usr_${telClean}_${Date.now()}`,
         role: typeCompte,
         nom: nomPrenom.trim(),
         nomPrenom: nomPrenom.trim(),
@@ -410,30 +421,34 @@ function InscriptionContent() {
         telephone: telClean,
         whatsapp: telClean,
         ownerWhatsapp: telClean,
-        email: emailPropre || undefined,
+        phone_e164: `+243${telClean}`,
+        email: verifyPayload?.email || emailPropre,
         code_amb: codeAmbPropre || undefined,
         pays,
         province: provinceFinale,
         commune: communeFinale,
         quartier: quartier.trim(),
         whatsappVerified: true,
+        whatsapp_verified: true,
         is_visible: true,
         createdAt: nowIso,
       };
 
-      localStorage.setItem("wenze_user", JSON.stringify(nouveauMembre));
+      if (typeof window !== "undefined") {
+        localStorage.setItem("wenze_user", JSON.stringify(nouveauMembre));
 
-      const rawAll = localStorage.getItem("wenze_all_users");
-      const allUsers = rawAll ? JSON.parse(rawAll) : [];
-      const nextUsers = [
-        nouveauMembre,
-        ...(Array.isArray(allUsers) ? allUsers : []).filter(
-          (u: any) =>
-            cle9(u?.ownerWhatsapp || u?.whatsapp || u?.telephone || "") !==
-            telClean
-        ),
-      ].slice(0, 500);
-      localStorage.setItem("wenze_all_users", JSON.stringify(nextUsers));
+        const rawAll = localStorage.getItem("wenze_all_users");
+        const allUsers = rawAll ? JSON.parse(rawAll) : [];
+        const nextUsers = [
+          nouveauMembre,
+          ...(Array.isArray(allUsers) ? allUsers : []).filter(
+            (u: any) =>
+              cle9(u?.ownerWhatsapp || u?.whatsapp || u?.telephone || "") !==
+              telClean
+          ),
+        ].slice(0, 500);
+        localStorage.setItem("wenze_all_users", JSON.stringify(nextUsers));
+      }
 
       if (typeCompte !== "client") {
         await enregistrerBoutiqueEtNotifierDG({
@@ -468,16 +483,43 @@ function InscriptionContent() {
         `${provinceFinale} • ${communeFinale} • ${quartier.trim()}`
       );
 
-      showToast(`Compte ${nomAfficheProfil} créé avec succès !`);
+      setBienvenueVisible(true);
       setTimeout(() => {
-        router.push(typeCompte === "client" ? "/" : "/profil");
-      }, 700);
-    } catch {
-      setErreur("Erreur lors de l'enregistrement du compte.");
+        router.push("/");
+      }, 1100);
+    } catch (err: any) {
+      setErreur(
+        err?.message || "Erreur lors de la validation et de la création du compte."
+      );
     } finally {
       setChargement(false);
     }
   };
+
+  if (bienvenueVisible) {
+    return (
+      <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-4 flex items-center justify-center">
+        <div className="w-full rounded-3xl bg-black p-6 text-center text-white space-y-3 shadow-xl">
+          <span className="inline-block rounded-full bg-orange-500/20 px-3 py-1 text-[10px] font-black uppercase tracking-wider text-orange-300">
+            Compte activé
+          </span>
+          <h1 className="text-xl font-black leading-snug">
+            Bienvenue chez Wenze Wenze Business
+          </h1>
+          <p className="text-xs text-white/75">
+            Redirection directe vers le menu d&apos;accueil...
+          </p>
+          <button
+            type="button"
+            onClick={() => router.push("/")}
+            className="mt-2 w-full rounded-full bg-white py-3 text-xs font-black text-black"
+          >
+            Aller à l&apos;accueil maintenant →
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-4 pb-24">
@@ -488,7 +530,7 @@ function InscriptionContent() {
       )}
 
       <div className="flex items-center justify-between text-xs mb-3">
-        <Link href="/connexion" className="font-bold text-[#6C3CE0]">
+        <Link href="/auth" className="font-bold text-[#6C3CE0]">
           ← Retour connexion
         </Link>
         <span className="text-[11px] font-semibold text-gray-600">
@@ -496,18 +538,16 @@ function InscriptionContent() {
         </span>
       </div>
 
-      {/* INDICATEUR DES 3 ÉTAPES */}
+      {/* INDICATEUR DES 2 ÉTAPES : COORDONNÉES D'ABORD, AUTHENTIFICATION EN DERNIER */}
       <div className="rounded-3xl bg-black p-5 text-white">
         <span className="text-[10px] font-black uppercase tracking-wider text-orange-300">
           Inscription Wenze Wenze Business • Étape{" "}
-          {etape === "numero" ? "1/3" : etape === "auth" ? "2/3" : "3/3"}
+          {etape === "coordonnees" ? "1/2" : "2/2 (Dernière étape)"}
         </span>
         <h1 className="mt-1 text-xl font-black">
-          {etape === "numero"
-            ? "Ton numéro de téléphone"
-            : etape === "auth"
-            ? "Authentification du numéro"
-            : "Ton activité & localisation"}
+          {etape === "coordonnees"
+            ? "Tes coordonnées & localisation"
+            : "Authentification finale"}
         </h1>
         <p className="mt-1 text-[11px] text-white/75">
           0 % commission • {maxFreeImages} images max / {freeDays}j puis{" "}
@@ -515,100 +555,10 @@ function InscriptionContent() {
         </p>
       </div>
 
-      {/* ÉTAPE 1 : SAISIE DU NUMÉRO */}
-      {etape === "numero" && (
-        <div className="mt-4 rounded-3xl border border-gray-200 bg-white p-5 space-y-4">
-          <p className="text-xs text-gray-600">
-            Entre ton numéro de téléphone pour passer à la page
-            d&apos;authentification.
-          </p>
-
-          <div>
-            <label
-              htmlFor="reg-tel"
-              className="block text-[11px] font-bold uppercase text-gray-600"
-            >
-              Numéro de téléphone
-            </label>
-            <input
-              id="reg-tel"
-              type="tel"
-              value={telephone}
-              onChange={(e) => setTelephone(e.target.value)}
-              onKeyDown={(e) => e.key === "Enter" && handleEnvoyerCode()}
-              placeholder="Ex: 0825000000"
-              className="mt-1.5 w-full rounded-2xl border-2 border-black bg-[#FAFAFA] px-4 py-3.5 text-center text-base font-black text-black outline-none"
-            />
-          </div>
-
-          {erreur ? (
-            <p className="rounded-xl bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
-              {erreur}
-            </p>
-          ) : null}
-
-          <button
-            type="button"
-            onClick={handleEnvoyerCode}
-            className="w-full rounded-full bg-black py-3.5 text-[13px] font-black text-white"
-          >
-            Continuer vers l&apos;authentification →
-          </button>
-        </div>
-      )}
-
-      {/* ÉTAPE 2 : AUTHENTIFICATION OTP */}
-      {etape === "auth" && (
-        <div className="mt-4 rounded-3xl border border-gray-200 bg-white p-5 space-y-4">
-          <p className="text-xs text-gray-600">
-            Entre le code à 6 chiffres envoyé au{" "}
-            <b>0{cle9(telephone).slice(-9)}</b>. Expire dans{" "}
-            <b className="text-red-600">
-              {Math.floor(tempsRestant / 60)}:
-              {(tempsRestant % 60).toString().padStart(2, "0")}
-            </b>
-          </p>
-
-          <input
-            type="text"
-            inputMode="numeric"
-            value={otp}
-            onChange={(e) =>
-              setOtp(e.target.value.replace(/[^0-9]/g, "").slice(0, 6))
-            }
-            onKeyDown={(e) => e.key === "Enter" && handleValiderOtp()}
-            placeholder="Code à 6 chiffres"
-            className="w-full rounded-2xl border-2 border-black bg-[#FAFAFA] py-3.5 text-center text-[22px] font-black tracking-[8px] text-black outline-none"
-          />
-
-          {erreur ? (
-            <p className="rounded-xl bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
-              {erreur}
-            </p>
-          ) : null}
-
-          <button
-            type="button"
-            onClick={handleValiderOtp}
-            className="w-full rounded-full bg-black py-3.5 text-[13px] font-black text-white"
-          >
-            Valider mon numéro
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setEtape("numero")}
-            className="w-full text-[11px] text-gray-500 underline"
-          >
-            Modifier le numéro
-          </button>
-        </div>
-      )}
-
-      {/* ÉTAPE 3 : FENÊTRE CHOIX D'ACTIVITÉ, LOCALISATION ET COORDONNÉES */}
-      {etape === "activite" && (
+      {/* ÉTAPE 1/2 : TOUTES LES COORDONNÉES D'ABORD */}
+      {etape === "coordonnees" && (
         <form
-          onSubmit={handleFinaliserInscription}
+          onSubmit={handlePasserAuthentification}
           className="mt-4 rounded-3xl border border-gray-200 bg-white p-5 space-y-4"
         >
           {/* TYPE DE COMPTE */}
@@ -648,7 +598,9 @@ function InscriptionContent() {
                 <div className="text-xs font-black">🏪 Boutique</div>
                 <div
                   className={`text-[10px] ${
-                    typeCompte === "vendeur" ? "text-white/75" : "text-gray-500"
+                    typeCompte === "vendeur"
+                      ? "text-white/75"
+                      : "text-gray-500"
                   }`}
                 >
                   Vendre mes produits
@@ -888,13 +840,31 @@ function InscriptionContent() {
             </div>
           </div>
 
-          {/* GMAIL FACULTATIF */}
+          {/* NUMÉRO WHATSAPP RDC */}
+          <div>
+            <label
+              htmlFor="reg-tel"
+              className="block text-[11px] font-bold uppercase text-gray-600"
+            >
+              Numéro WhatsApp RDC *
+            </label>
+            <input
+              id="reg-tel"
+              type="tel"
+              value={telephone}
+              onChange={(e) => setTelephone(e.target.value)}
+              placeholder="Ex: +243810000000 ou 0810000000"
+              className="mt-1.5 w-full rounded-2xl border border-gray-200 bg-[#FAFAFA] px-3.5 py-2.5 text-sm text-black outline-none focus:border-black"
+            />
+          </div>
+
+          {/* GMAIL POUR RÉCEPTION DU CODE OTP */}
           <div>
             <label
               htmlFor="gmail-opt"
               className="block text-[11px] font-bold uppercase text-gray-600"
             >
-              Compte Gmail (facultatif)
+              Adresse Gmail (réception du code à 6 chiffres) *
             </label>
             <input
               id="gmail-opt"
@@ -932,10 +902,98 @@ function InscriptionContent() {
 
           <button
             type="submit"
-            disabled={chargement}
+            className="w-full rounded-full bg-black py-3.5 text-[13px] font-black text-white"
+          >
+            Continuer vers l&apos;authentification →
+          </button>
+        </form>
+      )}
+
+      {/* ÉTAPE 2/2 (DERNIÈRE POSITION) : AUTHENTIFICATION WHATSAPP + OTP GMAIL */}
+      {etape === "authentification" && (
+        <form
+          onSubmit={handleValiderEtTerminer}
+          className="mt-4 rounded-3xl border border-gray-200 bg-white p-5 space-y-4"
+        >
+          <div className="rounded-2xl bg-[#FFFBF0] border border-gray-200 p-3 text-xs text-gray-700 space-y-1">
+            <div>
+              <b>Profil :</b> {nomPrenom.trim()} ({typeCompte})
+            </div>
+            <div>
+              <b>WhatsApp :</b> +243{cle9(telephone)} • <b>Gmail :</b>{" "}
+              {gmail.trim().toLowerCase()}
+            </div>
+          </div>
+
+          <p className="text-xs text-gray-600">
+            Dernière étape : envoie ton code à 6 chiffres sur{" "}
+            <b>{maskedEmail || gmail.trim().toLowerCase()}</b> pour valider ton
+            numéro WhatsApp et finaliser l&apos;inscription.
+          </p>
+
+          <button
+            type="button"
+            onClick={() => void handleEnvoyerOtp()}
+            disabled={chargement || cooldown > 0}
+            className="w-full rounded-full bg-black py-3 text-[12px] font-black text-white disabled:opacity-50"
+          >
+            {chargement && !otpEnvoye
+              ? "Envoi du code..."
+              : cooldown > 0
+              ? `Renvoyer le code dans ${cooldown}s`
+              : otpEnvoye
+              ? "Renvoyer le code sur Gmail"
+              : "Envoyer le code à 6 chiffres sur Gmail"}
+          </button>
+
+          <div>
+            <label
+              htmlFor="otp-final"
+              className="block text-[11px] font-bold uppercase text-gray-600"
+            >
+              Code à 6 chiffres *
+            </label>
+            <input
+              id="otp-final"
+              type="text"
+              inputMode="numeric"
+              maxLength={6}
+              value={otp}
+              onChange={(e) =>
+                setOtp(e.target.value.replace(/[^0-9]/g, "").slice(0, 6))
+              }
+              placeholder="000000"
+              className="mt-1.5 w-full rounded-2xl border-2 border-black bg-[#FAFAFA] py-3.5 text-center text-[22px] font-black tracking-[8px] text-black outline-none"
+            />
+          </div>
+
+          {erreur ? (
+            <p className="rounded-xl bg-red-50 px-3 py-2 text-xs font-semibold text-red-700">
+              {erreur}
+            </p>
+          ) : null}
+
+          <button
+            type="submit"
+            disabled={chargement || otp.replace(/\D/g, "").length !== 6}
             className="w-full rounded-full bg-black py-3.5 text-[13px] font-black text-white disabled:opacity-50"
           >
-            {chargement ? "Création du compte..." : "Créer mon compte Wenze"}
+            {chargement
+              ? "Validation & création..."
+              : "Valider et terminer l'inscription"}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setEtape("coordonnees");
+              setOtpEnvoye(false);
+              setOtp("");
+              setErreur("");
+            }}
+            className="w-full text-[11px] text-gray-500 underline"
+          >
+            ← Modifier mes coordonnées
           </button>
         </form>
       )}
