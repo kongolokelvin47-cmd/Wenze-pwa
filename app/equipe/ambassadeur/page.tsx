@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState, useCallback } from "react";
+import React, { useEffect, useMemo, useState, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import { createClient } from "@supabase/supabase-js";
 import {
@@ -13,7 +13,6 @@ import {
   FREEMIUM,
   MAX_ANNONCES_ACTIVES,
   toCDFString,
-  toCDF,
   usd,
 } from "@/lib/paiement";
 
@@ -57,6 +56,40 @@ function lireConfigPublique(): Record<string, any> {
   }
 }
 
+function pousserJournalActiviteAmb(message: string) {
+  try {
+    if (typeof window === "undefined") return;
+    const raw = localStorage.getItem("wenze_journal_activite");
+    const parsed = raw ? JSON.parse(raw) : [];
+    const prev = Array.isArray(parsed) ? parsed : [];
+    const last = prev[0];
+    if (
+      !last ||
+      last.message !== message ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      const entry = {
+        id: "act_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role: "ambassadeur",
+        type: "ambassadeur",
+        message,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prev].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
+  } catch {}
+}
+
 function tracerAmbassadeurJournal(
   action:
     | "AMB_BOUTIQUE_AJOUTEE"
@@ -79,6 +112,33 @@ function tracerAmbassadeurJournal(
     });
     localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
   } catch {}
+
+  const label =
+    action === "AMB_BOUTIQUE_AJOUTEE"
+      ? `Ambassadeur • Boutique ajoutée (${detail || acteurWa})`
+      : action === "AMB_CLIENT_AJOUTE"
+      ? `Ambassadeur • Client ajouté (${detail || acteurWa})`
+      : `Ambassadeur • Déconnexion (${detail || acteurWa})`;
+  pousserJournalActiviteAmb(label);
+
+  if (supabase) {
+    void supabase
+      .from("wenze_journal")
+      .insert({
+        acteur: acteurWa || "AMBASSADEUR",
+        acteur_role: "AMBASSADEUR",
+        action,
+        cible_type:
+          action === "AMB_BOUTIQUE_AJOUTEE"
+            ? "BOUTIQUE"
+            : action === "AMB_CLIENT_AJOUTE"
+            ? "CLIENT"
+            : "SESSION_AMBASSADEUR",
+        cible_id: detail || acteurWa || "AMB",
+        apres: { detail: detail || "" },
+      })
+      .then(() => {});
+  }
 }
 
 export default function PageAmbassadeur() {
@@ -94,33 +154,83 @@ export default function PageAmbassadeur() {
     ("DASH" | "BOUTIQUES" | "CLIENTS" | "COMMISSION")[]
   >(["DASH"]);
   const [pctCommission, setPctCommission] = useState(10);
+  const [tauxActif, setTauxActif] = useState<number>(Number(TAUX_CDF) || 2300);
   const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
   const [formBout, setFormBout] = useState({
     nom: "",
     proprietaire: "",
     telephone: "",
+    province: "",
     commune: "",
     quartier: "",
   });
   const [formCli, setFormCli] = useState({
     nom: "",
     telephone: "",
+    province: "",
     commune: "",
     quartier: "",
   });
   const [boutiqueOuverte, setBoutiqueOuverte] = useState<any>(null);
   const [imagePleinEcran, setImagePleinEcran] = useState<string | null>(null);
   const [tempsRestant, setTempsRestant] = useState("");
+  const [latenceMs, setLatenceMs] = useState<number | null>(null);
+  const [derniereSync, setDerniereSync] = useState("");
   const [toast, setToast] = useState("");
 
-  const show = (m: string) => {
+  const show = useCallback((m: string) => {
     setToast(m);
-    setTimeout(() => setToast(""), 3500);
-  };
+    setTimeout(() => {
+      setToast((prev) => (prev === m ? "" : prev));
+    }, 3500);
+  }, []);
+
+  const appliquerConfigLocale = useCallback((cfg: Record<string, any>) => {
+    setCfgPublique(cfg);
+    if (typeof cfg?.pctCommissionAmbassadeur === "number") {
+      setPctCommission(Math.max(0, Math.min(100, cfg.pctCommissionAmbassadeur)));
+    } else if (
+      cfg?.commission_amb_pct !== undefined &&
+      cfg?.commission_amb_pct !== null
+    ) {
+      setPctCommission(
+        Math.max(0, Math.min(100, Number(cfg.commission_amb_pct)))
+      );
+    }
+    if (Number(cfg?.taux_cdf) > 0) {
+      setTauxActif(Number(cfg.taux_cdf));
+    }
+  }, []);
+
+  const synchroniserConfigServeur = useCallback(async () => {
+    const locale = lireConfigPublique();
+    appliquerConfigLocale(locale);
+    if (!supabase) return;
+    try {
+      const { data } = await supabase
+        .from("config_publique")
+        .select("*")
+        .eq("id", 1)
+        .maybeSingle();
+      if (data) {
+        const merged = { ...locale, ...data };
+        appliquerConfigLocale(merged);
+        try {
+          localStorage.setItem(
+            "wenze_config_publique",
+            JSON.stringify(merged)
+          );
+        } catch {}
+      }
+    } catch {}
+  }, [appliquerConfigLocale]);
 
   const aller = (tab: "DASH" | "BOUTIQUES" | "CLIENTS" | "COMMISSION") => {
     setHistorique((h) => [...h, tab]);
     setOnglet(tab);
+    pousserJournalActiviteAmb(
+      `Ambassadeur • Onglet ${tab} (${moi?.code_pro || moi?.codePro || ""})`
+    );
     if (typeof window !== "undefined") {
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
@@ -139,13 +249,9 @@ export default function PageAmbassadeur() {
   };
 
   useEffect(() => {
-    try {
-      const cfg = lireConfigPublique();
-      setCfgPublique(cfg);
-      if (typeof cfg?.pctCommissionAmbassadeur === "number") {
-        setPctCommission(Math.max(0, Math.min(100, cfg.pctCommissionAmbassadeur)));
-      }
+    void synchroniserConfigServeur();
 
+    try {
       const verif: any = verifierSession();
       if (verif && verif.role === "AMBASSADEUR" && verif.data) {
         const d = verif.data;
@@ -191,11 +297,12 @@ export default function PageAmbassadeur() {
     } catch {
       router.push("/equipe");
     }
-  }, [router]);
+  }, [router, synchroniserConfigServeur]);
 
   const charger = useCallback(async () => {
     const codeAmb = moi?.code_pro || moi?.codePro;
     if (!supabase || !moi || !codeAmb) return;
+    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
     try {
       const [b, c, p] = await Promise.all([
         supabase
@@ -222,32 +329,54 @@ export default function PageAmbassadeur() {
       if (Array.isArray(p?.data)) {
         setPaiements(p.data.slice(0, PLAFOND_ACTIVES));
       }
+      const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+      setLatenceMs(Math.max(1, Math.round(t1 - t0)));
+      setDerniereSync(new Date().toLocaleTimeString("fr-FR"));
     } catch {}
   }, [moi]);
 
   useEffect(() => {
-    if (!moi || !supabase) return;
-    charger();
+    if (!moi) return;
+    void charger();
+
+    const onSyncLocal = () => {
+      appliquerConfigLocale(lireConfigPublique());
+      void charger();
+    };
+    window.addEventListener("storage", onSyncLocal);
+    window.addEventListener("wenze-update", onSyncLocal);
+    window.addEventListener("wenze_annonces_updated", onSyncLocal);
+    window.addEventListener("wenze_abonnements_updated", onSyncLocal);
+
+    if (!supabase) {
+      return () => {
+        window.removeEventListener("storage", onSyncLocal);
+        window.removeEventListener("wenze-update", onSyncLocal);
+        window.removeEventListener("wenze_annonces_updated", onSyncLocal);
+        window.removeEventListener("wenze_abonnements_updated", onSyncLocal);
+      };
+    }
+
     const canal = supabase
       .channel("amb-temps-reel")
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "boutiques" },
         () => {
-          charger();
+          void charger();
           show("Mise à jour boutiques reçue.");
         }
       )
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "clients" },
-        () => charger()
+        () => void charger()
       )
       .on(
         "postgres_changes",
         { event: "*", schema: "public", table: "paiements" },
         () => {
-          charger();
+          void charger();
           show("Nouveau paiement enregistré.");
         }
       )
@@ -255,8 +384,12 @@ export default function PageAmbassadeur() {
 
     return () => {
       supabase.removeChannel(canal);
+      window.removeEventListener("storage", onSyncLocal);
+      window.removeEventListener("wenze-update", onSyncLocal);
+      window.removeEventListener("wenze_annonces_updated", onSyncLocal);
+      window.removeEventListener("wenze_abonnements_updated", onSyncLocal);
     };
-  }, [moi, charger]);
+  }, [moi, charger, show, appliquerConfigLocale]);
 
   const deconnexion = () => {
     tracerAmbassadeurJournal(
@@ -307,7 +440,7 @@ export default function PageAmbassadeur() {
     0
   );
   const maCommissionCDF = Math.round((baseCommissionCDF * pctCommission) / 100);
-  const maCommissionUSD = Number((maCommissionCDF / TAUX_CDF).toFixed(2));
+  const maCommissionUSD = Number((maCommissionCDF / tauxActif).toFixed(2));
 
   const aujourdHui = new Date().toISOString().slice(0, 10);
   const ceMois = new Date().toISOString().slice(0, 7);
@@ -326,6 +459,7 @@ export default function PageAmbassadeur() {
       nom: formBout.nom.trim(),
       proprietaire: (formBout.proprietaire || formBout.nom).trim(),
       telephone: formBout.telephone.trim(),
+      province: (formBout.province || moi?.province || "Kinshasa").trim(),
       commune: (formBout.commune || moi?.commune || "Kinshasa").trim(),
       quartier: formBout.quartier.trim(),
       statut: "EN_ATTENTE",
@@ -346,10 +480,11 @@ export default function PageAmbassadeur() {
       nom: "",
       proprietaire: "",
       telephone: "",
+      province: "",
       commune: "",
       quartier: "",
     });
-    charger();
+    void charger();
   };
 
   const ajouterClient = async () => {
@@ -365,6 +500,7 @@ export default function PageAmbassadeur() {
       id: "C-" + Date.now(),
       nom: formCli.nom.trim(),
       telephone: formCli.telephone.trim(),
+      province: (formCli.province || moi?.province || "Kinshasa").trim(),
       commune: (formCli.commune || moi?.commune || "Kinshasa").trim(),
       quartier: formCli.quartier.trim(),
       statut: "ACTIF",
@@ -379,8 +515,14 @@ export default function PageAmbassadeur() {
       formCli.nom.trim()
     );
     show("Client ajouté.");
-    setFormCli({ nom: "", telephone: "", commune: "", quartier: "" });
-    charger();
+    setFormCli({
+      nom: "",
+      telephone: "",
+      province: "",
+      commune: "",
+      quartier: "",
+    });
+    void charger();
   };
 
   if (!moi) {
@@ -480,7 +622,7 @@ export default function PageAmbassadeur() {
             ) : (
               pays.map((p: any) => {
                 const cdfVal = Number(p?.montant || 0);
-                const usdVal = Number((cdfVal / TAUX_CDF).toFixed(2));
+                const usdVal = Number((cdfVal / tauxActif).toFixed(2));
                 return (
                   <p key={p.id} className="text-[12px] mt-1">
                     • {cdfVal.toLocaleString()} CDF ({usd(usdVal)}) — {p?.type}{" "}
@@ -552,28 +694,40 @@ export default function PageAmbassadeur() {
       ) : null}
 
       <div className="bg-black text-white px-5 pt-8 pb-6 rounded-b-[32px]">
-        <div className="flex items-center gap-3">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              onClick={retour}
+              className="w-10 h-10 bg-white/15 rounded-full font-black active:scale-90"
+            >
+              ←
+            </button>
+            <div>
+              <p className="text-[11px] opacity-60">
+                WENZE WENZE • AMBASSADEUR •{" "}
+                {(moi?.commune || moi?.province || "RDC").toUpperCase()}
+              </p>
+              <h1 className="font-black text-[22px] leading-none">
+                {cfgPublique?.titreAmbassadeur || `Bonjour ${moi?.nom}`}
+              </h1>
+            </div>
+          </div>
           <button
             type="button"
-            onClick={retour}
-            className="w-10 h-10 bg-white/15 rounded-full font-black active:scale-90"
+            onClick={() => void charger()}
+            className="bg-white/15 px-3 py-1.5 rounded-full text-[11px] font-bold"
+            title="Synchroniser"
           >
-            ←
+            🔄 {latenceMs !== null ? `${latenceMs}ms` : ""}
           </button>
-          <div>
-            <p className="text-[11px] opacity-60">
-              WENZE WENZE • AMBASSADEUR •{" "}
-              {(moi?.commune || "KINSHASA").toUpperCase()}
-            </p>
-            <h1 className="font-black text-[22px] leading-none">
-              {cfgPublique?.titreAmbassadeur || `Bonjour ${moi?.nom}`}
-            </h1>
-          </div>
         </div>
 
         <p className="text-[11px] opacity-70 mt-2">
           Code : {moi?.code_pro || moi?.codePro} • {tempsRestant} • Taux{" "}
-          {TAUX_CDF} CDF/$ • Max {PLAFOND_ACTIVES} actives
+          {tauxActif.toLocaleString("fr-FR")} CDF/$ • Max {PLAFOND_ACTIVES}{" "}
+          actives
+          {derniereSync ? ` • Synchro ${derniereSync}` : ""}
         </p>
 
         <div className="grid grid-cols-3 gap-2 mt-4 text-center">
@@ -668,6 +822,12 @@ export default function PageAmbassadeur() {
                 puis is_visible = false • 0 % commission sur marketplace • Min{" "}
                 {usd(1)} ({toCDFString(1)}).
               </p>
+              <p className="text-[10px] text-gray-400 mt-1">
+                Flux synchronisé :{" "}
+                {boutiques.length + clients.length + paiements.length}{" "}
+                enregistrement(s) • Latence :{" "}
+                {latenceMs !== null ? `${latenceMs} ms` : "—"}
+              </p>
             </div>
 
             <div className="bg-[#FF6B00] text-white rounded-2xl p-4">
@@ -714,6 +874,14 @@ export default function PageAmbassadeur() {
               />
               <div className="flex gap-2 mt-2">
                 <input
+                  value={formBout.province}
+                  onChange={(e) =>
+                    setFormBout({ ...formBout, province: e.target.value })
+                  }
+                  placeholder="Province (RDC)"
+                  className="flex-1 border rounded-xl px-3 py-3 text-sm"
+                />
+                <input
                   value={formBout.commune}
                   onChange={(e) =>
                     setFormBout({ ...formBout, commune: e.target.value })
@@ -732,7 +900,7 @@ export default function PageAmbassadeur() {
               </div>
               <button
                 type="button"
-                onClick={ajouterBoutique}
+                onClick={() => void ajouterBoutique()}
                 className="w-full bg-black text-white py-3 rounded-full font-black text-[12px] mt-3"
               >
                 ✅ Soumettre la boutique
@@ -842,6 +1010,14 @@ export default function PageAmbassadeur() {
               />
               <div className="flex gap-2 mt-2">
                 <input
+                  value={formCli.province}
+                  onChange={(e) =>
+                    setFormCli({ ...formCli, province: e.target.value })
+                  }
+                  placeholder="Province (RDC)"
+                  className="flex-1 border rounded-xl px-3 py-3 text-sm"
+                />
+                <input
                   value={formCli.commune}
                   onChange={(e) =>
                     setFormCli({ ...formCli, commune: e.target.value })
@@ -860,7 +1036,7 @@ export default function PageAmbassadeur() {
               </div>
               <button
                 type="button"
-                onClick={ajouterClient}
+                onClick={() => void ajouterClient()}
                 className="w-full bg-black text-white py-3 rounded-full font-black text-[12px] mt-3"
               >
                 ✅ Ajouter
@@ -917,7 +1093,7 @@ export default function PageAmbassadeur() {
                     p?.type === "RENOUVELLEMENT"
                       ? 0
                       : Math.round((montCDF * pctCommission) / 100);
-                  const commUSD = Number((commCDF / TAUX_CDF).toFixed(2));
+                  const commUSD = Number((commCDF / tauxActif).toFixed(2));
                   return (
                     <p key={p.id} className="text-[12px] mt-1">
                       • {p?.qui} — {montCDF.toLocaleString()} CDF — {p?.type} →{" "}
