@@ -4,10 +4,18 @@ import { useState, useEffect, useRef, Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { cleanWa, getUser, readList } from "@/app/publier/helpers";
-import { COMMUNES_KINSHASA } from "@/lib/zones";
+import * as zonesLib from "@/lib/zones";
 import { TAUX_CDF, toCDFString, usd } from "@/lib/paiement";
 
 export const dynamic = "force-dynamic";
+
+const COMMUNES_FALLBACK: string[] = Array.isArray((zonesLib as any).COMMUNES_KINSHASA)
+  ? (zonesLib as any).COMMUNES_KINSHASA
+  : [];
+
+const PROVINCES_RDC: string[] = Array.isArray((zonesLib as any).PROVINCES_RDC)
+  ? (zonesLib as any).PROVINCES_RDC
+  : [];
 
 const METIERS = [
   { id: "plomberie", label: "🔧 Plombier", prixUSD: "8" },
@@ -32,7 +40,8 @@ function sanitizeDecimal(raw: string): string {
 function tracerServiceJournal(
   action: "SERVICE_CREE" | "SERVICE_MODIFIE",
   serviceId: string,
-  wa: string
+  wa: string,
+  titreService?: string
 ) {
   try {
     if (typeof window === "undefined") return;
@@ -48,6 +57,37 @@ function tracerServiceJournal(
       createdAt: new Date().toISOString(),
     });
     localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
+
+    const prevAct = readList("wenze_journal_activite");
+    const msg =
+      action === "SERVICE_CREE"
+        ? `Service publié : "${titreService || serviceId}"`
+        : `Service modifié : "${titreService || serviceId}"`;
+    const last = prevAct[0];
+    if (
+      !last ||
+      last.message !== msg ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      const entry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role: "prestataire",
+        type: "service",
+        message: msg,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prevAct].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
   } catch {}
 }
 
@@ -70,7 +110,10 @@ function PublierServiceContent() {
     description: "",
     prixPrestation: "",
     zone: "",
+    province: "Kinshasa",
     commune: "",
+    quartier: "",
+    avenue: "",
     ville: "Kinshasa",
     dispo: "Disponible aujourd'hui",
   });
@@ -95,7 +138,9 @@ function PublierServiceContent() {
       return;
     }
 
-    const role = String(u.role || (u.estVendeur ? "vendeur" : "client")).toLowerCase();
+    const role = String(
+      u.role || (u.estVendeur ? "vendeur" : "client")
+    ).toLowerCase();
     const roleAdmin = String(u.roleAdmin || "").toLowerCase();
 
     if (
@@ -135,7 +180,9 @@ function PublierServiceContent() {
       if (old) {
         let prixCorrige = Number(old.prixUSD ?? old.prixPrestation ?? 0);
         if (prixCorrige >= 2300000) {
-          prixCorrige = Number((prixCorrige / Number(TAUX_CDF || 2300)).toFixed(2));
+          prixCorrige = Number(
+            (prixCorrige / Number(TAUX_CDF || 2300)).toFixed(2)
+          );
         }
         setForm({
           metier: old.metier || old.activiteId || "",
@@ -143,16 +190,23 @@ function PublierServiceContent() {
           description: old.description || "",
           prixPrestation: prixCorrige > 0 ? String(prixCorrige) : "",
           zone: old.zone || "",
+          province: old.province || u.province || "Kinshasa",
           commune: old.commune || u.commune || "",
-          ville: old.ville || "Kinshasa",
+          quartier: old.quartier || u.quartier || "",
+          avenue: old.avenue || u.avenue || "",
+          ville: old.ville || old.province || "Kinshasa",
           dispo: old.dispo || "Disponible aujourd'hui",
         });
       }
     } else {
       setForm((f: any) => ({
         ...f,
+        province: u.province || f.province || "Kinshasa",
         commune: u.commune || f.commune,
-        zone: u.commune || f.zone,
+        quartier: u.quartier || f.quartier || "",
+        avenue: u.avenue || f.avenue || "",
+        zone: u.commune || u.zone || f.zone,
+        ville: u.province || u.ville || f.ville || "Kinshasa",
       }));
     }
 
@@ -179,7 +233,7 @@ function PublierServiceContent() {
     if (form.titre.trim().length < 3) {
       return notifier("Titre : 3 caractères minimum");
     }
-    if (!form.zone && !form.commune) {
+    if (!form.zone && !form.commune && !form.province) {
       return notifier("Zone d'intervention requise");
     }
 
@@ -202,6 +256,11 @@ function PublierServiceContent() {
     const cdfStr = aUnPrix ? toCDFString(prixUsdNum) : "Prix à discuter";
     const usdStr = aUnPrix ? usd(prixUsdNum) : "Prix à discuter";
 
+    const provinceVal = form.province || form.ville || "Kinshasa";
+    const communeVal = form.commune || form.zone || provinceVal;
+    const quartierVal = (form.quartier || "").trim();
+    const avenueVal = (form.avenue || "").trim();
+
     const service = {
       id,
       type: "service",
@@ -218,9 +277,12 @@ function PublierServiceContent() {
       prixADiscuter: !aUnPrix,
       tauxCDF: TAUX_CDF,
       commissionPct: 0,
-      zone: form.zone || form.commune,
-      commune: form.commune || form.zone || "Kinshasa",
-      ville: form.ville || "Kinshasa",
+      zone: form.zone || communeVal,
+      province: provinceVal,
+      commune: communeVal,
+      quartier: quartierVal,
+      avenue: avenueVal,
+      ville: provinceVal,
       dispo: form.dispo,
       ownerWhatsapp: wa,
       whatsapp: wa,
@@ -241,8 +303,13 @@ function PublierServiceContent() {
     tracerServiceJournal(
       editId ? "SERVICE_MODIFIE" : "SERVICE_CREE",
       id,
-      wa
+      wa,
+      service.titre
     );
+
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new Event("wenze-update"));
+    }
 
     setSaving(true);
     if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
@@ -321,6 +388,11 @@ function PublierServiceContent() {
 
   const prixNum = Number(form.prixPrestation || 0);
   const prixAffiche = prixNum > 0;
+  const communesDisponibles: string[] =
+    typeof (zonesLib as any).getCommunesPourProvince === "function"
+      ? (zonesLib as any).getCommunesPourProvince(form.province) ||
+        COMMUNES_FALLBACK
+      : COMMUNES_FALLBACK;
 
   return (
     <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] pb-28">
@@ -336,7 +408,7 @@ function PublierServiceContent() {
             {editId ? "Modifier mon service" : "Publier un service"}
           </h1>
           <p className="text-[9px] text-gray-500">
-            Kinshasa • 0 % commission • Taux {TAUX_CDF} CDF/$
+            RDC • 0 % commission • Taux {TAUX_CDF} CDF/$
           </p>
         </div>
         <span className="text-[10px] px-2.5 py-1 rounded-full font-black text-white bg-purple-600">
@@ -395,7 +467,7 @@ function PublierServiceContent() {
             <textarea
               value={form.description}
               onChange={(e) => setField("description", e.target.value)}
-              placeholder="Ex : Je répare fuites, robinets, installations... 5 ans d'expérience à Lemba."
+              placeholder="Ex : Je répare fuites, robinets, installations... 5 ans d'expérience en RDC."
               rows={3}
               className="w-full border rounded-xl p-3.5 text-[13px] mt-1 outline-none resize-none"
             />
@@ -448,34 +520,98 @@ function PublierServiceContent() {
 
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className="text-[10px] font-bold">Commune *</label>
-              <select
-                value={form.commune}
-                onChange={(e) => {
-                  setField("commune", e.target.value);
-                  setField("zone", e.target.value);
-                }}
-                className="w-full border rounded-xl p-3.5 text-[13px] mt-1 bg-white"
-              >
-                <option value="">Choisir...</option>
-                {COMMUNES_KINSHASA.map((c: string) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
+              <label className="text-[10px] font-bold">Province / Ville</label>
+              {PROVINCES_RDC.length > 0 ? (
+                <select
+                  value={form.province}
+                  onChange={(e) => {
+                    setField("province", e.target.value);
+                    setField("ville", e.target.value);
+                  }}
+                  className="w-full border rounded-xl p-3.5 text-[13px] mt-1 bg-white"
+                >
+                  {PROVINCES_RDC.map((p: string) => (
+                    <option key={p} value={p}>
+                      {p}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  value={form.province}
+                  onChange={(e) => {
+                    setField("province", e.target.value);
+                    setField("ville", e.target.value);
+                  }}
+                  placeholder="Ex : Kinshasa, Lubumbashi"
+                  className="w-full border rounded-xl p-3.5 text-[13px] mt-1"
+                />
+              )}
             </div>
+
             <div>
-              <label className="text-[10px] font-bold">
-                Zone d&apos;intervention
-              </label>
+              <label className="text-[10px] font-bold">Commune *</label>
+              {communesDisponibles.length > 0 ? (
+                <select
+                  value={form.commune}
+                  onChange={(e) => {
+                    setField("commune", e.target.value);
+                    if (!form.zone) setField("zone", e.target.value);
+                  }}
+                  className="w-full border rounded-xl p-3.5 text-[13px] mt-1 bg-white"
+                >
+                  <option value="">Choisir...</option>
+                  {communesDisponibles.map((c: string) => (
+                    <option key={c} value={c}>
+                      {c}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  value={form.commune}
+                  onChange={(e) => {
+                    setField("commune", e.target.value);
+                    if (!form.zone) setField("zone", e.target.value);
+                  }}
+                  placeholder="Ex : Gombe, Kenya"
+                  className="w-full border rounded-xl p-3.5 text-[13px] mt-1"
+                />
+              )}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-2 gap-3">
+            <div>
+              <label className="text-[10px] font-bold">Quartier</label>
               <input
-                value={form.zone}
-                onChange={(e) => setField("zone", e.target.value)}
-                placeholder="Ex : Lemba, Matete"
+                value={form.quartier}
+                onChange={(e) => setField("quartier", e.target.value)}
+                placeholder="Ex : Fonctions, Tshangu"
                 className="w-full border rounded-xl p-3.5 text-[13px] mt-1"
               />
             </div>
+            <div>
+              <label className="text-[10px] font-bold">Avenue</label>
+              <input
+                value={form.avenue}
+                onChange={(e) => setField("avenue", e.target.value)}
+                placeholder="Ex : Kasavubu"
+                className="w-full border rounded-xl p-3.5 text-[13px] mt-1"
+              />
+            </div>
+          </div>
+
+          <div>
+            <label className="text-[10px] font-bold">
+              Zone d&apos;intervention *
+            </label>
+            <input
+              value={form.zone}
+              onChange={(e) => setField("zone", e.target.value)}
+              placeholder="Ex : Lemba, Matete ou Gombe"
+              className="w-full border rounded-xl p-3.5 text-[13px] mt-1"
+            />
           </div>
         </div>
       </div>
@@ -483,6 +619,7 @@ function PublierServiceContent() {
       <div className="fixed bottom-0 left-0 right-0 z-30 bg-white border-t p-3">
         <div className="max-w-[430px] mx-auto">
           <button
+            type="button"
             onClick={publier}
             disabled={saving}
             className="w-full bg-black text-white py-3.5 rounded-full font-black text-[13px] disabled:opacity-50"
@@ -512,4 +649,3 @@ export default function PublierServicePage() {
     </Suspense>
   );
 }
-  
