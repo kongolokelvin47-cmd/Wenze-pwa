@@ -48,7 +48,7 @@ export function assertSupabase(): boolean {
   return true;
 }
 
-// Noms de tables partagés entre l'application publique et l'espace privé
+// Noms de tables partagés entre l'application publique, l'auth OTP et l'espace privé
 export const TABLES = {
   membres: "membres",
   boutiques: "boutiques",
@@ -60,6 +60,9 @@ export const TABLES = {
   tombola: "tombola_config",
   notifs: "notifications_perso",
   journal: "wenze_journal",
+  profiles: "profiles",
+  otps: "otps",
+  emailQueue: "email_queue",
 } as const;
 
 export const TYPES_PUBLIC = [
@@ -70,7 +73,9 @@ export const TYPES_PUBLIC = [
 ] as const;
 
 export const estPublic = (t: string): boolean =>
-  TYPES_PUBLIC.includes(((t || "").toUpperCase() as (typeof TYPES_PUBLIC)[number]));
+  TYPES_PUBLIC.includes(
+    ((t || "").toUpperCase() as (typeof TYPES_PUBLIC)[number])
+  );
 
 export const estPaye = (p: any): boolean =>
   p?.statut === "PAYÉ" || p?.statut === "PAYE" || p?.statut === "VALIDE";
@@ -121,4 +126,4 @@ export function compta(paiements: any[], pctCommission = 0) {
 export function channelDG() {
   if (!supabase) return null;
   return supabase.channel("wenze-dg-v2");
-      }
+}
