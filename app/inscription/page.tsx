@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, Suspense, useRef } from "react";
+import { useState, useEffect, Suspense, useRef } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { cle9 } from "@/lib/connexion";
@@ -139,6 +139,7 @@ function journaliserInscription(
     | "INSCRIPTION_OTP_VALIDE"
     | "INSCRIPTION_TERMINEE",
   wa: string,
+  roleActuel?: string,
   detail?: string
 ) {
   try {
@@ -154,6 +155,41 @@ function journaliserInscription(
       createdAt: new Date().toISOString(),
     });
     localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
+
+    const actRaw = localStorage.getItem("wenze_journal_activite");
+    const actParsed = actRaw ? JSON.parse(actRaw) : [];
+    const prevAct = Array.isArray(actParsed) ? actParsed : [];
+    const msg =
+      action === "INSCRIPTION_OTP_ENVOYE"
+        ? `Code OTP envoyé pour inscription (0${cle9(wa).slice(-9)})`
+        : action === "INSCRIPTION_OTP_VALIDE"
+        ? `Numéro validé par OTP (0${cle9(wa).slice(-9)})`
+        : `Compte créé (${roleActuel || "client"}) • ${detail || ""}`.trim();
+    const last = prevAct[0];
+    if (
+      !last ||
+      last.message !== msg ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      const entry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role: roleActuel || "client",
+        type: "inscription",
+        message: msg,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prevAct].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
   } catch {}
 }
 
@@ -189,6 +225,12 @@ function InscriptionContent() {
   const [chargement, setChargement] = useState(false);
 
   const timerRef = useRef<any>(null);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) clearInterval(timerRef.current);
+    };
+  }, []);
 
   const plafondActives = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
   const maxFreeImages = Math.min(3, Number(FREEMIUM?.maxImages || 3));
@@ -243,7 +285,7 @@ function InscriptionContent() {
       console.log("🔐 CODE INSCRIPTION WENZE pour", telClean, ":", code);
     }
 
-    journaliserInscription("INSCRIPTION_OTP_ENVOYE", telClean);
+    journaliserInscription("INSCRIPTION_OTP_ENVOYE", telClean, "client");
     setEssais(0);
     setOtp("");
     setEtape("auth");
@@ -277,7 +319,7 @@ function InscriptionContent() {
 
     if (timerRef.current) clearInterval(timerRef.current);
     localStorage.removeItem("wenze_reg_otp");
-    journaliserInscription("INSCRIPTION_OTP_VALIDE", stored.wa);
+    journaliserInscription("INSCRIPTION_OTP_VALIDE", stored.wa, "client");
 
     setTypeCompte("client");
     setEtape("activite");
@@ -415,10 +457,15 @@ function InscriptionContent() {
         });
       }
 
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("wenze-update"));
+      }
+
       journaliserInscription(
         "INSCRIPTION_TERMINEE",
         telClean,
-        `role:${typeCompte};prov:${provinceFinale};commune:${communeFinale};quartier:${quartier.trim()}`
+        typeCompte,
+        `${provinceFinale} • ${communeFinale} • ${quartier.trim()}`
       );
 
       showToast(`Compte ${nomAfficheProfil} créé avec succès !`);
@@ -624,27 +671,6 @@ function InscriptionContent() {
                       ? "text-white/75"
                       : "text-gray-500"
                   }`}
-                >
-                  Vente & prix gros
-                </div>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => choisirTypeCompte("prestataire")}
-                className={`rounded-2xl border p-3 text-left transition ${
-                  typeCompte === "prestataire"
-                    ? "border-black bg-black text-white"
-                    : "border-gray-200 bg-[#FAFAFA] text-black"
-                }`}
-              >
-                <div className="text-xs font-black">🛠️ Prestataire</div>
-                <div
-                  className={`text-[10px] ${
-                    typeCompte === "prestataire"
-                      ? "text-white/75"
-                      : "text-gray-500"
-          }`}
                 >
                   Vente & prix gros
                 </div>
