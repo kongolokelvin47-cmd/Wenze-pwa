@@ -59,10 +59,57 @@ function temps(a: any): number {
   return new Date(a.createdAt || a.created_at || 0).getTime() || 0;
 }
 
+function formatZoneBoutique(item: any): string {
+  const parts = [
+    item?.commune || "Kinshasa",
+    item?.quartier ? `Q/ ${item.quartier}` : "",
+    item?.avenue ? `Av. ${item.avenue}` : "",
+    item?.province && item.province !== "Kinshasa" ? item.province : "",
+  ].filter(Boolean);
+  return parts.join(" • ");
+}
+
+function tracerActiviteLocale(
+  roleActuel: string,
+  type: "moderation" | "contact",
+  message: string
+) {
+  try {
+    if (typeof window === "undefined") return;
+    const prevAct = lireListe("wenze_journal_activite");
+    const last = prevAct[0];
+    if (
+      !last ||
+      last.message !== message ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      const entry = {
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role: roleActuel || "client",
+        type,
+        message,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prevAct].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
+  } catch {}
+}
+
 function tracerActionDG(
   action: string,
   cibleCle: string,
-  acteurWa: string
+  acteurWa: string,
+  nomBoutique?: string
 ) {
   try {
     if (typeof window === "undefined") return;
@@ -78,6 +125,13 @@ function tracerActionDG(
       createdAt: new Date().toISOString(),
     });
     localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
+
+    const label = nomBoutique || `Boutique ${cibleCle.slice(-4)}`;
+    const msg =
+      action === "BOUTIQUE_RECOMMANDEE_DG"
+        ? `Boutique recommandée par DG : "${label}"`
+        : `Recommandation DG retirée : "${label}"`;
+    tracerActiviteLocale("dg", "moderation", msg);
   } catch {}
 }
 
@@ -123,7 +177,16 @@ export default function BoutiquePage() {
       return;
     }
 
-    const session: any = lireSession();
+    const session: any =
+      lireSession() ||
+      (() => {
+        try {
+          const r = localStorage.getItem("wenze_user");
+          return r ? JSON.parse(r) : null;
+        } catch {
+          return null;
+        }
+      })();
     setMoi(session);
     const estMoi =
       !!session && cle9(session.ownerWhatsapp || session.whatsapp) === cle;
@@ -132,6 +195,10 @@ export default function BoutiquePage() {
     const base = compte || {
       ownerWhatsapp: liste[0]?.ownerWhatsapp || liste[0]?.whatsapp,
       nomEtablissement: liste[0]?.ownerName,
+      province: liste[0]?.province,
+      commune: liste[0]?.commune,
+      quartier: liste[0]?.quartier,
+      avenue: liste[0]?.avenue,
     };
     setBoutique(base);
     setAnnonces(liste);
@@ -169,9 +236,11 @@ export default function BoutiquePage() {
     if (typeof window === "undefined") return;
     const onSync = () => chargerBoutique();
     window.addEventListener("storage", onSync);
+    window.addEventListener("wenze-update", onSync);
     window.addEventListener("wenze_annonces_updated", onSync);
     return () => {
       window.removeEventListener("storage", onSync);
+      window.removeEventListener("wenze-update", onSync);
       window.removeEventListener("wenze_annonces_updated", onSync);
     };
   }, [chargerBoutique]);
@@ -184,11 +253,23 @@ export default function BoutiquePage() {
       );
       return;
     }
+    const nomB =
+      boutique?.nomEtablissement ||
+      boutique?.nomBoutique ||
+      boutique?.nom ||
+      "Boutique";
     const lien = waLink(
       boutique && (boutique.ownerWhatsapp || boutique.whatsapp),
       "Bonjour, je vous contacte depuis " + APP_NAME + " (0 % commission)."
     );
-    if (lien) window.open(lien, "_blank", "noopener");
+    if (lien) {
+      tracerActiviteLocale(
+        String(moi?.role || "client").toLowerCase(),
+        "contact",
+        `Contact WhatsApp boutique : "${nomB}"`
+      );
+      window.open(lien, "_blank", "noopener");
+    }
   };
 
   const toggleRecommandeBoutique = () => {
@@ -201,6 +282,11 @@ export default function BoutiquePage() {
     const cle = cle9(id);
     const actuel = annonces.some((a: any) => a.recommandeParDG === true);
     const prochain = !actuel;
+    const nomB =
+      boutique?.nomEtablissement ||
+      boutique?.nomBoutique ||
+      boutique?.nom ||
+      "Boutique";
 
     const list = lireListe("wenze_annonces_list").map((a: any) => {
       if (cle9(a.ownerWhatsapp || a.whatsapp || a.userId) !== cle) return a;
@@ -212,8 +298,10 @@ export default function BoutiquePage() {
         ? "BOUTIQUE_RECOMMANDEE_DG"
         : "BOUTIQUE_RETIRER_RECOMMANDATION_DG",
       cle,
-      cle9(moi?.ownerWhatsapp || moi?.whatsapp || "dg")
+      cle9(moi?.ownerWhatsapp || moi?.whatsapp || "dg"),
+      nomB
     );
+    window.dispatchEvent(new Event("wenze_annonces_updated"));
     chargerBoutique();
   };
 
@@ -290,6 +378,7 @@ export default function BoutiquePage() {
   const peutVoirGros = monRole === "grossiste" || jeSuisDG;
   const estRecommandee = annonces.some((a: any) => a.recommandeParDG === true);
   const nbGros = annonces.filter((a: any) => a.typeAnnonce === "gros").length;
+  const zoneBoutique = formatZoneBoutique(boutique);
 
   return (
     <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] pb-28">
@@ -336,7 +425,7 @@ export default function BoutiquePage() {
                 {nom}
               </h2>
               <p className="text-[11px] text-gray-500">
-                {boutique.commune || "Kinshasa"}
+                {zoneBoutique}
                 {depuis ? " • depuis " + depuis : ""}
               </p>
               <div className="flex flex-wrap gap-1.5 mt-2">
@@ -431,6 +520,9 @@ export default function BoutiquePage() {
                     <p className="font-bold text-[12px] line-clamp-2">
                       {a.titre}
                     </p>
+                    <p className="text-[10px] text-gray-400 truncate mt-0.5">
+                      {formatZoneBoutique(a)}
+                    </p>
                     <p className="font-black text-[11px] mt-1">
                       {fmtUSD ? fmtUSD(prix) : usd(prix)} / {toCDFString(prix)}
                     </p>
@@ -455,5 +547,4 @@ export default function BoutiquePage() {
       </div>
     </div>
   );
-  }
-                                                      
+}
