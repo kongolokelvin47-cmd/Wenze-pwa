@@ -1,8 +1,9 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef, useCallback } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { supabase } from "@/lib/supabase";
 import { CATEGORIES_WENZE, getCategorieById } from "@/lib/categories";
 import { lireSession, cle9 } from "@/lib/connexion";
 import { COMMUNES_KINSHASA } from "@/lib/zones";
@@ -54,6 +55,52 @@ const INTENTIONS = [
   },
 ];
 
+function lireConfigPubliqueLocale(): Record<string, any> {
+  try {
+    if (typeof window === "undefined") return {};
+    const raw = localStorage.getItem("wenze_config_publique");
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function pousserJournalActiviteOnb(message: string, role: string) {
+  try {
+    if (typeof window === "undefined") return;
+    const raw = localStorage.getItem("wenze_journal_activite");
+    const parsed = raw ? JSON.parse(raw) : [];
+    const prev = Array.isArray(parsed) ? parsed : [];
+    const last = prev[0];
+    if (
+      !last ||
+      last.message !== message ||
+      Date.now() - Number(last.ts || 0) >= 4000
+    ) {
+      const entry = {
+        id: "act_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        role: (role || "vendeur").toLowerCase(),
+        type: "onboarding",
+        message,
+      };
+      localStorage.setItem(
+        "wenze_journal_activite",
+        JSON.stringify([entry, ...prev].slice(0, 60))
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+    }
+  } catch {}
+}
+
 function tracerOnboardingJournal(
   action: string,
   role: string,
@@ -75,10 +122,31 @@ function tracerOnboardingJournal(
     });
     localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
   } catch {}
+
+  pousserJournalActiviteOnb(
+    `Onboarding • ${action} (${detail || waDigits || role})`,
+    role
+  );
+
+  if (supabase) {
+    void supabase
+      .from("wenze_journal")
+      .insert({
+        acteur: waDigits || "ONBOARDING",
+        acteur_role: role.toUpperCase(),
+        action,
+        cible_type: "PROFIL_ONBOARDING",
+        cible_id: detail || waDigits || "PROJET",
+        apres: { detail: detail || "", role },
+      })
+      .then(() => {});
+  }
 }
 
 export default function OnboardingPage() {
   const router = useRouter();
+  const recognitionRef = useRef<any>(null);
+
   const [etape, setEtape] = useState(1);
   const [compte, setCompte] = useState<any>(null);
   const [methode, setMethode] = useState<"google" | "email" | "whatsapp" | "">(
@@ -92,8 +160,48 @@ export default function OnboardingPage() {
   const [categorieId, setCategorieId] = useState("commerces-services");
   const [activiteId, setActiviteId] = useState("");
   const [erreur, setErreur] = useState("");
+  const [vocalCible, setVocalCible] = useState<"nom" | "champ3" | null>(null);
+  const [vocalInfo, setVocalInfo] = useState("");
+  const [tauxActif, setTauxActif] = useState<number>(Number(TAUX_CDF) || 2300);
+  const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
+  const [latenceMs, setLatenceMs] = useState<number | null>(null);
+
+  const synchroniserConfig = useCallback(async () => {
+    const locale = lireConfigPubliqueLocale();
+    setCfgPublique(locale);
+    if (Number(locale?.taux_cdf) > 0) {
+      setTauxActif(Number(locale.taux_cdf));
+    }
+
+    if (!supabase) return;
+    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+    try {
+      const { data } = await supabase
+        .from("config_publique")
+        .select("*")
+        .eq("id", 1)
+        .maybeSingle();
+      const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+      setLatenceMs(Math.max(1, Math.round(t1 - t0)));
+      if (data) {
+        const merged = { ...locale, ...data };
+        setCfgPublique(merged);
+        if (Number(data.taux_cdf) > 0) {
+          setTauxActif(Number(data.taux_cdf));
+        }
+        try {
+          localStorage.setItem(
+            "wenze_config_publique",
+            JSON.stringify(merged)
+          );
+        } catch {}
+      }
+    } catch {}
+  }, []);
 
   useEffect(() => {
+    void synchroniserConfig();
+
     try {
       const params = new URLSearchParams(window.location.search);
       const code = params.get("code");
@@ -106,7 +214,100 @@ export default function OnboardingPage() {
       setNom(s.nomBoutique || s.nomEtablissement || s.nom || "");
       setEtape(2);
     }
-  }, []);
+
+    const onSync = () => {
+      const locale = lireConfigPubliqueLocale();
+      setCfgPublique(locale);
+      if (Number(locale?.taux_cdf) > 0) {
+        setTauxActif(Number(locale.taux_cdf));
+      }
+    };
+    window.addEventListener("storage", onSync);
+    window.addEventListener("wenze-update", onSync);
+
+    return () => {
+      try {
+        recognitionRef.current?.stop?.();
+      } catch {}
+      window.removeEventListener("storage", onSync);
+      window.removeEventListener("wenze-update", onSync);
+    };
+  }, [synchroniserConfig]);
+
+  const activerDicteeVocale = (cible: "nom" | "champ3") => {
+    setErreur("");
+    setVocalInfo("");
+
+    if (typeof window === "undefined") return;
+    if (vocalCible === cible) {
+      try {
+        recognitionRef.current?.stop?.();
+      } catch {}
+      setVocalCible(null);
+      return;
+    }
+
+    const SpeechRecognitionCtor =
+      (window as any).SpeechRecognition ||
+      (window as any).webkitSpeechRecognition;
+    if (!SpeechRecognitionCtor) {
+      setErreur(
+        "Dictée vocale non prise en charge sur ce navigateur. Saisissez le texte au clavier."
+      );
+      return;
+    }
+
+    try {
+      recognitionRef.current?.stop?.();
+    } catch {}
+
+    const rec = new SpeechRecognitionCtor();
+    rec.lang = "fr-FR";
+    rec.interimResults = false;
+    rec.maxAlternatives = 1;
+    recognitionRef.current = rec;
+
+    setVocalCible(cible);
+    setVocalInfo("Écoute en cours... parlez clairement en français.");
+
+    rec.onresult = (event: any) => {
+      const transcript = String(
+        event?.results?.[0]?.[0]?.transcript || ""
+      ).trim();
+      if (transcript) {
+        if (cible === "nom") {
+          setNom((prev) => (prev ? `${prev} ${transcript}`.trim() : transcript));
+        } else {
+          setChamp3((prev) =>
+            prev ? `${prev} ${transcript}`.trim() : transcript
+          );
+        }
+        setVocalInfo(`Transcrit : « ${transcript} »`);
+        pousserJournalActiviteOnb(
+          `Onboarding • Dictée vocale (${cible}) : ${transcript}`,
+          intentionObj?.role || "vendeur"
+        );
+      } else {
+        setVocalInfo("Aucune parole détectée.");
+      }
+    };
+
+    rec.onerror = () => {
+      setVocalCible(null);
+      setVocalInfo("Impossible de capturer l'audio. Vérifiez l'accès micro.");
+    };
+
+    rec.onend = () => {
+      setVocalCible(null);
+    };
+
+    try {
+      rec.start();
+    } catch {
+      setVocalCible(null);
+      setVocalInfo("Démarrage du micro impossible.");
+    }
+  };
 
   const choisirAuth = (m: "google" | "email" | "whatsapp") => {
     setMethode(m);
@@ -129,6 +330,16 @@ export default function OnboardingPage() {
     [categorieId]
   );
   const activites = cat.activites || [];
+
+  const minCdfLabel =
+    Number(tauxActif) > 0 && Number(tauxActif) !== Number(TAUX_CDF)
+      ? `${(Math.round(Number(tauxActif) / 100) * 100).toLocaleString("fr-FR")} FC`
+      : toCDFString(1);
+
+  const zeroCdfLabel =
+    Number(tauxActif) > 0 && Number(tauxActif) !== Number(TAUX_CDF)
+      ? "0 FC"
+      : toCDFString(0);
 
   const valider = () => {
     setErreur("");
@@ -167,7 +378,11 @@ export default function OnboardingPage() {
           ? nomPropre
           : compte?.boutiqueName || "",
       commune: champ2 || compte?.commune || "Gombe",
-      zone: intention === "service" ? champ2 : compte?.zone || champ2 || "Gombe",
+      zone:
+        intention === "service"
+          ? champ2
+          : compte?.zone || champ2 || "Gombe",
+      repereOuTarif: champ3.trim(),
       categorieId,
       activiteId: activiteId || compte?.activiteId || "",
       intention,
@@ -196,7 +411,11 @@ export default function OnboardingPage() {
         );
         if (idx >= 0) arr[idx] = { ...arr[idx], ...compteMisAJour };
         else arr.push(compteMisAJour);
-        localStorage.setItem("wenze_all_users", JSON.stringify(arr.slice(0, 500)));
+        localStorage.setItem(
+          "wenze_all_users",
+          JSON.stringify(arr.slice(0, 500))
+        );
+        window.dispatchEvent(new Event("wenze-update"));
       }
     } catch {
       return setErreur("Impossible d'enregistrer votre profil localement.");
@@ -258,11 +477,12 @@ export default function OnboardingPage() {
         </Link>
         <div className="flex-1 min-w-0">
           <h1 className="font-black text-[15px]">
-            Wenze Wenze Business • Kinshasa
+            {cfgPublique?.titreOnboarding || "Wenze Wenze Business • Kinshasa"}
           </h1>
           <p className="text-[10px] text-gray-500">
-            0 % commission • Taux {TAUX_CDF} CDF/$ • Max {PLAFOND_ACTIVES}{" "}
-            annonces actives
+            0 % commission • Taux {tauxActif.toLocaleString("fr-FR")} CDF/$ •
+            Max {PLAFOND_ACTIVES} annonces actives
+            {latenceMs !== null ? ` • ${latenceMs} ms` : ""}
           </p>
         </div>
       </header>
@@ -272,14 +492,14 @@ export default function OnboardingPage() {
           Offre gratuite : <b>{MAX_FREE_IMAGES} images max</b> pendant{" "}
           <b>{FREE_DAYS} jours</b>, puis masquage automatique (
           <b>is_visible = false</b>). Tarif minimum : <b>{usd(1)}</b> (
-          {toCDFString(1)}).
+          {minCdfLabel}).
         </div>
 
         {etape === 1 ? (
           <>
             <div className="bg-white border rounded-2xl p-4 space-y-2.5">
               <p className="font-black text-[14px]">
-                Démarrer sur Wenze Wenze • {usd(0)} ({toCDFString(0)})
+                Démarrer sur Wenze Wenze • {usd(0)} ({zeroCdfLabel})
               </p>
               <button
                 type="button"
@@ -383,6 +603,17 @@ export default function OnboardingPage() {
         {etape === 3 ? (
           <>
             <div className="bg-white border rounded-2xl p-4 space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-bold text-gray-500">
+                  🎤 Dictée vocale disponible (français)
+                </span>
+                {vocalCible ? (
+                  <span className="text-[10px] bg-red-100 text-red-700 px-2 py-0.5 rounded-full font-black">
+                    ● En écoute
+                  </span>
+                ) : null}
+              </div>
+
               <div>
                 <label className="text-[12px] font-black" htmlFor="onb-nom">
                   {intention === "gros"
@@ -391,13 +622,27 @@ export default function OnboardingPage() {
                     ? "Nom du prestataire / service *"
                     : "Nom de la boutique *"}
                 </label>
-                <input
-                  id="onb-nom"
-                  value={nom}
-                  onChange={(e) => setNom(e.target.value)}
-                  placeholder="Ex. : Boutique Kinshasa Centre"
-                  className={CHAMP}
-                />
+                <div className="flex items-center gap-2 mt-1">
+                  <input
+                    id="onb-nom"
+                    value={nom}
+                    onChange={(e) => setNom(e.target.value)}
+                    placeholder="Ex. : Boutique Kinshasa Centre"
+                    className="flex-1 border rounded-xl px-4 py-3 text-[14px] outline-none focus:ring-2 focus:ring-black bg-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => activerDicteeVocale("nom")}
+                    aria-label="Dicter le nom par voix"
+                    className={`px-3.5 py-3 rounded-xl border font-black text-sm shrink-0 ${
+                      vocalCible === "nom"
+                        ? "bg-red-600 text-white border-red-600"
+                        : "bg-gray-50 text-black hover:bg-gray-100"
+                    }`}
+                  >
+                    {vocalCible === "nom" ? "⏹" : "🎤"}
+                  </button>
+                </div>
               </div>
 
               <div>
@@ -434,14 +679,34 @@ export default function OnboardingPage() {
                 <label className="text-[12px] font-black" htmlFor="onb-c3">
                   {L.c3}
                 </label>
-                <input
-                  id="onb-c3"
-                  value={champ3}
-                  onChange={(e) => setChamp3(e.target.value)}
-                  placeholder={L.c3ph}
-                  className={CHAMP}
-                />
+                <div className="flex items-center gap-2 mt-1">
+                  <input
+                    id="onb-c3"
+                    value={champ3}
+                    onChange={(e) => setChamp3(e.target.value)}
+                    placeholder={L.c3ph}
+                    className="flex-1 border rounded-xl px-4 py-3 text-[14px] outline-none focus:ring-2 focus:ring-black bg-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => activerDicteeVocale("champ3")}
+                    aria-label="Dicter la précision par voix"
+                    className={`px-3.5 py-3 rounded-xl border font-black text-sm shrink-0 ${
+                      vocalCible === "champ3"
+                        ? "bg-red-600 text-white border-red-600"
+                        : "bg-gray-50 text-black hover:bg-gray-100"
+                    }`}
+                  >
+                    {vocalCible === "champ3" ? "⏹" : "🎤"}
+                  </button>
+                </div>
               </div>
+
+              {vocalInfo ? (
+                <p className="text-[11px] text-emerald-700 font-bold bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2">
+                  {vocalInfo}
+                </p>
+              ) : null}
 
               {activites.length > 0 ? (
                 <div>
@@ -498,4 +763,3 @@ export default function OnboardingPage() {
     </div>
   );
 }
-  
