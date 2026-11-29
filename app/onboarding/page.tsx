@@ -30,6 +30,7 @@ const INTENTIONS = [
     label: "Vendre au détail",
     icon: "🛍️",
     role: "vendeur",
+    profileRole: "vendor",
     categorieId: "commerces-services",
   },
   {
@@ -37,6 +38,7 @@ const INTENTIONS = [
     label: "Vendre en gros",
     icon: "📦",
     role: "grossiste",
+    profileRole: "vendor",
     categorieId: "gros-autres",
   },
   {
@@ -44,6 +46,7 @@ const INTENTIONS = [
     label: "Offrir un service",
     icon: "🔧",
     role: "prestataire",
+    profileRole: "vendor",
     categorieId: "commerces-services",
   },
   {
@@ -51,6 +54,7 @@ const INTENTIONS = [
     label: "Vendre occasionnellement",
     icon: "📱",
     role: "client",
+    profileRole: "customer",
     categorieId: "commerces-services",
   },
 ];
@@ -178,7 +182,7 @@ export default function OnboardingPage() {
     try {
       const { data } = await supabase
         .from("config_publique")
-        .select("*")
+        .select("id, title, taux_cdf, titreOnboarding")
         .eq("id", 1)
         .maybeSingle();
       const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
@@ -212,6 +216,7 @@ export default function OnboardingPage() {
     if (s) {
       setCompte(s);
       setNom(s.nomBoutique || s.nomEtablissement || s.nom || "");
+      if (s.commune) setChamp2(s.commune);
       setEtape(2);
     }
 
@@ -311,10 +316,11 @@ export default function OnboardingPage() {
 
   const choisirAuth = (m: "google" | "email" | "whatsapp") => {
     setMethode(m);
-    const query = codeParain
-      ? `?methode=${m}&code=${encodeURIComponent(codeParain)}`
-      : `?methode=${m}`;
-    router.push("/auth" + query);
+    const params = new URLSearchParams();
+    params.set("mode", "signup");
+    params.set("methode", m);
+    if (codeParain) params.set("code", codeParain);
+    router.push("/auth?" + params.toString());
   };
 
   const intentionObj = useMemo(
@@ -352,6 +358,7 @@ export default function OnboardingPage() {
     }
 
     const roleChoisis = intentionObj?.role || "vendeur";
+    const profileRole = intentionObj?.profileRole || "vendor";
     const now = new Date().toISOString();
     const expireFreemiumAt = new Date(
       Date.now() + FREE_DAYS * 24 * 60 * 60 * 1000
@@ -366,8 +373,10 @@ export default function OnboardingPage() {
       id: compte?.id || (wa ? `USR-${wa}` : `USR-${Date.now()}`),
       ownerWhatsapp: wa,
       whatsapp: wa,
+      phone_e164: wa ? `+243${wa}` : compte?.phone_e164 || "",
       role: roleChoisis,
       user_type: roleChoisis,
+      profile_role: profileRole,
       nomBoutique:
         roleChoisis === "vendeur" || roleChoisis === "grossiste"
           ? nomPropre
@@ -419,6 +428,21 @@ export default function OnboardingPage() {
       }
     } catch {
       return setErreur("Impossible d'enregistrer votre profil localement.");
+    }
+
+    if (supabase && compte?.id && /^[0-9a-f-]{36}$/i.test(String(compte.id))) {
+      void supabase
+        .from("profiles")
+        .update({
+          role: profileRole,
+          user_type: roleChoisis,
+          whatsapp: wa || null,
+          phone_e164: wa ? `+243${wa}` : undefined,
+          is_visible: true,
+          updated_at: now,
+        })
+        .eq("id", compte.id)
+        .then(() => {});
     }
 
     tracerOnboardingJournal(
@@ -506,21 +530,21 @@ export default function OnboardingPage() {
                 onClick={() => choisirAuth("google")}
                 className="w-full bg-black text-white py-3.5 rounded-full font-black text-[13px]"
               >
-                Continuer avec Google
+                Continuer avec Google / Gmail
               </button>
               <button
                 type="button"
                 onClick={() => choisirAuth("email")}
                 className="w-full bg-white border-2 border-black py-3.5 rounded-full font-black text-[13px]"
               >
-                Continuer avec E-mail
+                Continuer avec E-mail (OTP)
               </button>
               <button
                 type="button"
                 onClick={() => choisirAuth("whatsapp")}
                 className="w-full bg-green-50 border-2 border-green-600 text-green-800 py-3.5 rounded-full font-black text-[13px]"
               >
-                Continuer avec WhatsApp
+                Continuer avec WhatsApp (+243)
               </button>
               <p className="text-[10px] text-gray-500 text-center pt-1">
                 Freemium : {MAX_FREE_IMAGES} images max / {FREE_DAYS} jours
