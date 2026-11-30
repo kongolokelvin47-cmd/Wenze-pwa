@@ -24,9 +24,14 @@ export async function POST(req: NextRequest) {
     const code = String(body?.code || "").replace(/\D/g, "").slice(0, 6);
     const requestedRole = body?.role === "vendor" ? "vendor" : "customer";
 
-    if (!phoneE164 || code.length !== 6) {
+    if (
+      !phoneE164 ||
+      phoneE164.length !== 13 ||
+      !phoneE164.startsWith("+243") ||
+      code.length !== 6
+    ) {
       return NextResponse.json(
-        { ok: false, error: "Numéro ou code à 6 chiffres invalide." },
+        { ok: false, error: "Numéro RDC ou code à 6 chiffres invalide." },
         { status: 400 }
       );
     }
@@ -34,13 +39,19 @@ export async function POST(req: NextRequest) {
     const supabaseAdmin = getSupabaseAdmin();
 
     // 1. Récupérer le dernier OTP pour ce numéro
-    const { data: otpRow } = await supabaseAdmin
+    const { data: otpRow, error: otpFetchErr } = await supabaseAdmin
       .from("otps")
       .select("id, target_email, code_hash, expires_at, attempts")
       .eq("identifier", phoneE164)
       .order("created_at", { ascending: false })
       .limit(1)
       .maybeSingle();
+
+    if (otpFetchErr) {
+      throw new Error(
+        `Erreur lecture OTP (${otpFetchErr.message}).`
+      );
+    }
 
     if (!otpRow) {
       return NextResponse.json(
@@ -100,11 +111,15 @@ export async function POST(req: NextRequest) {
     const waCle9 = extraireCle9(phoneE164);
 
     // 6. Rechercher ou créer le profil + auth.users
-    let { data: profile } = await supabaseAdmin
+    let { data: profile, error: profSelectErr } = await supabaseAdmin
       .from("profiles")
       .select("id, phone_e164, whatsapp, email, role, user_type, preferred_lang")
       .eq("phone_e164", phoneE164)
       .maybeSingle();
+
+    if (profSelectErr) {
+      throw new Error(`Erreur lecture profil (${profSelectErr.message}).`);
+    }
 
     let isNewUser = false;
 
@@ -150,7 +165,7 @@ export async function POST(req: NextRequest) {
           );
         }
 
-        const { data: upserted } = await supabaseAdmin
+        const { data: upserted, error: upsertErr } = await supabaseAdmin
           .from("profiles")
           .upsert({
             id: existingUserId,
@@ -164,9 +179,15 @@ export async function POST(req: NextRequest) {
           })
           .select("id, phone_e164, whatsapp, email, role, user_type, preferred_lang")
           .single();
+
+        if (upsertErr || !upserted) {
+          throw new Error(
+            upsertErr?.message || "Erreur mise à jour profil existant."
+          );
+        }
         profile = upserted;
       } else if (createdAuth?.user) {
-        const { data: inserted } = await supabaseAdmin
+        const { data: inserted, error: insertErr } = await supabaseAdmin
           .from("profiles")
           .insert({
             id: createdAuth.user.id,
@@ -180,25 +201,40 @@ export async function POST(req: NextRequest) {
           })
           .select("id, phone_e164, whatsapp, email, role, user_type, preferred_lang")
           .single();
+
+        if (insertErr || !inserted) {
+          throw new Error(
+            insertErr?.message || "Erreur création profil utilisateur."
+          );
+        }
         profile = inserted;
       }
     } else {
-      await supabaseAdmin
+      const { data: updatedProfile, error: updateErr } = await supabaseAdmin
         .from("profiles")
         .update({
           whatsapp_verified: true,
           email: profile.email || targetEmail,
           updated_at: new Date().toISOString(),
         })
-        .eq("id", profile.id);
+        .eq("id", profile.id)
+        .select("id, phone_e164, whatsapp, email, role, user_type, preferred_lang")
+        .single();
+
+      if (!updateErr && updatedProfile) {
+        profile = updatedProfile;
+      }
     }
 
     // 7. Générer un lien/jeton magique interne pour ouvrir la session Supabase côté client
+    const effectiveEmail = String(profile?.email || targetEmail || "")
+      .trim()
+      .toLowerCase();
     let tokenHash: string | null = null;
-    if (targetEmail) {
+    if (effectiveEmail) {
       const { data: linkData } = await supabaseAdmin.auth.admin.generateLink({
         type: "magiclink",
-        email: targetEmail,
+        email: effectiveEmail,
       });
       tokenHash = linkData?.properties?.hashed_token || null;
     }
@@ -209,8 +245,8 @@ export async function POST(req: NextRequest) {
       userId: profile?.id,
       phone: phoneE164,
       whatsapp: waCle9,
-      email: profile?.email || targetEmail,
-      role: profile?.role || requestedRole,
+      email: effectiveEmail,
+      role: profile?.user_type || profile?.role || requestedRole,
       preferred_lang: profile?.preferred_lang || "fr",
       tokenHash,
     });
@@ -220,5 +256,4 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     );
   }
-        }
-          
+}
