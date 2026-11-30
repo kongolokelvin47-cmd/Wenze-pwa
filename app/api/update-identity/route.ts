@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import crypto from "crypto";
 import {
   getSupabaseAdmin,
   normaliserRdcE164,
@@ -7,6 +8,18 @@ import {
   genererCode6,
   envoyerViaResend,
 } from "@/lib/otp-server";
+
+export const dynamic = "force-dynamic";
+
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function hashesEgaux(a: string, b: string): boolean {
+  if (!a || !b) return false;
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
 
 export async function POST(req: NextRequest) {
   try {
@@ -17,7 +30,7 @@ export async function POST(req: NextRequest) {
     // 1. Demander un code OTP sur l'e-mail cible (nouveau Gmail ou Gmail de récupération)
     if (action === "request_email_otp") {
       const targetEmail = String(body?.email || "").trim().toLowerCase();
-      if (!targetEmail || !targetEmail.includes("@")) {
+      if (!targetEmail || !EMAIL_REGEX.test(targetEmail)) {
         return NextResponse.json(
           { ok: false, error: "Adresse Gmail invalide." },
           { status: 400 }
@@ -43,15 +56,32 @@ export async function POST(req: NextRequest) {
       const codeHash = hashOtp(targetEmail, code);
       const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString();
 
-      await supabaseAdmin.from("otps").delete().eq("identifier", targetEmail);
-      await supabaseAdmin.from("otps").insert({
-        identifier: targetEmail,
-        channel: "email",
-        target_email: targetEmail,
-        code_hash: codeHash,
-        expires_at: expiresAt,
-        attempts: 0,
-      });
+      const { data: insertedOtp, error: otpErr } = await supabaseAdmin
+        .from("otps")
+        .insert({
+          identifier: targetEmail,
+          channel: "email",
+          target_email: targetEmail,
+          code_hash: codeHash,
+          expires_at: expiresAt,
+          attempts: 0,
+        })
+        .select("id")
+        .single();
+
+      if (otpErr || !insertedOtp?.id) {
+        throw new Error(
+          otpErr?.message
+            ? `Impossible d'enregistrer le code OTP (${otpErr.message}).`
+            : "Impossible d'enregistrer le code OTP."
+        );
+      }
+
+      await supabaseAdmin
+        .from("otps")
+        .delete()
+        .eq("identifier", targetEmail)
+        .neq("id", insertedOtp.id);
 
       const subject = `Ton code WENZE est ${code}`;
       const html = `
@@ -84,6 +114,7 @@ export async function POST(req: NextRequest) {
           .update({
             status: res.ok ? "sent" : "pending",
             attempts: 1,
+            last_error: res.ok ? null : res.error || "Retry cron",
             sent_at: res.ok ? new Date().toISOString() : null,
           })
           .eq("id", queued.id);
@@ -100,18 +131,28 @@ export async function POST(req: NextRequest) {
       const targetEmail = String(body?.email || "").trim().toLowerCase();
       const newPhoneE164 = normaliserRdcE164(body?.phone || "");
       const code = String(body?.code || "").replace(/\D/g, "").slice(0, 6);
-      const mode = body?.mode === "recover_phone" ? "recover_phone" : "link_email";
+      const mode =
+        body?.mode === "recover_phone" ? "recover_phone" : "link_email";
 
-      if (!targetEmail || !newPhoneE164 || code.length !== 6) {
+      if (
+        !targetEmail ||
+        !EMAIL_REGEX.test(targetEmail) ||
+        !newPhoneE164 ||
+        code.length !== 6
+      ) {
         return NextResponse.json(
-          { ok: false, error: "Paramètres invalides (Gmail, numéro +243 ou code à 6 chiffres)." },
+          {
+            ok: false,
+            error:
+              "Paramètres invalides (Gmail, numéro +243 ou code à 6 chiffres).",
+          },
           { status: 400 }
         );
       }
 
       const { data: otpRow } = await supabaseAdmin
         .from("otps")
-        .select("*")
+        .select("id, code_hash, expires_at, attempts")
         .eq("identifier", targetEmail)
         .order("created_at", { ascending: false })
         .limit(1)
@@ -141,7 +182,7 @@ export async function POST(req: NextRequest) {
         );
       }
 
-      if (hashOtp(targetEmail, code) !== otpRow.code_hash) {
+      if (!hashesEgaux(hashOtp(targetEmail, code), String(otpRow.code_hash || ""))) {
         const nextAttempts = attempts + 1;
         if (nextAttempts >= 3) {
           await supabaseAdmin.from("otps").delete().eq("id", otpRow.id);
@@ -155,7 +196,10 @@ export async function POST(req: NextRequest) {
           .update({ attempts: nextAttempts })
           .eq("id", otpRow.id);
         return NextResponse.json(
-          { ok: false, error: `Code incorrect. Il te reste ${3 - nextAttempts} tentative(s).` },
+          {
+            ok: false,
+            error: `Code incorrect. Il te reste ${3 - nextAttempts} tentative(s).`,
+          },
           { status: 400 }
         );
       }
@@ -172,7 +216,7 @@ export async function POST(req: NextRequest) {
             updated_at: new Date().toISOString(),
           })
           .eq("phone_e164", newPhoneE164)
-          .select("*")
+          .select("id, phone_e164, whatsapp, email, role")
           .maybeSingle();
 
         if (profErr || !profile) {
@@ -203,10 +247,23 @@ export async function POST(req: NextRequest) {
             updated_at: new Date().toISOString(),
           })
           .eq("email", targetEmail)
-          .select("*")
+          .select("id, phone_e164, whatsapp, email, role")
           .maybeSingle();
 
-        if (profErr || !profile) {
+        if (profErr) {
+          return NextResponse.json(
+            {
+              ok: false,
+              error:
+                profErr.code === "23505"
+                  ? "Ce numéro WhatsApp est déjà lié à un autre compte."
+                  : profErr.message || "Mise à jour impossible.",
+            },
+            { status: profErr.code === "23505" ? 409 : 400 }
+          );
+        }
+
+        if (!profile) {
           return NextResponse.json(
             { ok: false, error: "Aucun compte associé à ce Gmail." },
             { status: 404 }
