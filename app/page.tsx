@@ -117,6 +117,18 @@ function readUser(): any {
   }
 }
 
+function getOwnerKey(user: any): string {
+  if (!user) return "";
+  const wa = cleanWa(user.ownerWhatsapp || user.whatsapp || user.phone_e164);
+  const id = String(user.id || user.uid || user.email || "").trim();
+  return wa || id || "";
+}
+
+function journalStorageKey(user: any): string {
+  const owner = getOwnerKey(user);
+  return owner ? `wenze_journal_personnel_${owner}` : "";
+}
+
 function readDesign(): any {
   try {
     if (typeof window === "undefined") return {};
@@ -136,6 +148,58 @@ function safeWriteStorage(key: string, value: string): boolean {
   }
 }
 
+function pousserVersDgPrive(
+  categorie: "compte" | "publication" | "boutique" | "paiement" | "moderation",
+  resume: string,
+  meta: Record<string, any> = {}
+) {
+  try {
+    if (typeof window === "undefined") return;
+    const prev = readList("wenze_dg_controle");
+    const entry = {
+      id: `dg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ts: Date.now(),
+      date: new Date().toISOString(),
+      categorie,
+      resume,
+      ...meta,
+    };
+    safeWriteStorage(
+      "wenze_dg_controle",
+      JSON.stringify([entry, ...prev].slice(0, 150))
+    );
+    window.dispatchEvent(new Event("wenze-dg-update"));
+  } catch {}
+}
+
+function notifierClientsPublication(annonce: any) {
+  try {
+    if (typeof window === "undefined") return;
+    const prev = readList("wenze_notifications_list");
+    const notif = {
+      id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ts: Date.now(),
+      read: false,
+      type: annonce?.venteFlash ? "vente_flash" : "nouvelle_publication",
+      titre: annonce?.venteFlash
+        ? `🔥 Vente Flash : ${annonce.titre}`
+        : `🆕 Nouvelle publication : ${annonce.titre}`,
+      message: `${annonce.titre} • ${fmtUSD(annonce.prix || 0)}$ (${
+        annonce.province || "Kinshasa"
+      }${annonce.commune ? ` - ${annonce.commune}` : ""})`,
+      annonceId: annonce.id,
+      categorieId: annonce.categorieId,
+      province: annonce.province || "Kinshasa",
+      commune: annonce.commune || "",
+    };
+    safeWriteStorage(
+      "wenze_notifications_list",
+      JSON.stringify([notif, ...prev].slice(0, 100))
+    );
+    window.dispatchEvent(new Event("wenze-notif"));
+  } catch {}
+}
+
 function logActivite(
   type: "navigation" | "panier" | "annonce" | "contact" | "compte",
   message: string,
@@ -143,7 +207,11 @@ function logActivite(
 ) {
   try {
     if (typeof window === "undefined") return;
-    const prev = readList("wenze_journal_activite");
+    const user = readUser();
+    const key = journalStorageKey(user);
+    if (!key) return; // Journal strictement personnel à l'utilisateur connecté
+    const owner = getOwnerKey(user);
+    const prev = readList(key);
     const last = prev[0];
     if (
       last &&
@@ -155,6 +223,7 @@ function logActivite(
     }
     const entry = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      ownerKey: owner,
       ts: Date.now(),
       date: new Date().toLocaleString("fr-FR", {
         day: "2-digit",
@@ -167,7 +236,7 @@ function logActivite(
       message,
     };
     const next = [entry, ...prev].slice(0, 60);
-    safeWriteStorage("wenze_journal_activite", JSON.stringify(next));
+    safeWriteStorage(key, JSON.stringify(next));
     window.dispatchEvent(new Event("wenze-update"));
   } catch {}
 }
@@ -191,6 +260,7 @@ function FlashVideo({ annonces, onOpen }: any) {
     const list = (annonces || []).filter(
       (a: any) =>
         a.is_visible !== false &&
+        a.is_public !== false &&
         (a.isVideo ||
           a.video ||
           a.videoUrl ||
@@ -292,6 +362,14 @@ export default function WenzeBusiness() {
   const [geoCoords, setGeoCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [geoLoading, setGeoLoading] = useState(false);
 
+  // Journal strictement personnel (uniquement pour l'utilisateur connecté)
+  const [journalPerso, setJournalPerso] = useState<any[]>([]);
+  const [journalOuvert, setJournalOuvert] = useState(false);
+  const [noteJournal, setNoteJournal] = useState("");
+
+  // Installation / téléchargement PWA
+  const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
+
   const [selectedImage, setSelectedImage] = useState<any>(null);
   const [toast, setToast] = useState("");
   const [, setAb] = useState<any>(null);
@@ -305,8 +383,8 @@ export default function WenzeBusiness() {
   const jeSuisDG =
     moi?.roleAdmin === "dg" || moi?.role === "dg" || moi?.role === "DG";
   const jeSuisGrossiste = monRole === "grossiste" || jeSuisDG;
-  const voirTout = monRole !== "client" || jeSuisDG;
   const maCommune = moi?.commune || "Kinshasa";
+  const ownerKey = useMemo(() => getOwnerKey(moi), [moi]);
 
   useEffect(() => {
     const loadDesign = () => setDesign({ ...DEFAULT_DESIGN, ...readDesign() });
@@ -317,6 +395,16 @@ export default function WenzeBusiness() {
       window.removeEventListener("storage", loadDesign);
       window.removeEventListener("wenze-update", loadDesign);
     };
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    const onBeforeInstall = (e: any) => {
+      e.preventDefault();
+      setDeferredPrompt(e);
+    };
+    window.addEventListener("beforeinstallprompt", onBeforeInstall);
+    return () => window.removeEventListener("beforeinstallprompt", onBeforeInstall);
   }, []);
 
   useEffect(() => {
@@ -348,6 +436,104 @@ export default function WenzeBusiness() {
     setTimeout(() => setToast(""), 2800);
   };
 
+  const chargerJournalPersonnel = useCallback((userObj: any) => {
+    const key = journalStorageKey(userObj);
+    const currentOwner = getOwnerKey(userObj);
+    if (!key || !currentOwner) {
+      setJournalPerso([]);
+      return;
+    }
+    const items = readList(key).filter(
+      (entry: any) => !entry.ownerKey || entry.ownerKey === currentOwner
+    );
+    setJournalPerso(items);
+  }, []);
+
+  const ajouterNoteJournal = () => {
+    if (!exigerCompte(router, "/")) return;
+    const texte = noteJournal.trim();
+    if (!texte) return;
+    logActivite("annonce", `Note personnelle : ${texte}`, monRole);
+    setNoteJournal("");
+    chargerJournalPersonnel(readUser());
+    showToast("Note ajoutée à ton journal personnel");
+  };
+
+  const supprimerNoteJournal = (id: string) => {
+    const key = journalStorageKey(readUser());
+    if (!key) return;
+    const next = journalPerso.filter((item: any) => item.id !== id);
+    safeWriteStorage(key, JSON.stringify(next));
+    setJournalPerso(next);
+    showToast("Entrée supprimée de ton journal");
+  };
+
+  const telechargerCatalogueOuApp = async () => {
+    try {
+      if (deferredPrompt) {
+        deferredPrompt.prompt();
+        const choice = await deferredPrompt.userChoice;
+        setDeferredPrompt(null);
+        pousserVersDgPrive("publication", "Installation PWA WENZE déclenchée", {
+          outcome: choice?.outcome || "unknown",
+          ownerKey,
+        });
+        showToast("Téléchargement de l'application WENZE lancé");
+        return;
+      }
+
+      const payload = {
+        plateforme: APP_NAME,
+        genereLe: new Date().toISOString(),
+        zoneFiltree: {
+          province: selectedProvince,
+          commune: selectedCommune,
+          quartier: filtreQuartier || null,
+          avenue: filtreAvenue || null,
+        },
+        totalAnnonces: annonces.length,
+        annonces: annonces.map((a) => ({
+          id: a.id,
+          titre: a.titre,
+          categorie: a.categorieId,
+          prixUSD: a.prix,
+          prixCDF: a.prixCDF,
+          province: a.province,
+          commune: a.commune,
+          quartier: a.quartier,
+          avenue: a.avenue,
+          venteFlash: !!a.venteFlash,
+        })),
+      };
+
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+        type: "application/json;charset=utf-8",
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `wenze-catalogue-rdc-${Date.now()}.json`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+
+      logActivite(
+        "navigation",
+        `Téléchargement du catalogue (${annonces.length} annonces)`,
+        monRole
+      );
+      pousserVersDgPrive(
+        "publication",
+        `Téléchargement catalogue (${annonces.length} annonces)`,
+        { ownerKey, province: selectedProvince }
+      );
+      showToast("Téléchargement terminé");
+    } catch {
+      showToast("Téléchargement indisponible sur ce navigateur");
+    }
+  };
+
   const activerGeolocalisation = () => {
     if (typeof navigator === "undefined" || !navigator.geolocation) {
       showToast("Géolocalisation non disponible sur cet appareil");
@@ -376,7 +562,8 @@ export default function WenzeBusiness() {
       { enableHighAccuracy: true, timeout: 10000 }
     );
   };
-    const loadAnnonces = useCallback(() => {
+
+  const loadAnnonces = useCallback(() => {
     try {
       const usersMap = new Map<string, any>();
       for (const u of readList("wenze_all_users")) {
@@ -385,6 +572,8 @@ export default function WenzeBusiness() {
       }
       const cur = readUser();
       setMoi(cur);
+      chargerJournalPersonnel(cur);
+
       if (cur) {
         const wa = cleanWa(cur.ownerWhatsapp || cur.whatsapp);
         if (wa) usersMap.set(wa, cur);
@@ -407,8 +596,15 @@ export default function WenzeBusiness() {
         return s;
       };
 
+      const nowMs = Date.now();
       const fixed = readList("wenze_annonces_list")
-        .filter((a: any) => a && a.is_visible !== false && a.masque !== true)
+        .filter((a: any) => {
+          if (!a || a.is_visible === false || a.masque === true) return false;
+          if (a.is_public === false) return false;
+          const expMs = a.expiresAt ? new Date(a.expiresAt).getTime() : 0;
+          if (expMs > 0 && expMs < nowMs) return false;
+          return true;
+        })
         .map((a: any) => ({ a, wa: cleanWa(a.ownerWhatsapp || a.whatsapp) }))
         .filter((x: any) => !statutDe(x.wa).cache)
         .slice(0, MAX_ANNONCES_ACTIVES)
@@ -422,7 +618,11 @@ export default function WenzeBusiness() {
             commune: a.commune || "",
             quartier: a.quartier || "",
             avenue: a.avenue || "",
+            is_public: true,
             is_visible: true,
+            venteFlash: Boolean(
+              a.venteFlash || a.flashSale || a.isFlash || Number(a.remise || 0) > 0
+            ),
             categorieId: normalizeCategorie(
               a.categorieId || a.categorie || "commerces-services"
             ),
@@ -432,7 +632,7 @@ export default function WenzeBusiness() {
               !!a.isVideo ||
               (typeof a.photo === "string" && a.photo.startsWith("data:video")),
             isBoosted:
-              !!a.boostUntil && new Date(a.boostUntil).getTime() > Date.now(),
+              !!a.boostUntil && new Date(a.boostUntil).getTime() > nowMs,
             isPayant: !!abv?.isPaye,
             vendeurBadge: abv?.badge || "🆓",
             vendeurPalier: abv?.palierId || "Freemium",
@@ -443,7 +643,7 @@ export default function WenzeBusiness() {
     } catch {
       setAnnonces([]);
     }
-  }, []);
+  }, [chargerJournalPersonnel]);
 
   useEffect(() => {
     const refreshAb = () => {
@@ -471,9 +671,13 @@ export default function WenzeBusiness() {
         const wa = cleanWa(user.ownerWhatsapp || user.whatsapp || user.id);
         const updateBadge = () => {
           try {
-            setNotifCount(
-              m.getUnreadCount ? m.getUnreadCount(user.id || wa) : 0
-            );
+            const extraNotifs = readList("wenze_notifications_list").filter(
+              (n: any) => !n.read
+            ).length;
+            const baseCount = m.getUnreadCount
+              ? m.getUnreadCount(user.id || wa)
+              : 0;
+            setNotifCount(Math.max(baseCount, extraNotifs));
           } catch {}
         };
         try {
@@ -507,11 +711,9 @@ export default function WenzeBusiness() {
     };
   }, [loadAnnonces]);
 
+  // Publications publiques visibles (toutes les annonces publiques actives sont visibles sur l'accueil)
   const filtered = useMemo(() => {
     let list = [...annonces];
-    if (!voirTout) {
-      list = list.filter((a: any) => a.recommandeParDG === true);
-    }
     if (selectedCat !== "all") {
       list = list.filter((a) => a.categorieId === selectedCat);
     }
@@ -605,11 +807,35 @@ export default function WenzeBusiness() {
     filtreQuartier,
     filtreAvenue,
     geoCoords,
-    voirTout,
     maCommune,
     tri,
     videoSeulement,
   ]);
+
+  // Articles en Vente Flash (visibles publiquement)
+  const ventesFlash = useMemo(
+    () => filtered.filter((a: any) => a.venteFlash).slice(0, 8),
+    [filtered]
+  );
+
+  // Recommandations ciblées (priorité sur recommandation DG, même commune/province ou catégorie active)
+  const recommandations = useMemo(() => {
+    const zoneCible =
+      selectedCommune !== "toutes" ? selectedCommune : maCommune;
+    return [...filtered]
+      .sort((a: any, b: any) => {
+        const aScore =
+          (a.recommandeParDG ? 4 : 0) +
+          ((a.commune || "").toLowerCase() === zoneCible.toLowerCase() ? 2 : 0) +
+          (a.isPayant ? 1 : 0);
+        const bScore =
+          (b.recommandeParDG ? 4 : 0) +
+          ((b.commune || "").toLowerCase() === zoneCible.toLowerCase() ? 2 : 0) +
+          (b.isPayant ? 1 : 0);
+        return bScore - aScore;
+      })
+      .slice(0, 6);
+  }, [filtered, selectedCommune, maCommune]);
 
   const tabs = useMemo(
     () =>
@@ -621,8 +847,6 @@ export default function WenzeBusiness() {
     [filtered]
   );
 
-  // Résolution des 4 choix principaux demandés dans la modale Catégories :
-  // Tout le service, Boutique, Grossiste, Prestataires
   const optionsModalCategories = useMemo(() => {
     const findTabId = (keywords: string[], fallback: string) => {
       const found = tabs.find((t: any) => {
@@ -711,6 +935,11 @@ export default function WenzeBusiness() {
         `Recommandation basculée pour l'annonce #${id}`,
         monRole
       );
+      pousserVersDgPrive(
+        "moderation",
+        `Recommandation modifiée sur annonce #${id}`,
+        { annonceId: id, acteur: ownerKey }
+      );
       showToast("Recommandation mise à jour ★");
     }
   };
@@ -729,6 +958,10 @@ export default function WenzeBusiness() {
         showToast("🔒 Prix gros réservé aux Grossistes");
         return;
       }
+      const prixUnitaire = estGros
+        ? Number(a.prixGros || a.prix || 0)
+        : Number(a.prix || 0);
+
       panier.push({
         id: a.id,
         titre: a.titre,
@@ -762,15 +995,24 @@ export default function WenzeBusiness() {
       setCartCount(panier.length);
       logActivite(
         "panier",
-        `Ajout au panier : "${a.titre}" (${fmtUSD(
-          estGros ? Number(a.prixGros || a.prix || 0) : a.prix
-        )})`,
+        `Ajout au panier : "${a.titre}" (${fmtUSD(prixUnitaire)})`,
         monRole
       );
+      pousserVersDgPrive(
+        "paiement",
+        `Panier / transaction préparée : "${a.titre}" (${fmtUSD(
+          prixUnitaire * minGros
+        )}$ / ${toCDFString(prixUnitaire * minGros)})`,
+        {
+          annonceId: a.id,
+          boutiqueWa: a._wa,
+          acheteurKey: ownerKey,
+          montantUSD: prixUnitaire * minGros,
+        }
+      );
       if (estGros) {
-        const grosUsd = Number(a.prixGros || a.prix || 0);
         showToast(
-          `Ajouté : ${fmtUSD(grosUsd)}$ / ${toCDFString(grosUsd)} (${
+          `Ajouté : ${fmtUSD(prixUnitaire)}$ / ${toCDFString(prixUnitaire)} (${
             a.uniteGros || "carton"
           } x${minGros}) • 0 % comm`
         );
@@ -806,6 +1048,11 @@ export default function WenzeBusiness() {
         "contact",
         `Contact WhatsApp initié pour "${a.titre}"`,
         monRole
+      );
+      pousserVersDgPrive(
+        "boutique",
+        `Contact acheteur-vendeur sur "${a.titre}"`,
+        { annonceId: a.id, boutiqueWa: a._wa, acheteurKey: ownerKey }
       );
       window.open(lien, "_blank", "noopener");
     }
@@ -905,32 +1152,57 @@ export default function WenzeBusiness() {
             </span>
           </div>
 
-          {moi ? (
+          <div className="flex items-center gap-1.5">
             <button
               type="button"
-              onClick={() => router.push("/profil")}
-              className="bg-black text-white px-4 py-2 rounded-full font-black text-[11px]"
+              onClick={telechargerCatalogueOuApp}
+              aria-label="Télécharger"
+              title="Télécharger"
+              className="bg-white border border-gray-300 text-black px-3 py-2 rounded-full font-black text-[11px]"
             >
-              Mon profil →
+              ⬇️ Télécharger
             </button>
-          ) : (
-            <button
-              type="button"
-              onClick={() => router.push("/connexion")}
-              className="bg-black text-white px-4 py-2 rounded-full font-black text-[11px]"
-            >
-              Se connecter
-            </button>
-          )}
+
+            {moi ? (
+              <button
+                type="button"
+                onClick={() => router.push("/profil")}
+                className="bg-black text-white px-3.5 py-2 rounded-full font-black text-[11px]"
+              >
+                Profil →
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => router.push("/connexion")}
+                className="bg-black text-white px-3.5 py-2 rounded-full font-black text-[11px]"
+              >
+                Connexion
+              </button>
+            )}
+          </div>
         </div>
 
         <div className="bg-white border border-gray-200 rounded-2xl p-4">
-          <h1 className="font-black text-[22px] leading-[1.15] text-gray-900">
-            {design.titre || "Bienvenue chez WENZE"}
-          </h1>
-          <p className="text-[13px] text-gray-600 mt-1">
-            {design.slogan || "Là où les opportunités deviennent une réalité."}
-          </p>
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h1 className="font-black text-[22px] leading-[1.15] text-gray-900">
+                {design.titre || "Bienvenue chez WENZE"}
+              </h1>
+              <p className="text-[13px] text-gray-600 mt-1">
+                {design.slogan || "Là où les opportunités deviennent une réalité."}
+              </p>
+            </div>
+            {jeSuisDG && (
+              <button
+                type="button"
+                onClick={() => router.push("/dg")}
+                className="shrink-0 bg-black text-white px-3 py-1.5 rounded-full text-[10px] font-black"
+              >
+                👑 DG Privé
+              </button>
+            )}
+          </div>
           <p className="text-[11px] text-gray-500 mt-2 leading-relaxed">
             {design.apropos ||
               "WENZE - Ensemble on va plus loin. Boutiques vérifiées à Kinshasa et dans les 26 provinces de la RDC."}
@@ -976,7 +1248,8 @@ export default function WenzeBusiness() {
             Filtre
           </button>
         </div>
-         {/* Couverture RDC : 26 provinces / 24 communes Kinshasa */}
+
+        {/* Couverture RDC : 26 provinces / 24 communes Kinshasa */}
         <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[10px] font-bold">
           <select
             aria-label="Province de la RDC"
@@ -1122,7 +1395,7 @@ export default function WenzeBusiness() {
           ))}
         </div>
 
-        {/* 4 boutons rapides (Panier, Notifs, Publier, Aide) */}
+        {/* 4 boutons rapides (Panier, Notifs, Publier, Journal Perso) */}
         <div className="grid grid-cols-4 gap-2">
           <button
             type="button"
@@ -1158,50 +1431,166 @@ export default function WenzeBusiness() {
           </button>
           <button
             type="button"
-            onClick={goWhatsAppDG}
+            onClick={() => {
+              if (!exigerCompte(router, "/")) return;
+              setJournalOuvert((v) => !v);
+            }}
             className="bg-white border rounded-2xl py-3 text-center"
           >
-            <p className="text-[18px]">💬</p>
-            <p className="text-[9px] font-black">Aide</p>
+            <p className="text-[18px]">📓</p>
+            <p className="text-[9px] font-black">
+              Mon journal ({moi ? journalPerso.length : 0})
+            </p>
           </button>
         </div>
 
-        {!voirTout ? (
-          <div className="bg-yellow-50 border border-yellow-300 rounded-2xl p-3.5">
-            <p className="font-black text-[13px]">
-              ⭐ Recommandé pour toi à{" "}
-              {selectedCommune !== "toutes" ? selectedCommune : maCommune}
-            </p>
-            <p className="text-[10px] text-gray-600 mt-0.5">
-              Sélection vérifiée par Wenze • 0 % commission • {filtered.length}{" "}
-              annonce(s) vérifiée(s).
-            </p>
+        {/* ===== JOURNAL STRICTEMENT PERSONNEL (UNIQUEMENT POUR LE COMPTE CONNECTÉ) ===== */}
+        {journalOuvert && moi && (
+          <div className="bg-white border border-gray-200 rounded-2xl p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div>
+                <p className="font-black text-[13px] text-gray-900">
+                  📓 Mon journal personnel
+                </p>
+                <p className="text-[10px] text-gray-500">
+                  Privé à votre compte — visible uniquement par vous.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setJournalOuvert(false)}
+                className="text-[11px] font-black text-gray-500"
+              >
+                Fermer
+              </button>
+            </div>
+
+            <div className="flex gap-1.5">
+              <input
+                type="text"
+                value={noteJournal}
+                onChange={(e) => setNoteJournal(e.target.value)}
+                placeholder="Ajouter une note personnelle..."
+                className="flex-1 rounded-xl border border-gray-300 px-3 py-1.5 text-[11px]"
+              />
+              <button
+                type="button"
+                onClick={ajouterNoteJournal}
+                className="rounded-xl bg-black text-white px-3 py-1.5 text-[11px] font-black"
+              >
+                Ajouter
+              </button>
+            </div>
+
+            {journalPerso.length === 0 ? (
+              <p className="text-[11px] text-gray-500 py-2">
+                Aucune entrée dans votre journal personnel pour le moment.
+              </p>
+            ) : (
+              <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                {journalPerso.map((item: any) => (
+                  <div
+                    key={item.id}
+                    className="flex items-center justify-between gap-2 rounded-xl bg-[#FFFBF0] border border-amber-100 px-3 py-2 text-[11px]"
+                  >
+                    <div className="min-w-0">
+                      <p className="font-bold text-gray-900 truncate">
+                        {item.message}
+                      </p>
+                      <p className="text-[9px] text-gray-500">{item.date}</p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => supprimerNoteJournal(item.id)}
+                      className="text-[10px] font-black text-red-600 shrink-0"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
-        ) : monRole === "grossiste" ? (
-          <div className="bg-orange-50 border border-orange-200 rounded-2xl p-3.5">
-            <p className="font-black text-[13px]">
-              🏭 Marché gros — RDC & Kinshasa
-            </p>
-            <p className="text-[10px] text-gray-600 mt-0.5">
-              Tu vois tout, y compris les prix gros • 0 % commission.
-            </p>
+        )}
+
+        {/* ===== VENTE FLASH (PUBLICATIONS ACTIVES EN VENTE FLASH) ===== */}
+        {ventesFlash.length > 0 && (
+          <div className="bg-orange-50 border border-orange-200 rounded-2xl p-3.5 space-y-2">
+            <div className="flex items-center justify-between">
+              <p className="font-black text-[13px] text-gray-900">
+                🔥 VENTE FLASH ({ventesFlash.length})
+              </p>
+              <button
+                type="button"
+                onClick={() => router.push("/vente-flash")}
+                className="text-[10px] font-black bg-black text-white px-2.5 py-1 rounded-full"
+              >
+                Voir tout →
+              </button>
+            </div>
+            <div className="flex gap-2 overflow-x-auto pb-1">
+              {ventesFlash.map((vf: any) => (
+                <button
+                  key={vf.id}
+                  type="button"
+                  onClick={() => openProduit(vf)}
+                  className="min-w-[135px] w-[135px] shrink-0 bg-white border border-orange-200 rounded-xl p-2 text-left"
+                >
+                  <p className="font-black text-[11px] text-gray-900 truncate">
+                    {vf.titre}
+                  </p>
+                  <p className="text-[10px] font-bold text-[#FF6B00] mt-0.5">
+                    {fmtUSD(vf.prix)}$ / {vf.prixCDF}
+                  </p>
+                  <p className="text-[9px] text-gray-500 truncate">
+                    {vf.commune || vf.province}
+                  </p>
+                </button>
+              ))}
+            </div>
           </div>
-        ) : jeSuisDG ? (
-          <div className="bg-black text-white rounded-2xl p-3.5">
-            <p className="font-black text-[13px]">
-              👑 Mode DG — {filtered.length}/{MAX_ANNONCES_ACTIVES} annonces
-              actives affichées
-            </p>
-            <p className="text-[10px] opacity-70 mt-0.5">
-              Clique sur ★ pour recommander ou retirer. Le Client ne verra que
-              les ★.
-            </p>
+        )}
+
+        {/* ===== RECOMMANDATIONS POUR VOUS ===== */}
+        {recommandations.length > 0 && (
+          <div className="bg-yellow-50 border border-yellow-300 rounded-2xl p-3.5 space-y-2">
+            <div className="flex items-center justify-between">
+              <p className="font-black text-[13px] text-gray-900">
+                ⭐ Recommandations à{" "}
+                {selectedCommune !== "toutes" ? selectedCommune : maCommune}
+              </p>
+              <span className="text-[10px] font-bold text-gray-600">
+                0 % commission
+              </span>
+            </div>
+            <div className="flex gap-2 overflow-x-auto pb-1">
+              {recommandations.map((rec: any) => (
+                <button
+                  key={rec.id}
+                  type="button"
+                  onClick={() => openProduit(rec)}
+                  className="min-w-[140px] w-[140px] shrink-0 bg-white border border-yellow-200 rounded-xl p-2 text-left"
+                >
+                  <p className="font-black text-[11px] text-gray-900 truncate">
+                    {rec.recommandeParDG ? "★ " : ""}
+                    {rec.titre}
+                  </p>
+                  <p className="text-[10px] font-bold text-gray-800 mt-0.5">
+                    {fmtUSD(rec.prix)}$ / {rec.prixCDF}
+                  </p>
+                  <p className="text-[9px] text-gray-500 truncate">
+                    {rec.province || "Kinshasa"}
+                    {rec.commune ? ` • ${rec.commune}` : ""}
+                  </p>
+                </button>
+              ))}
+            </div>
           </div>
-        ) : null}
+        )}
 
         <div className="flex justify-between items-center">
           <p className="font-black text-[11px]">
-            {filtered.length}/{MAX_ANNONCES_ACTIVES} annonce(s)
+            {filtered.length}/{MAX_ANNONCES_ACTIVES} annonce(s) publique(s)
             {payantCount > 0 ? " • ✅ " + payantCount + " payants" : ""} •{" "}
             {prixMoyen}$ / {toCDFString(prixMoyen)} moy • 0 % comm
           </p>
@@ -1316,4 +1705,4 @@ export default function WenzeBusiness() {
       />
     </div>
   );
-  }
+}
