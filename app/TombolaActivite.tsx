@@ -11,6 +11,10 @@ import {
 } from "@/lib/supabase";
 import { lireSession } from "@/lib/connexion";
 
+function cleanWa(n: any): string {
+  return (n || "").toString().replace(/[^0-9]/g, "").replace(/^0+/, "");
+}
+
 function readPublicUser(): any {
   try {
     if (typeof window === "undefined") return null;
@@ -21,6 +25,63 @@ function readPublicUser(): any {
   } catch {
     return null;
   }
+}
+
+function getOwnerKey(u: any): string {
+  if (!u) return "";
+  const wa = cleanWa(u.ownerWhatsapp || u.whatsapp || u.telephone || u.phone_e164);
+  const id = String(u.id || u.uid || u.email || "").trim();
+  return wa || id || "";
+}
+
+function logTombolaPersonnel(u: any, role: string, message: string) {
+  try {
+    if (typeof window === "undefined") return;
+    const owner = getOwnerKey(u);
+    if (!owner) return;
+    const key = `wenze_journal_personnel_${owner}`;
+    const raw = localStorage.getItem(key);
+    const prev = Array.isArray(JSON.parse(raw || "[]"))
+      ? JSON.parse(raw || "[]")
+      : [];
+    const entry = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      ownerKey: owner,
+      ts: Date.now(),
+      date: new Date().toLocaleString("fr-FR", {
+        day: "2-digit",
+        month: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
+      role: role || "client",
+      type: "navigation",
+      message,
+    };
+    localStorage.setItem(key, JSON.stringify([entry, ...prev].slice(0, 60)));
+    window.dispatchEvent(new Event("wenze-update"));
+  } catch {}
+}
+
+function pousserTombolaDg(resume: string, meta: Record<string, any> = {}) {
+  try {
+    if (typeof window === "undefined") return;
+    const raw = localStorage.getItem("wenze_dg_controle") || "[]";
+    const prev = Array.isArray(JSON.parse(raw)) ? JSON.parse(raw) : [];
+    const entry = {
+      id: `dg-tmb-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ts: Date.now(),
+      date: new Date().toISOString(),
+      categorie: "compte",
+      resume,
+      ...meta,
+    };
+    localStorage.setItem(
+      "wenze_dg_controle",
+      JSON.stringify([entry, ...prev].slice(0, 200))
+    );
+    window.dispatchEvent(new Event("wenze-dg-update"));
+  } catch {}
 }
 
 function calculerPointsCode(
@@ -180,6 +241,17 @@ export default function TombolaActivite() {
             },
             { onConflict: "id" }
           );
+          pousserTombolaDg(
+            `Participation Tombola synchronisée : ${
+              u.nom || u.proprietaire || u.id
+            } (${pts.total}/${plafond} pts)`,
+            {
+              ownerKey: getOwnerKey(u),
+              codeInvitation: code,
+              points: pts.total,
+              province: u.province || "RDC",
+            }
+          );
         }
       } catch {}
     };
@@ -275,6 +347,21 @@ export default function TombolaActivite() {
         await navigator.clipboard.writeText(lien);
       }
       setCopie(true);
+      logTombolaPersonnel(
+        moi,
+        String(moi.type_public || "client").toLowerCase(),
+        `Lien d'invitation Tombola copié (code ${monCode})`
+      );
+      pousserTombolaDg(
+        `Lien d'invitation Tombola partagé par ${
+          moi.nom || moi.proprietaire || monCode
+        }`,
+        {
+          ownerKey: getOwnerKey(moi),
+          codeInvitation: monCode,
+          province: moi.province || "RDC",
+        }
+      );
       setTimeout(() => setCopie(false), 2000);
     } catch {}
   };
@@ -359,5 +446,4 @@ export default function TombolaActivite() {
       )}
     </div>
   );
-          }
-    
+}
