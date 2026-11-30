@@ -27,13 +27,42 @@ export const dynamic = "force-dynamic";
 const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+function cleanWa(n: any): string {
+  return (n || "").toString().replace(/[^0-9]/g, "").replace(/^0+/, "");
+}
+
+function lireUtilisateurCourant(): any {
+  try {
+    if (typeof window === "undefined") return null;
+    const s: any = lireSession();
+    if (s && typeof s === "object") return s;
+    const r = localStorage.getItem("wenze_user");
+    return r ? JSON.parse(r) : null;
+  } catch {
+    return null;
+  }
+}
+
+function getOwnerKey(u: any): string {
+  if (!u) return "";
+  const wa = cleanWa(u.ownerWhatsapp || u.whatsapp || u.phone_e164);
+  const id = String(u.id || u.uid || u.email || "").trim();
+  return wa || id || "";
+}
+
 function tracerAbonnementActivite(
   roleActuel: string,
-  message: string
+  message: string,
+  userObj?: any
 ) {
   try {
     if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_journal_activite");
+    const u = userObj || lireUtilisateurCourant();
+    const owner = getOwnerKey(u);
+    if (!owner) return;
+
+    const key = `wenze_journal_personnel_${owner}`;
+    const raw = localStorage.getItem(key);
     const parsed = raw ? JSON.parse(raw) : [];
     const prevAct = Array.isArray(parsed) ? parsed : [];
     const last = prevAct[0];
@@ -44,6 +73,7 @@ function tracerAbonnementActivite(
     ) {
       const entry = {
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ownerKey: owner,
         ts: Date.now(),
         date: new Date().toLocaleString("fr-FR", {
           day: "2-digit",
@@ -56,11 +86,59 @@ function tracerAbonnementActivite(
         message,
       };
       localStorage.setItem(
-        "wenze_journal_activite",
+        key,
         JSON.stringify([entry, ...prevAct].slice(0, 60))
       );
       window.dispatchEvent(new Event("wenze-update"));
     }
+  } catch {}
+}
+
+function pousserPaiementVersDgPrive(
+  resume: string,
+  meta: Record<string, any> = {}
+) {
+  try {
+    if (typeof window === "undefined") return;
+    const raw = localStorage.getItem("wenze_dg_controle") || "[]";
+    const parsed = JSON.parse(raw);
+    const prev = Array.isArray(parsed) ? parsed : [];
+    const entry = {
+      id: `dg-pay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ts: Date.now(),
+      date: new Date().toISOString(),
+      categorie: "paiement",
+      statutPaiement: PAIEMENT_REEL ? "paye" : "test_valide",
+      resume,
+      ...meta,
+    };
+    localStorage.setItem(
+      "wenze_dg_controle",
+      JSON.stringify([entry, ...prev].slice(0, 200))
+    );
+    window.dispatchEvent(new Event("wenze-dg-update"));
+  } catch {}
+}
+
+function notifierUtilisateurPaiement(titre: string, message: string) {
+  try {
+    if (typeof window === "undefined") return;
+    const raw = localStorage.getItem("wenze_notifications_list") || "[]";
+    const parsed = JSON.parse(raw);
+    const prev = Array.isArray(parsed) ? parsed : [];
+    const notif = {
+      id: `notif-pay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ts: Date.now(),
+      read: false,
+      type: "paiement_abonnement",
+      titre,
+      message,
+    };
+    localStorage.setItem(
+      "wenze_notifications_list",
+      JSON.stringify([notif, ...prev].slice(0, 120))
+    );
+    window.dispatchEvent(new Event("wenze-notif"));
   } catch {}
 }
 
@@ -82,6 +160,7 @@ function AbonnementContent() {
   const [ab, setAb] = useState<any>(null);
   const [sessionZone, setSessionZone] = useState<string>("RDC");
   const [roleActuel, setRoleActuel] = useState<string>("vendeur");
+  const [userCourant, setUserCourant] = useState<any>(null);
   const [palierId, setPalierId] = useState<string>(
     paramPalier in PALIERS ? paramPalier : "STANDARD"
   );
@@ -97,16 +176,8 @@ function AbonnementContent() {
     try {
       setAb(verifierAbonnement());
       if (typeof window !== "undefined") {
-        const s: any =
-          lireSession() ||
-          (() => {
-            try {
-              const r = localStorage.getItem("wenze_user");
-              return r ? JSON.parse(r) : null;
-            } catch {
-              return null;
-            }
-          })();
+        const s = lireUtilisateurCourant();
+        setUserCourant(s);
         if (s) {
           setRoleActuel(String(s.role || "vendeur").toLowerCase());
           const parts = [s.commune, s.province].filter(Boolean);
@@ -166,10 +237,20 @@ function AbonnementContent() {
     if (res.success) {
       setSuccess({ type: "palier", ticket: res.ticket });
       refresh();
-      tracerAbonnementActivite(
-        roleActuel,
-        `Abonnement activé : ${palierId} (${offre.jours}j - ${usd(offre.prixUSD)})`
-      );
+      const msg = `Abonnement activé : ${palierId} (${offre.jours}j - ${usd(
+        offre.prixUSD
+      )} / ${toCDFString(offre.prixUSD)})`;
+      tracerAbonnementActivite(roleActuel, msg, userCourant);
+      pousserPaiementVersDgPrive(msg, {
+        ownerKey: getOwnerKey(userCourant),
+        boutique: userCourant?.nomEtablissement || userCourant?.nom || "",
+        palierId,
+        jours: offre.jours,
+        montantUSD: Number(offre.prixUSD || 0),
+        montantCDF: toCDFString(offre.prixUSD),
+        zone: sessionZone,
+      });
+      notifierUtilisateurPaiement("✅ Abonnement WENZE activé", msg);
       if (typeof window !== "undefined") {
         window.dispatchEvent(new Event("wenze_abonnements_updated"));
         window.dispatchEvent(new Event("wenze-update"));
@@ -201,6 +282,7 @@ function AbonnementContent() {
             list[idx].occasionnelPaye = true;
             list[idx].boostUntil = res.ticket.expireAt;
             list[idx].is_visible = true;
+            list[idx].is_public = true;
             localStorage.setItem(
               "wenze_annonces_list",
               JSON.stringify(list)
@@ -224,10 +306,20 @@ function AbonnementContent() {
       } catch {}
       setSuccess({ type: "occasionnel", ticket: res.ticket, offre: offreOcc });
       refresh();
-      tracerAbonnementActivite(
-        roleActuel,
-        `Boost flash activé : ${offreOcc.label} (${offreOcc.jours}j - ${usd(offreOcc.prixUSD)})`
-      );
+      const msg = `Boost flash activé : ${offreOcc.label} (${offreOcc.jours}j - ${usd(
+        offreOcc.prixUSD
+      )} / ${toCDFString(offreOcc.prixUSD)})`;
+      tracerAbonnementActivite(roleActuel, msg, userCourant);
+      pousserPaiementVersDgPrive(msg, {
+        ownerKey: getOwnerKey(userCourant),
+        annonceId: annonceId || null,
+        offreId: offreOcc.id,
+        jours: offreOcc.jours,
+        montantUSD: Number(offreOcc.prixUSD || 0),
+        montantCDF: toCDFString(offreOcc.prixUSD),
+        zone: sessionZone,
+      });
+      notifierUtilisateurPaiement("⚡ Boost flash activé", msg);
       if (typeof window !== "undefined") {
         window.dispatchEvent(new Event("wenze_annonces_updated"));
         window.dispatchEvent(new Event("wenze_abonnements_updated"));
@@ -253,10 +345,15 @@ function AbonnementContent() {
     if (res.success) {
       refresh();
       setSuccess({ type: "renouvel", ticket: res.ticket });
-      tracerAbonnementActivite(
-        roleActuel,
-        `Renouvellement ticket : ${t.palierId || t.ticketId}`
-      );
+      const msg = `Renouvellement ticket : ${t.palierId || t.ticketId}`;
+      tracerAbonnementActivite(roleActuel, msg, userCourant);
+      pousserPaiementVersDgPrive(msg, {
+        ownerKey: getOwnerKey(userCourant),
+        ticketId: t.ticketId,
+        palierId: t.palierId || null,
+        zone: sessionZone,
+      });
+      notifierUtilisateurPaiement("🔄 Ticket renouvelé", msg);
       if (typeof window !== "undefined") {
         window.dispatchEvent(new Event("wenze_abonnements_updated"));
         window.dispatchEvent(new Event("wenze-update"));
