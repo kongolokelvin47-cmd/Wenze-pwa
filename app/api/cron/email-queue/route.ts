@@ -25,7 +25,7 @@ export async function GET(req: NextRequest) {
     const supabaseAdmin = getSupabaseAdmin();
     const { data: pendingList, error: fetchError } = await supabaseAdmin
       .from("email_queue")
-      .select("id, to_email, subject, html, attempts")
+      .select("id, to_email, subject, html, type, attempts, created_at")
       .eq("status", "pending")
       .lt("attempts", 3)
       .order("created_at", { ascending: true })
@@ -40,8 +40,26 @@ export async function GET(req: NextRequest) {
 
     const items = pendingList || [];
     let sentCount = 0;
+    let skippedExpiredCount = 0;
+    const now = Date.now();
 
     for (const item of items) {
+      const isOtpType = item.type === "otp" || item.type === "identity_otp";
+      const createdAtMs = item.created_at ? new Date(item.created_at).getTime() : now;
+
+      // Éviter d'envoyer un code OTP déjà expiré (> 5 min)
+      if (isOtpType && now - createdAtMs > 5 * 60 * 1000) {
+        await supabaseAdmin
+          .from("email_queue")
+          .update({
+            status: "failed",
+            last_error: "Code OTP expiré (> 5 min) avant rattrapage cron",
+          })
+          .eq("id", item.id);
+        skippedExpiredCount++;
+        continue;
+      }
+
       const nextAttempts = Number(item.attempts || 0) + 1;
       const res = await envoyerViaResend({
         to: item.to_email,
@@ -76,6 +94,7 @@ export async function GET(req: NextRequest) {
       ok: true,
       processed: items.length,
       sent: sentCount,
+      skippedExpired: skippedExpiredCount,
     });
   } catch (e: any) {
     return NextResponse.json(
