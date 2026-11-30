@@ -121,6 +121,19 @@ const ACTIVITES_PAR_TYPE: Record<
   ],
 };
 
+function lireTauxActifLocal(): number {
+  try {
+    if (typeof window === "undefined") return Number(TAUX_CDF) || 2300;
+    const raw = localStorage.getItem("wenze_config_publique");
+    if (!raw) return Number(TAUX_CDF) || 2300;
+    const cfg = JSON.parse(raw);
+    const t = Number(cfg?.taux_cdf);
+    return Number.isFinite(t) && t > 0 ? t : Number(TAUX_CDF) || 2300;
+  } catch {
+    return Number(TAUX_CDF) || 2300;
+  }
+}
+
 function journaliserInscription(
   action:
     | "INSCRIPTION_OTP_ENVOYE"
@@ -216,10 +229,25 @@ function InscriptionContent() {
   const [maskedEmail, setMaskedEmail] = useState("");
   const [cooldown, setCooldown] = useState(0);
   const [bienvenueVisible, setBienvenueVisible] = useState(false);
+  const [tauxActif, setTauxActif] = useState<number>(() => lireTauxActifLocal());
 
   const [toast, setToast] = useState("");
   const [erreur, setErreur] = useState("");
   const [chargement, setChargement] = useState(false);
+
+  useEffect(() => {
+    setTauxActif(lireTauxActifLocal());
+    if (!supabase) return;
+    void supabase
+      .from("config_publique")
+      .select("taux_cdf")
+      .eq("id", 1)
+      .maybeSingle()
+      .then(({ data }) => {
+        const t = Number(data?.taux_cdf);
+        if (Number.isFinite(t) && t > 0) setTauxActif(t);
+      });
+  }, []);
 
   useEffect(() => {
     if (cooldown <= 0) return;
@@ -521,6 +549,11 @@ function InscriptionContent() {
     );
   }
 
+  const minCdfLabel =
+    tauxActif > 0 && tauxActif !== Number(TAUX_CDF)
+      ? `${(Math.round(tauxActif / 100) * 100).toLocaleString("fr-FR")} FC`
+      : toCDFString(1);
+
   return (
     <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-4 pb-24">
       {toast && (
@@ -534,7 +567,7 @@ function InscriptionContent() {
           ← Retour connexion
         </Link>
         <span className="text-[11px] font-semibold text-gray-600">
-          {usd(1)} = {toCDFString(1)} • Taux {TAUX_CDF}
+          {usd(1)} = {minCdfLabel} • Taux {tauxActif.toLocaleString("fr-FR")}
         </span>
       </div>
 
@@ -975,7 +1008,9 @@ function InscriptionContent() {
 
           <button
             type="submit"
-            disabled={chargement || otp.replace(/\D/g, "").length !== 6}
+            disabled={
+              chargement || !otpEnvoye || otp.replace(/\D/g, "").length !== 6
+            }
             className="w-full rounded-full bg-black py-3.5 text-[13px] font-black text-white disabled:opacity-50"
           >
             {chargement
