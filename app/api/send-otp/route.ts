@@ -87,6 +87,7 @@ export async function POST(req: NextRequest) {
       .from("otps")
       .insert({
         identifier: phoneE164,
+        identifiant: phoneE164,
         channel: "email",
         target_email: targetEmail,
         code_hash: codeHash,
