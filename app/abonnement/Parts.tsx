@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { lireSession } from "@/lib/connexion";
 import {
   FREEMIUM,
   PALIERS,
@@ -11,6 +12,29 @@ import {
 
 const DAY_MS = 86400000;
 const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
+
+function cleanWa(n: any): string {
+  return (n || "").toString().replace(/[^0-9]/g, "").replace(/^0+/, "");
+}
+
+function getCurrentUser() {
+  try {
+    if (typeof window === "undefined") return null;
+    const s: any = lireSession();
+    if (s && typeof s === "object") return s;
+    const r = localStorage.getItem("wenze_user");
+    return r ? JSON.parse(r) : null;
+  } catch {
+    return null;
+  }
+}
+
+function getOwnerKey(u: any): string {
+  if (!u) return "";
+  const wa = cleanWa(u.ownerWhatsapp || u.whatsapp || u.phone_e164);
+  const id = String(u.id || u.uid || u.email || "").trim();
+  return wa || id || "";
+}
 
 function parseValidDate(iso?: string): Date | null {
   if (!iso) return null;
@@ -32,43 +56,64 @@ const dateFr = (iso?: string) => {
 function tracerPublicationDepuisTicket(ticket: any) {
   try {
     if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_journal_activite");
-    const parsed = raw ? JSON.parse(raw) : [];
-    const prevAct = Array.isArray(parsed) ? parsed : [];
-    const msg = `Publication lancée via ticket ${ticket?.palierId || ticket?.ticketId || ""}`.trim();
-    const last = prevAct[0];
-    if (
-      !last ||
-      last.message !== msg ||
-      Date.now() - Number(last.ts || 0) >= 4000
-    ) {
-      let role = "vendeur";
-      try {
-        const uRaw = localStorage.getItem("wenze_user");
-        if (uRaw) {
-          const u = JSON.parse(uRaw);
-          if (u?.role) role = String(u.role).toLowerCase();
-        }
-      } catch {}
-      const entry = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        ts: Date.now(),
-        date: new Date().toLocaleString("fr-FR", {
-          day: "2-digit",
-          month: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        role,
-        type: "abonnement",
-        message: msg,
-      };
-      localStorage.setItem(
-        "wenze_journal_activite",
-        JSON.stringify([entry, ...prevAct].slice(0, 60))
-      );
-      window.dispatchEvent(new Event("wenze-update"));
+    const u = getCurrentUser();
+    const owner = getOwnerKey(u);
+    const msg = `Publication lancée via ticket ${
+      ticket?.palierId || ticket?.ticketId || ""
+    }`.trim();
+    const role = u?.role ? String(u.role).toLowerCase() : "vendeur";
+
+    if (owner) {
+      const journalKey = `wenze_journal_personnel_${owner}`;
+      const raw = localStorage.getItem(journalKey);
+      const parsed = raw ? JSON.parse(raw) : [];
+      const prevAct = Array.isArray(parsed) ? parsed : [];
+      const last = prevAct[0];
+      if (
+        !last ||
+        last.message !== msg ||
+        Date.now() - Number(last.ts || 0) >= 4000
+      ) {
+        const entry = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          ownerKey: owner,
+          ts: Date.now(),
+          date: new Date().toLocaleString("fr-FR", {
+            day: "2-digit",
+            month: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          role,
+          type: "abonnement",
+          message: msg,
+        };
+        localStorage.setItem(
+          journalKey,
+          JSON.stringify([entry, ...prevAct].slice(0, 60))
+        );
+      }
     }
+
+    const dgRaw = localStorage.getItem("wenze_dg_controle") || "[]";
+    const dgParsed = JSON.parse(dgRaw);
+    const dgPrev = Array.isArray(dgParsed) ? dgParsed : [];
+    dgPrev.unshift({
+      id: `dg-tkt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ts: Date.now(),
+      date: new Date().toISOString(),
+      categorie: "paiement",
+      ownerKey: owner || null,
+      ticketId: ticket?.ticketId || null,
+      palierId: ticket?.palierId || null,
+      resume: msg,
+    });
+    localStorage.setItem(
+      "wenze_dg_controle",
+      JSON.stringify(dgPrev.slice(0, 200))
+    );
+    window.dispatchEvent(new Event("wenze-dg-update"));
+    window.dispatchEvent(new Event("wenze-update"));
   } catch {}
 }
 
