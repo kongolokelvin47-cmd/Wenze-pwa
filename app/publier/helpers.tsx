@@ -15,6 +15,13 @@ export type TypeActiviteWenze =
   | "contact"
   | "compte";
 
+export type CategorieControleDg =
+  | "compte"
+  | "publication"
+  | "boutique"
+  | "paiement"
+  | "moderation";
+
 export function cleanWa(n: any): string {
   return (n || "").toString().replace(/[^0-9]/g, "").replace(/^0+/, "");
 }
@@ -29,6 +36,19 @@ export function getUser(): any {
   } catch {
     return null;
   }
+}
+
+export function getOwnerKey(userObj?: any): string {
+  const u = userObj || getUser();
+  if (!u) return "";
+  const wa = cleanWa(u.ownerWhatsapp || u.whatsapp || u.phone_e164);
+  const id = String(u.id || u.uid || u.email || "").trim();
+  return wa || id || "";
+}
+
+export function getJournalPersonnelKey(userObj?: any): string {
+  const owner = getOwnerKey(userObj);
+  return owner ? `wenze_journal_personnel_${owner}` : "";
 }
 
 export function readList(key: string): any[] {
@@ -51,14 +71,30 @@ export function writeList(key: string, value: any[]): boolean {
   }
 }
 
+export function readJournalPersonnel(userObj?: any): any[] {
+  const u = userObj || getUser();
+  const owner = getOwnerKey(u);
+  const key = getJournalPersonnelKey(u);
+  if (!owner || !key) return [];
+  return readList(key).filter(
+    (entry: any) => !entry.ownerKey || entry.ownerKey === owner
+  );
+}
+
 export function appendJournalActivite(
   type: TypeActiviteWenze,
   message: string,
-  role?: string
+  role?: string,
+  userObj?: any
 ): void {
   try {
     if (typeof window === "undefined") return;
-    const prev = readList("wenze_journal_activite");
+    const sessionUser = userObj || getUser();
+    const owner = getOwnerKey(sessionUser);
+    const key = getJournalPersonnelKey(sessionUser);
+    if (!owner || !key) return; // Strictement isolé au compte connecté
+
+    const prev = readList(key);
     const last = prev[0];
     if (
       last &&
@@ -69,9 +105,9 @@ export function appendJournalActivite(
       return;
     }
 
-    const sessionUser = getUser();
     const entry = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      ownerKey: owner,
       ts: Date.now(),
       date: new Date().toLocaleString("fr-FR", {
         day: "2-digit",
@@ -85,8 +121,56 @@ export function appendJournalActivite(
     };
 
     const next = [entry, ...prev].slice(0, 60);
-    if (writeList("wenze_journal_activite", next)) {
+    if (writeList(key, next)) {
       window.dispatchEvent(new Event("wenze-update"));
+    }
+  } catch {}
+}
+
+export function pousserVersDgPrive(
+  categorie: CategorieControleDg,
+  resume: string,
+  meta: Record<string, any> = {}
+): void {
+  try {
+    if (typeof window === "undefined") return;
+    const prev = readList("wenze_dg_controle");
+    const entry = {
+      id: `dg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ts: Date.now(),
+      date: new Date().toISOString(),
+      categorie,
+      resume,
+      ...meta,
+    };
+    if (writeList("wenze_dg_controle", [entry, ...prev].slice(0, 200))) {
+      window.dispatchEvent(new Event("wenze-dg-update"));
+    }
+  } catch {}
+}
+
+export function notifierClientsPublication(annonce: any): void {
+  try {
+    if (typeof window === "undefined" || !annonce) return;
+    const prev = readList("wenze_notifications_list");
+    const notif = {
+      id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ts: Date.now(),
+      read: false,
+      type: annonce.venteFlash ? "vente_flash" : "nouvelle_publication",
+      titre: annonce.venteFlash
+        ? `⚡ Vente Flash : ${annonce.titre}`
+        : `🆕 Nouvelle publication : ${annonce.titre}`,
+      message: `${annonce.titre} • ${annonce.prix || 0}$ (${
+        annonce.province || "Kinshasa"
+      }${annonce.commune ? ` - ${annonce.commune}` : ""})`,
+      annonceId: annonce.id,
+      categorieId: annonce.categorieId,
+      province: annonce.province || "Kinshasa",
+      commune: annonce.commune || "",
+    };
+    if (writeList("wenze_notifications_list", [notif, ...prev].slice(0, 120))) {
+      window.dispatchEvent(new Event("wenze-notif"));
     }
   } catch {}
 }
@@ -130,3 +214,4 @@ export function compressImage(file: File, max: number = 800): Promise<string> {
     reader.readAsDataURL(file);
   });
 }
+  
