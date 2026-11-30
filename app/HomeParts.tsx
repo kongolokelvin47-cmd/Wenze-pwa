@@ -154,6 +154,9 @@ export function AnnonceCard(props: any) {
   const jeSuisDG = Boolean(props.jeSuisDG);
 
   const estGros = item.typeAnnonce === "gros";
+  const estFlash = Boolean(
+    item.venteFlash || item.flashSale || item.isFlash || Number(item.remise || 0) > 0
+  );
   const grosUsd = Number(item.prixGros || item.prix || 0);
   const prixAffiche = estGros
     ? `${fmtUSD(grosUsd)} • ${toCDFString(grosUsd)} / ${item.uniteGros || "Carton"}`
@@ -217,11 +220,15 @@ export function AnnonceCard(props: any) {
             ▶️
           </span>
         )}
-        {item.isBoosted && (
+        {item.isBoosted ? (
           <span className="absolute top-2 right-2 bg-yellow-400 text-black text-[9px] font-black px-2 py-0.5 rounded-full">
             🔥 BOOSTÉ
           </span>
-        )}
+        ) : estFlash ? (
+          <span className="absolute top-2 right-2 bg-[#FF6B00] text-white text-[9px] font-black px-2 py-0.5 rounded-full">
+            ⚡ VENTE FLASH
+          </span>
+        ) : null}
         {estGros && (
           <span className="absolute bottom-2 left-2 bg-orange-600 text-white text-[9px] font-black px-2 py-0.5 rounded-full">
             🏭 GROS
@@ -300,6 +307,37 @@ export function ImageViewer(props: any) {
     : Number(data.prix || 0);
   const prixCdf = data.prixCDF || toCDFString(prixUsd);
 
+  const telechargerVisuel = () => {
+    try {
+      if (photo) {
+        const link = document.createElement("a");
+        link.href = photo;
+        link.download = `${(data.titre || "wenze-article")
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")}.${data.isVideo ? "mp4" : "jpg"}`;
+        link.target = "_blank";
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        return;
+      }
+      const fiche = `${APP_NAME} - ${data.titre || "Article"}\nPrix : ${fmtUSD(
+        prixUsd
+      )} / ${prixCdf}\nZone : ${data.province || "Kinshasa"} ${
+        data.commune || ""
+      }\n${data.description || ""}`;
+      const blob = new Blob([fiche], { type: "text/plain;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `wenze-${Date.now()}.txt`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } catch {}
+  };
+
   return (
     <div className="fixed inset-0 z-50 bg-black/90 flex flex-col">
       <div className="flex justify-between items-center p-4">
@@ -315,10 +353,12 @@ export function ImageViewer(props: any) {
         </p>
         <button
           type="button"
-          onClick={onClose}
-          className="w-10 h-10 bg-white rounded-full font-black text-[18px]"
+          onClick={telechargerVisuel}
+          title="Télécharger"
+          aria-label="Télécharger"
+          className="px-3 h-10 bg-white rounded-full font-black text-[11px] flex items-center justify-center"
         >
-          ←
+          ⬇️ Télécharger
         </button>
       </div>
 
@@ -450,7 +490,7 @@ export function BottomNav({ cartCount, onOpenCategories }: any) {
         false,
         handleCategoriesClick
       )}
-      {btn("/videos", "🎬", "Vidéo", undefined, true)}
+      {btn("/video", "🎬", "Vidéo", undefined, true)}
       {btn("/boutique", "🏪", "Boutique")}
       {btn("/panier", "🛒", "Panier", cartCount)}
       {btn("/profil", "👤", "Profil")}
