@@ -24,7 +24,7 @@ export default function ProductForm({
   estGros,
 }: {
   form: any;
-  setField: (key: string, value: string) => void;
+  setField: (key: string, value: any) => void;
   setForm: (fn: (f: any) => any) => void;
   prixNum: number;
   activites: any[];
@@ -32,7 +32,7 @@ export default function ProductForm({
   estGros?: boolean;
 }) {
   const estGrossiste = role === "grossiste";
-  const modeGros = Boolean(estGros ?? estGrossiste);
+  const modeGros = Boolean(estGros ?? form?.typeAnnonce === "gros");
 
   const categoriesVisibles = CATEGORIES_WENZE.filter((c: any) => {
     if (c.id === "client") return false;
@@ -52,7 +52,7 @@ export default function ProductForm({
           {modeGros ? "🏭 Détails du produit gros" : "Détails du produit"}
         </p>
         <span className="text-[10px] font-bold text-green-700 bg-green-50 border border-green-200 px-2 py-0.5 rounded-full">
-          0 % commission
+          🌐 Public • 0 % comm
         </span>
       </div>
 
@@ -233,4 +233,4 @@ export default function ProductForm({
       ) : null}
     </div>
   );
-  }
+}
