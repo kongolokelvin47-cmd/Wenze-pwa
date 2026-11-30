@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useCallback } from "react";
 import Link from "next/link";
 import { lireSession, cle9 } from "@/lib/connexion";
 import {
@@ -34,12 +34,14 @@ function isAnnonceActuelleVisible(a: any): boolean {
   if (
     !a ||
     a.is_visible === false ||
+    a.is_public === false ||
+    a.masque === true ||
     a.statut === "masque" ||
     a.statut === "expire"
   ) {
     return false;
   }
-  if (a.isFreemium || a.plan === "GRATUIT" || a.palier === "GRATUIT") {
+  if (a.isFreemium || a.freemium || a.plan === "GRATUIT" || a.palier === "GRATUIT") {
     const baseTime = new Date(
       a.createdAt || a.created_at || a.updatedAt || 0
     ).getTime();
@@ -64,6 +66,31 @@ function lireConfigPublique(): Record<string, any> {
   }
 }
 
+function pousserVersDgPrive(
+  categorie: "compte" | "publication" | "boutique" | "paiement" | "moderation",
+  resume: string,
+  meta: Record<string, any> = {}
+) {
+  try {
+    if (typeof window === "undefined") return;
+    const raw = localStorage.getItem("wenze_dg_controle") || "[]";
+    const prev = Array.isArray(JSON.parse(raw)) ? JSON.parse(raw) : [];
+    const entry = {
+      id: `dg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ts: Date.now(),
+      date: new Date().toISOString(),
+      categorie,
+      resume,
+      ...meta,
+    };
+    localStorage.setItem(
+      "wenze_dg_controle",
+      JSON.stringify([entry, ...prev].slice(0, 200))
+    );
+    window.dispatchEvent(new Event("wenze-dg-update"));
+  } catch {}
+}
+
 export default function FlashVentePage() {
   const [annonces, setAnnonces] = useState<any[]>([]);
   const [search, setSearch] = useState("");
@@ -76,7 +103,7 @@ export default function FlashVentePage() {
     return () => clearInterval(id);
   }, []);
 
-  useEffect(() => {
+  const chargerVentesFlash = useCallback(() => {
     try {
       if (typeof window === "undefined") return;
       const session: any = lireSession();
@@ -103,7 +130,15 @@ export default function FlashVentePage() {
       let flash = list.filter((a: any) => {
         const createdMs = new Date(a?.createdAt || a?.created_at || 0).getTime();
         const isRecent = createdMs > 0 && nowMs - createdMs < 48 * 3600000;
-        return Boolean(a?.isFlash || a?.flash || a?.promotion || a?.remise || isRecent);
+        return Boolean(
+          a?.venteFlash ||
+            a?.flashSale ||
+            a?.isFlash ||
+            a?.flash ||
+            a?.promotion ||
+            Number(a?.remise || 0) > 0 ||
+            isRecent
+        );
       });
 
       if (flash.length === 0) {
@@ -172,6 +207,9 @@ export default function FlashVentePage() {
       });
 
       flash.sort((a: any, b: any) => {
+        if (Boolean(a.venteFlash) !== Boolean(b.venteFlash)) {
+          return a.venteFlash ? -1 : 1;
+        }
         if (a._isPaye && !b._isPaye) return -1;
         if (!a._isPaye && b._isPaye) return 1;
         return (
@@ -185,6 +223,16 @@ export default function FlashVentePage() {
       setAnnonces([]);
     }
   }, []);
+
+  useEffect(() => {
+    chargerVentesFlash();
+    window.addEventListener("storage", chargerVentesFlash);
+    window.addEventListener("wenze-update", chargerVentesFlash);
+    return () => {
+      window.removeEventListener("storage", chargerVentesFlash);
+      window.removeEventListener("wenze-update", chargerVentesFlash);
+    };
+  }, [chargerVentesFlash]);
 
   const monRole = String(user?.role || "client").toLowerCase();
   const jeSuisDG =
@@ -200,15 +248,78 @@ export default function FlashVentePage() {
       if (!q) return true;
       const titre = String(a?.titre || a?.title || "").toLowerCase();
       const desc = String(a?.description || "").toLowerCase();
+      const province = String(a?.province || "").toLowerCase();
       const commune = String(a?.commune || "").toLowerCase();
-      return titre.includes(q) || desc.includes(q) || commune.includes(q);
+      return (
+        titre.includes(q) ||
+        desc.includes(q) ||
+        province.includes(q) ||
+        commune.includes(q)
+      );
     });
   }, [annonces, search, now]);
+
+  const telechargerFlash = () => {
+    try {
+      const payload = {
+        section: "Ventes Flash WENZE RDC",
+        date: new Date().toISOString(),
+        total: filtered.length,
+        offres: filtered.map((a) => ({
+          id: a.id,
+          titre: a.titre || a.title,
+          prixUSD: Number(a.prixUSD ?? a.prix ?? 0),
+          prixCDF: toCDFString(Number(a.prixUSD ?? a.prix ?? 0)),
+          province: a.province || "Kinshasa",
+          commune: a.commune || "",
+        })),
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], {
+        type: "application/json;charset=utf-8",
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `wenze-ventes-flash-${Date.now()}.json`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      pousserVersDgPrive(
+        "publication",
+        `Téléchargement sélection Ventes Flash (${filtered.length} offres)`
+      );
+    } catch {}
+  };
+
+  const masquerParDG = (e: React.MouseEvent, id: string, titre: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (!jeSuisDG) return;
+    try {
+      const rawList = localStorage.getItem("wenze_annonces_list") || "[]";
+      const parsed = JSON.parse(rawList);
+      if (!Array.isArray(parsed)) return;
+      const next = parsed.map((item: any) =>
+        String(item.id) === String(id)
+          ? { ...item, is_visible: false, masque: true, statut: "masque" }
+          : item
+      );
+      localStorage.setItem("wenze_annonces_list", JSON.stringify(next));
+      pousserVersDgPrive(
+        "moderation",
+        `Offre Vente Flash masquée par DG : "${titre}" (#${id})`,
+        { annonceId: id }
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+      chargerVentesFlash();
+    } catch {}
+  };
 
   return (
     <div className="min-h-screen bg-[#FFFBF0] pb-24">
       <header className="sticky top-0 z-20 bg-black text-white p-3.5 border-b border-white/10">
-        <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2">
           <Link
             href="/"
             className="w-9 h-9 rounded-full bg-white/15 flex items-center justify-center font-black shrink-0"
@@ -217,13 +328,20 @@ export default function FlashVentePage() {
           </Link>
           <div className="flex-1 min-w-0">
             <h1 className="font-black text-[16px] truncate">
-              {cfgPublique?.titreFlashVente || "⚡ Ventes Flash • Kinshasa"}
+              {cfgPublique?.titreFlashVente || "⚡ Ventes Flash • RDC"}
             </h1>
             <p className="text-[10px] text-white/75 truncate">
               0 % commission • Taux {TAUX_CDF} CDF/$ • Max {PLAFOND_ACTIVES}{" "}
               annonces actives
             </p>
           </div>
+          <button
+            type="button"
+            onClick={telechargerFlash}
+            className="text-[10px] bg-white/15 text-white px-2.5 py-1 rounded-full font-black shrink-0"
+          >
+            ⬇️ Télécharger
+          </button>
           <span className="text-[10px] bg-white text-black px-2.5 py-1 rounded-full font-black shrink-0">
             {filtered.length} flash
           </span>
@@ -233,7 +351,7 @@ export default function FlashVentePage() {
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Rechercher une vente flash, commune..."
+            placeholder="Rechercher une vente flash, province, commune..."
             className="flex-1 bg-white/10 border border-white/20 rounded-xl px-4 py-2 text-[13px] text-white placeholder:text-white/50 focus:outline-none focus:ring-2 focus:ring-amber-400"
           />
           <Link
@@ -311,9 +429,23 @@ export default function FlashVentePage() {
                   {a._isPaye ? a._palierId : "FREEMIUM"}
                 </div>
 
-                {prixAncienNum > prixUnitaire ? (
+                {jeSuisDG ? (
+                  <button
+                    type="button"
+                    onClick={(e) =>
+                      masquerParDG(
+                        e,
+                        String(a.id || a.annonceId),
+                        String(a.titre || a.title || "Offre")
+                      )
+                    }
+                    className="absolute bottom-1.5 right-1.5 bg-black text-white text-[9px] font-black px-2 py-0.5 rounded-full"
+                  >
+                    Masquer (DG)
+                  </button>
+                ) : prixAncienNum > prixUnitaire || Number(a?.remise || 0) > 0 ? (
                   <div className="absolute bottom-1.5 left-1.5 bg-amber-300 text-black text-[9px] font-black px-2 py-0.5 rounded-full">
-                    PROMO
+                    {Number(a?.remise || 0) > 0 ? `-${a.remise}%` : "PROMO"}
                   </div>
                 ) : null}
               </div>
@@ -337,7 +469,8 @@ export default function FlashVentePage() {
                     ) : null}
                   </div>
                   <div className="text-[10px] text-gray-500 mt-1 truncate">
-                    {a.commune || "Kinshasa"}
+                    {a.province || "Kinshasa"}
+                    {a.commune ? ` • ${a.commune}` : ""}
                     {waShort ? ` • 0${waShort}` : ""}
                   </div>
                 </div>
@@ -376,4 +509,3 @@ export default function FlashVentePage() {
     </div>
   );
 }
-        
