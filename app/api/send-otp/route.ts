@@ -95,7 +95,11 @@ export async function POST(req: NextRequest) {
       .single();
 
     if (otpError || !insertedOtp?.id) {
-      throw new Error("Impossible d'enregistrer le code OTP.");
+      throw new Error(
+        otpError?.message
+          ? `Impossible d'enregistrer le code OTP (${otpError.message}).`
+          : "Impossible d'enregistrer le code OTP."
+      );
     }
 
     await supabaseAdmin
@@ -163,4 +167,4 @@ export async function POST(req: NextRequest) {
       { status: 500 }
     );
   }
- }
+}
