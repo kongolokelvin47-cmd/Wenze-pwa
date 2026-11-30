@@ -8,10 +8,17 @@ import {
   estActif,
   typePaiement,
 } from "../../lib/supabase";
-
-const prixCDFHelper = (usd: number, taux: number) => {
-  return Math.round((Number(usd) * Number(taux)) / 100) * 100;
-};
+import {
+  getTauxCDFActif,
+  getGrilleTarifaireComplete,
+  appliquerConfigTarifsDG,
+  reinitialiserGrilleOfficielle,
+  chargerConfigTarifsDepuisSupabase,
+  toCDFString,
+  usd,
+  type PalierId,
+  type DureeId,
+} from "../../lib/paiement";
 
 const normaliserTel = (tel?: string) => String(tel || "").replace(/\D/g, "");
 
@@ -68,23 +75,94 @@ const COMMUNES_KIN = [
   "Kisenso",
   "Lemba",
   "Ngaliema",
+  "Makala",
 ];
 
 const ONGLETS = [
   "DASH",
+  "CONTROLE",
   "MEMBRES",
   "BOUTIQUES",
   "CLIENTS",
   "PAIEMENTS",
+  "TARIFS",
   "ANNONCES",
   "TOMBOLA",
   "DETTES",
   "ZONES",
   "FILE",
-  "PUB",
+  "PUB_DESIGN",
   "PARAMETRES",
   "JOURNAL",
 ] as const;
+
+export interface DesignConfigDG {
+  theme: "clair" | "sombre" | "creme";
+  fond: string;
+  surface: string;
+  texte: string;
+  main: string;
+  btn: string;
+  radius: "12px" | "16px" | "24px";
+  font: "sans" | "serif" | "mono";
+}
+
+const DESIGN_DEFAUT: DesignConfigDG = {
+  theme: "clair",
+  fond: "#F5F6F8",
+  surface: "#FFFFFF",
+  texte: "#111827",
+  main: "#FF6B00",
+  btn: "#111111",
+  radius: "16px",
+  font: "sans",
+};
+
+function lireDesignLocal(): DesignConfigDG {
+  if (typeof window === "undefined") return DESIGN_DEFAUT;
+  try {
+    const raw = localStorage.getItem("wenze_theme_design");
+    if (!raw) return DESIGN_DEFAUT;
+    return { ...DESIGN_DEFAUT, ...JSON.parse(raw) };
+  } catch {
+    return DESIGN_DEFAUT;
+  }
+}
+
+function appliquerDesignDOM(d: DesignConfigDG) {
+  if (typeof document === "undefined") return;
+  const root = document.documentElement;
+  root.style.setProperty("--wenze-bg", d.fond);
+  root.style.setProperty("--wenze-surface", d.surface);
+  root.style.setProperty("--wenze-text", d.texte);
+  root.style.setProperty("--wenze-main", d.main);
+  root.style.setProperty("--wenze-btn", d.btn);
+  root.style.setProperty("--wenze-radius", d.radius);
+  root.dataset.wenzeTheme = d.theme;
+  root.dataset.wenzeFont = d.font;
+}
+
+function lireDgControleLocal(): any[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = localStorage.getItem("wenze_dg_controle") || "[]";
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function lireAnnoncesLocales(): any[] {
+  if (typeof window === "undefined") return [];
+  try {
+    const raw = localStorage.getItem("wenze_annonces_list") || "[]";
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
 
 export default function DashboardDG() {
   // ===== ETATS DE BASE =====
@@ -96,10 +174,16 @@ export default function DashboardDG() {
   const [clients, setClients] = useState<any[]>([]);
   const [paiements, setPaiements] = useState<any[]>([]);
   const [annonces, setAnnonces] = useState<any[]>([]);
+  const [annoncesLocales, setAnnoncesLocales] = useState<any[]>([]);
+  const [dgFluxLocal, setDgFluxLocal] = useState<any[]>([]);
   const [problemes, setProblemes] = useState<any[]>([]);
   const [onglet, setOnglet] = useState<string>("DASH");
+  const [filtreFlux, setFiltreFlux] = useState<string>("TOUS");
   const [recherche, setRecherche] = useState("");
   const [toast, setToast] = useState("");
+
+  // ===== DESIGN & VITRINE =====
+  const [design, setDesign] = useState<DesignConfigDG>(() => lireDesignLocal());
   const [config, setConfig] = useState<any>({
     title: "WENZE",
     slogan: "",
@@ -107,7 +191,9 @@ export default function DashboardDG() {
     whats: "",
     main: "#FF6B00",
     btn: "#111111",
+    titreFlashVente: "⚡ Ventes Flash • RDC",
   });
+
   const [filtreType, setFiltreType] = useState("TOUS");
   const [tombolaCfg, setTombolaCfg] = useState<any>({
     lot: "1 Telephone + 50.000 CDF",
@@ -129,19 +215,12 @@ export default function DashboardDG() {
   const [roleNouveau, setRoleNouveau] = useState("SUPERVISEUR");
   const [membreSelectionne, setMembreSelectionne] = useState<any>(null);
 
-  // ===== PARAMETRES : TAUX + TARIFS + COMMISSION + POLITIQUE =====
-  const [tauxCDF, setTauxCDF] = useState(2300);
+  // ===== PARAMETRES : TAUX + TARIFS LIB/PAIEMENT + COMMISSION + POLITIQUE =====
+  const [tauxCDF, setTauxCDF] = useState<number>(() => getTauxCDFActif());
   const [commissionAmb, setCommissionAmb] = useState(20);
-  const [tarifs, setTarifs] = useState<any>({
-    standard_7j_usd: 5,
-    standard_30j_usd: 15,
-    pro_15j_usd: 20,
-    pro_30j_usd: 30,
-    premium_30j_usd: 50,
-    occasionnel_3j_usd: 2,
-    freemium_images: 3,
-    freemium_jours: 30,
-  });
+  const [grilleTarifs, setGrilleTarifs] = useState(() =>
+    getGrilleTarifaireComplete()
+  );
   const [pinActuel, setPinActuel] = useState("");
   const [nouveauPin, setNouveauPin] = useState("");
   const [confirmPin, setConfirmPin] = useState("");
@@ -167,7 +246,7 @@ export default function DashboardDG() {
   const [showPreuve, setShowPreuve] = useState<any>(null);
   const [showTransfertZone, setShowTransfertZone] = useState<any>(null);
   const [politiqueNotes, setPolitiqueNotes] = useState(
-    "Validation sous 24h max • Preuve de paiement obligatoire • Zéro doublon Tombola • Couverture RDC"
+    "Validation sous 24h max • Preuve de paiement obligatoire • Zéro doublon Tombola • Couverture 26 provinces RDC"
   );
 
   // ===== STATISTIQUES CONSOMMATION SERVEUR & CONTRÔLE =====
@@ -177,18 +256,12 @@ export default function DashboardDG() {
   const [derniereSyncAt, setDerniereSyncAt] = useState<string>("");
   const [stockageLocalKo, setStockageLocalKo] = useState<number>(0);
 
-  // ===== HELPERS =====
   const show = useCallback((m: string) => {
     setToast(m);
     setTimeout(() => {
       setToast((prev) => (prev === m ? "" : prev));
     }, 4000);
   }, []);
-
-  const prixCDF = useCallback(
-    (usd: number) => prixCDFHelper(usd, tauxCDF),
-    [tauxCDF]
-  );
 
   const calculerStockageLocalKo = useCallback(() => {
     if (typeof window === "undefined") return 0;
@@ -204,6 +277,32 @@ export default function DashboardDG() {
       return 0;
     }
   }, []);
+
+  const pousserDgControle = useCallback(
+    (
+      categorie: "compte" | "publication" | "boutique" | "paiement" | "moderation",
+      resume: string,
+      meta: Record<string, any> = {}
+    ) => {
+      if (typeof window === "undefined") return;
+      try {
+        const prev = lireDgControleLocal();
+        const entry = {
+          id: `dg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          ts: Date.now(),
+          date: new Date().toISOString(),
+          categorie,
+          resume,
+          ...meta,
+        };
+        const next = [entry, ...prev].slice(0, 200);
+        localStorage.setItem("wenze_dg_controle", JSON.stringify(next));
+        setDgFluxLocal(next);
+        window.dispatchEvent(new Event("wenze-dg-update"));
+      } catch {}
+    },
+    []
+  );
 
   const pousserJournalActiviteDG = useCallback((message: string) => {
     if (typeof window === "undefined") return;
@@ -275,9 +374,7 @@ export default function DashboardDG() {
           credentials: "include",
           body: JSON.stringify({ action: "ALERT", titre, message }),
         });
-      } catch {
-        // N'interrompt pas l'opération principale si le réseau est instable
-      }
+      } catch {}
     },
     [alertesTelegramActives]
   );
@@ -309,6 +406,11 @@ export default function DashboardDG() {
       pousserJournalActiviteDG(
         `DG • ${action}${cible_type ? ` (${cible_type})` : ""}`
       );
+      pousserDgControle(
+        "moderation",
+        `DG • ${action}${cible_type ? ` [${cible_type}]` : ""}`,
+        { cible_id, apres, avant }
+      );
       if (!supabase) return;
       const { error } = await supabase.from("wenze_journal").insert({
         acteur: "DG",
@@ -321,7 +423,7 @@ export default function DashboardDG() {
       });
       if (error) console.error("Erreur journal DG:", error.message);
     },
-    [pousserJournalActiviteDG]
+    [pousserJournalActiviteDG, pousserDgControle]
   );
 
   const demanderCodeTelegram = useCallback(
@@ -391,11 +493,20 @@ export default function DashboardDG() {
   // ===== CHARGER =====
   const charger = useCallback(async () => {
     setStockageLocalKo(calculerStockageLocalKo());
+    setDgFluxLocal(lireDgControleLocal());
+    setAnnoncesLocales(lireAnnoncesLocales());
+    setGrilleTarifs(getGrilleTarifaireComplete());
+    setTauxCDF(getTauxCDFActif());
+
     if (!supabase) return;
+    await chargerConfigTarifsDepuisSupabase(supabase);
+    setGrilleTarifs(getGrilleTarifaireComplete());
+    setTauxCDF(getTauxCDFActif());
+
     const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
     setNbRequetesSync((n) => n + 11);
 
-    const [m, b, c, p, a, pr, cfg, t, np, j, comm] = await Promise.all([
+    const [m, b, c, p, a, pr, cfg, t, _np, j, comm] = await Promise.all([
       supabase
         .from("membres")
         .select("*")
@@ -442,7 +553,7 @@ export default function DashboardDG() {
     setLatenceMs(Math.max(1, Math.round(t1 - t0)));
     setDerniereSyncAt(new Date().toLocaleTimeString("fr-FR"));
 
-    const erreursLot = [m, b, c, p, a, pr, cfg, t, np, j, comm].filter(
+    const erreursLot = [m, b, c, p, a, pr, cfg, t, _np, j, comm].filter(
       (r) => r?.error
     ).length;
     if (erreursLot > 0) {
@@ -456,23 +567,25 @@ export default function DashboardDG() {
     if (a.data) setAnnonces(a.data);
     if (pr.data) setProblemes(pr.data);
     if (cfg.data) {
-      setConfig({
+      setConfig((prev: any) => ({
+        ...prev,
         title: cfg.data.title || "WENZE",
         slogan: cfg.data.slogan || "",
         about: cfg.data.about || "",
         whats: cfg.data.whats || "",
-        main: cfg.data.main || cfg.data.main_color || "#FF6B00",
-        btn: cfg.data.btn || cfg.data.btn_color || "#111111",
-      });
+        main: cfg.data.main || cfg.data.main_color || prev.main || "#FF6B00",
+        btn: cfg.data.btn || cfg.data.btn_color || prev.btn || "#111111",
+        titreFlashVente:
+          cfg.data.titre_flash_vente ||
+          prev.titreFlashVente ||
+          "⚡ Ventes Flash • RDC",
+      }));
       if (cfg.data.taux_cdf) setTauxCDF(Number(cfg.data.taux_cdf));
       if (
         cfg.data.commission_amb_pct !== null &&
         cfg.data.commission_amb_pct !== undefined
       ) {
         setCommissionAmb(Number(cfg.data.commission_amb_pct));
-      }
-      if (cfg.data.tarifs_json) {
-        setTarifs((prev: any) => ({ ...prev, ...cfg.data.tarifs_json }));
       }
       if (cfg.data.telegram_chat_id) {
         setTelegramChatId(String(cfg.data.telegram_chat_id));
@@ -491,11 +604,20 @@ export default function DashboardDG() {
 
   // ===== EFFETS & SYNCHRONISATION TEMPS RÉEL =====
   useEffect(() => {
+    appliquerDesignDOM(design);
+  }, [design]);
+
+  useEffect(() => {
     void charger();
     setEnLigne(typeof navigator !== "undefined" ? navigator.onLine : true);
     const majLigne = () => setEnLigne(navigator.onLine);
     const onLocalSync = () => {
       setStockageLocalKo(calculerStockageLocalKo());
+      setDgFluxLocal(lireDgControleLocal());
+      setAnnoncesLocales(lireAnnoncesLocales());
+      setGrilleTarifs(getGrilleTarifaireComplete());
+      setTauxCDF(getTauxCDFActif());
+      setDesign(lireDesignLocal());
       try {
         setFileAttente(
           JSON.parse(localStorage.getItem("wenze_file_attente") || "[]")
@@ -507,6 +629,9 @@ export default function DashboardDG() {
     window.addEventListener("offline", majLigne);
     window.addEventListener("storage", onLocalSync);
     window.addEventListener("wenze-update", onLocalSync);
+    window.addEventListener("wenze-dg-update", onLocalSync);
+    window.addEventListener("wenze-tarifs-update", onLocalSync);
+    window.addEventListener("wenze-design-update", onLocalSync);
     window.addEventListener("wenze_annonces_updated", onLocalSync);
     window.addEventListener("wenze_abonnements_updated", onLocalSync);
 
@@ -524,6 +649,9 @@ export default function DashboardDG() {
         window.removeEventListener("offline", majLigne);
         window.removeEventListener("storage", onLocalSync);
         window.removeEventListener("wenze-update", onLocalSync);
+        window.removeEventListener("wenze-dg-update", onLocalSync);
+        window.removeEventListener("wenze-tarifs-update", onLocalSync);
+        window.removeEventListener("wenze-design-update", onLocalSync);
         window.removeEventListener("wenze_annonces_updated", onLocalSync);
         window.removeEventListener("wenze_abonnements_updated", onLocalSync);
       };
@@ -598,6 +726,9 @@ export default function DashboardDG() {
       window.removeEventListener("offline", majLigne);
       window.removeEventListener("storage", onLocalSync);
       window.removeEventListener("wenze-update", onLocalSync);
+      window.removeEventListener("wenze-dg-update", onLocalSync);
+      window.removeEventListener("wenze-tarifs-update", onLocalSync);
+      window.removeEventListener("wenze-design-update", onLocalSync);
       window.removeEventListener("wenze_annonces_updated", onLocalSync);
       window.removeEventListener("wenze_abonnements_updated", onLocalSync);
     };
@@ -630,7 +761,7 @@ export default function DashboardDG() {
     }
   }, [onglet]);
 
-  // ===== CALCULS — TOUS AVANT LE IF, SINON CRASH =====
+  // ===== CALCULS =====
   const paiementsPayes = paiements.filter(estPaye);
   const paiementsEnAttente = paiements.filter((p) => !estPaye(p));
   const premiers = paiements.filter(
@@ -669,7 +800,6 @@ export default function DashboardDG() {
   const volumeEstimeKo =
     Math.round(totalEnregistrementsServeur * 1.4 * 10) / 10;
 
-  // ===== FILTRE PERIODE =====
   const dansPeriode = (dateStr: string) => {
     if (!dateStr) return true;
     const d = new Date(dateStr).getTime();
@@ -759,7 +889,6 @@ export default function DashboardDG() {
   const sup = membres.filter((m) => m.role === "SUPERVISEUR");
   const amb = membres.filter((m) => m.role === "AMBASSADEUR");
 
-  // ===== ANTI-TRICHE : DOUBLON TELEPHONE =====
   const suspectsTombola = useMemo(() => {
     const comptes = new Map<string, number>();
     participants.forEach((p) => {
@@ -772,7 +901,6 @@ export default function DashboardDG() {
     });
   }, [participants]);
 
-  // ===== LOGISTIQUE : COUVERTURE DES 23 COMMUNES & RDC =====
   const statsZones = useMemo(() => {
     return COMMUNES_KIN.map((commune) => {
       const supsZone = sup.filter(
@@ -813,16 +941,14 @@ export default function DashboardDG() {
     return actives.size;
   }, [membres, boutiques, clients]);
 
-  // ===== DETTES / CACHEES =====
   const boutiquesCachees = boutiques.filter((b) => {
     const aPaye = paiements.some((p) => p.boutique_id === b.id && estPaye(p));
     if (aPaye) return false;
     const created = new Date(b.created_at || Date.now()).getTime();
     const jours = Math.floor((Date.now() - created) / 86400000);
-    return jours > Number(tarifs.freemium_jours || 30);
+    return jours > Number(grilleTarifs.freemium?.dureeJours || 30);
   });
 
-  // ===== STATS MEMBRE AU CLIC =====
   const statsMembre = (m: any) => {
     if (!m) return null;
     const code = m.code_pro || m.code_invitation || m.id;
@@ -872,6 +998,130 @@ export default function DashboardDG() {
     };
   };
   const statsSel = membreSelectionne ? statsMembre(membreSelectionne) : null;
+
+  // ===== ACTIONS SUR TARIFS LIB/PAIEMENT =====
+  const modifierPrixPalierLocal = (
+    palierId: PalierId,
+    dureeId: DureeId,
+    valStr: string
+  ) => {
+    const val = Math.max(0, Number(valStr || 0));
+    const cfgCourante = grilleTarifs.config;
+    const pCourant = cfgCourante.paliers?.[palierId] || {};
+    const nextCfg = {
+      ...cfgCourante,
+      tauxCDF,
+      paliers: {
+        ...cfgCourante.paliers,
+        [palierId]: {
+          ...pCourant,
+          ...(dureeId === "1j" ? { prix1j: val } : {}),
+          ...(dureeId === "7j" ? { prix7j: val } : {}),
+          ...(dureeId === "30j" ? { prix30j: val } : {}),
+        },
+      },
+    };
+    appliquerConfigTarifsDG(nextCfg, false);
+    setGrilleTarifs(getGrilleTarifaireComplete());
+  };
+
+  const modifierQuotaPalierLocal = (
+    palierId: PalierId,
+    champ: "imagesMax" | "videoCount" | "videoSecondes",
+    valStr: string
+  ) => {
+    const val = Math.max(0, Math.round(Number(valStr || 0)));
+    const cfgCourante = grilleTarifs.config;
+    const pCourant = cfgCourante.paliers?.[palierId] || {};
+    const nextCfg = {
+      ...cfgCourante,
+      tauxCDF,
+      paliers: {
+        ...cfgCourante.paliers,
+        [palierId]: {
+          ...pCourant,
+          [champ]: val,
+        },
+      },
+    };
+    appliquerConfigTarifsDG(nextCfg, false);
+    setGrilleTarifs(getGrilleTarifaireComplete());
+  };
+
+  const modifierPrixOccLocal = (offreId: string, valStr: string) => {
+    const val = Math.max(0, Number(valStr || 0));
+    const cfgCourante = grilleTarifs.config;
+    const nextCfg = {
+      ...cfgCourante,
+      tauxCDF,
+      occasionnel: {
+        ...(cfgCourante.occasionnel || {}),
+        [offreId]: val,
+      },
+    };
+    appliquerConfigTarifsDG(nextCfg, false);
+    setGrilleTarifs(getGrilleTarifaireComplete());
+  };
+
+  const reinitialiserTarifs = () => {
+    reinitialiserGrilleOfficielle(true);
+    setTauxCDF(getTauxCDFActif());
+    setGrilleTarifs(getGrilleTarifaireComplete());
+    show("↺ Grille tarifaire officielle restaurée");
+  };
+
+  // ===== ACTIONS SUR ANNONCES LOCALES (PUBLICATION / VENTE FLASH) =====
+  const basculerVisibiliteAnnonceLocale = (id: string, visible: boolean) => {
+    try {
+      const list = lireAnnoncesLocales();
+      const next = list.map((a: any) =>
+        String(a.id) === String(id)
+          ? {
+              ...a,
+              is_visible: visible,
+              is_public: visible,
+              masque: !visible,
+              statut: visible ? "actif" : "masque",
+            }
+          : a
+      );
+      localStorage.setItem("wenze_annonces_list", JSON.stringify(next));
+      setAnnoncesLocales(next);
+      pousserDgControle(
+        "publication",
+        `${visible ? "Publication activée" : "Publication masquée"} par DG (#${id})`,
+        { annonceId: id, visible }
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+      show(visible ? "✅ Publication visible" : "🔒 Publication masquée");
+    } catch {}
+  };
+
+  const basculerFlashAnnonceLocale = (id: string, flash: boolean) => {
+    try {
+      const list = lireAnnoncesLocales();
+      const next = list.map((a: any) =>
+        String(a.id) === String(id)
+          ? {
+              ...a,
+              venteFlash: flash,
+              flashSale: flash,
+              isFlash: flash,
+              flash,
+            }
+          : a
+      );
+      localStorage.setItem("wenze_annonces_list", JSON.stringify(next));
+      setAnnoncesLocales(next);
+      pousserDgControle(
+        "publication",
+        `${flash ? "Mise en Vente Flash" : "Retrait Vente Flash"} par DG (#${id})`,
+        { annonceId: id, venteFlash: flash }
+      );
+      window.dispatchEvent(new Event("wenze-update"));
+      show(flash ? "⚡ Activé en Vente Flash" : "Retiré de Vente Flash");
+    } catch {}
+  };
 
   // ===== CONNEXION & VERROUILLAGE DG =====
   const connexionDG = async () => {
@@ -1214,47 +1464,84 @@ export default function DashboardDG() {
     await charger();
   };
 
-  // ===== PARAMETRES, POLITIQUE & CHANGEMENT PIN =====
-  const sauvegarderParametres = async () => {
-    if (!supabase) return;
-    const payload = {
-      id: 1,
-      title: config.title,
-      slogan: config.slogan,
-      about: config.about,
-      whats: config.whats,
-      main: config.main,
-      btn: config.btn,
-      taux_cdf: Number(tauxCDF),
-      commission_amb_pct: Number(commissionAmb),
-      tarifs_json: tarifs,
-      telegram_chat_id: telegramChatId.trim(),
-      telegram_bot_token: telegramToken.trim(),
-      politique_notes: politiqueNotes,
-    };
+  // ===== SAUVEGARDE DESIGN & PARAMETRES =====
+  const enregistrerDesignLocal = (nextDesign: DesignConfigDG) => {
+    setDesign(nextDesign);
+    appliquerDesignDOM(nextDesign);
+    try {
+      localStorage.setItem("wenze_theme_design", JSON.stringify(nextDesign));
+      window.dispatchEvent(new Event("wenze-design-update"));
+      window.dispatchEvent(new Event("wenze-update"));
+    } catch {}
+  };
 
-    const { error } = await supabase.from("config_publique").upsert(payload);
-    if (error) {
-      setNbErreursSync((e) => e + 1);
-      return show("❌ Erreur sauvegarde : " + error.message);
-    }
+  const sauvegarderParametres = async () => {
+    const grilleAAppliquer = {
+      ...grilleTarifs.config,
+      tauxCDF: Number(tauxCDF),
+    };
+    appliquerConfigTarifsDG(grilleAAppliquer, true);
+    setGrilleTarifs(getGrilleTarifaireComplete());
+    enregistrerDesignLocal(design);
 
     const horodatage = new Date().toLocaleString("fr-FR");
     setDerniereSauvegarde(horodatage);
     try {
       localStorage.setItem("wenze_derniere_sauvegarde", horodatage);
+      localStorage.setItem(
+        "wenze_config_publique",
+        JSON.stringify({
+          title: config.title,
+          slogan: config.slogan,
+          about: config.about,
+          whats: config.whats,
+          main: design.main,
+          btn: design.btn,
+          titreFlashVente: config.titreFlashVente,
+          tauxCDF: Number(tauxCDF),
+        })
+      );
       setStockageLocalKo(calculerStockageLocalKo());
     } catch {}
 
-    await ecrireJournalDG("MAJ_PARAMETRES", "CONFIG", 1, {
+    if (supabase) {
+      const payload = {
+        id: 1,
+        title: config.title,
+        slogan: config.slogan,
+        about: config.about,
+        whats: config.whats,
+        main: design.main,
+        btn: design.btn,
+        titre_flash_vente: config.titreFlashVente,
+        taux_cdf: Number(tauxCDF),
+        commission_amb_pct: Number(commissionAmb),
+        tarifs_json: {
+          grille_paiement: grilleAAppliquer,
+          design,
+        },
+        telegram_chat_id: telegramChatId.trim(),
+        telegram_bot_token: telegramToken.trim(),
+        politique_notes: politiqueNotes,
+      };
+
+      const { error } = await supabase.from("config_publique").upsert(payload);
+      if (error) {
+        setNbErreursSync((e) => e + 1);
+        return show("⚠️ Sauvegardé localement, erreur Supabase : " + error.message);
+      }
+    }
+
+    await ecrireJournalDG("MAJ_PARAMETRES_TARIFS_DESIGN", "CONFIG", 1, {
       taux_cdf: tauxCDF,
       commission_amb_pct: commissionAmb,
+      design,
     });
     void envoyerAlerteTelegram(
-      "Paramètres WENZE mis à jour",
-      `Taux : 1 USD = ${tauxCDF} CDF\nCommission Ambassadeur : ${commissionAmb}%`
+      "Paramètres, Tarifs & Design mis à jour",
+      `Taux : 1 USD = ${tauxCDF} CDF\nThème : ${design.theme} • Couleur : ${design.main}`
     );
-    show("✅ Paramètres enregistrés");
+    show("✅ Tarifs, design & paramètres enregistrés");
     await charger();
   };
 
@@ -1327,21 +1614,16 @@ export default function DashboardDG() {
       date: new Date().toISOString(),
       tauxCDF,
       commissionAmb,
-      tarifs,
+      grilleTarifs: grilleTarifs.config,
+      design,
+      dgFluxLocal,
+      annoncesLocales,
       membres,
       boutiques,
       clients,
       paiements,
       commissions,
       tombolaCfg,
-      serveurStats: {
-        latenceMs,
-        nbRequetesSync,
-        nbErreursSync,
-        totalEnregistrementsServeur,
-        volumeEstimeKo,
-        stockageLocalKo,
-      },
     };
     const blob = new Blob([JSON.stringify(snapshot, null, 2)], {
       type: "application/json",
@@ -1423,7 +1705,6 @@ export default function DashboardDG() {
           )}
         </div>
 
-        {/* MODAL OTP TELEGRAM */}
         {showTelegramModal && (
           <div className="fixed inset-0 bg-black/80 flex items-center justify-center p-4 z-50">
             <div className="w-full max-w-[380px] bg-[#181B22] border border-white/15 rounded-3xl p-6">
@@ -1508,14 +1789,35 @@ export default function DashboardDG() {
     return matchType && matchQ;
   });
 
-  // ===== BUREAU DG OUVERT =====
+  const fluxFiltre = dgFluxLocal.filter((ev: any) => {
+    const okCat = filtreFlux === "TOUS" || ev.categorie === filtreFlux;
+    const okQ =
+      !q ||
+      String(ev.resume || "").toLowerCase().includes(q) ||
+      String(ev.categorie || "").toLowerCase().includes(q);
+    return okCat && okQ;
+  });
+
+  const policeStyle =
+    design.font === "serif"
+      ? "font-serif"
+      : design.font === "mono"
+      ? "font-mono"
+      : "font-sans";
+
   return (
-    <div className="min-h-screen bg-[#F5F6F8] text-gray-900 pb-24">
+    <div
+      style={{
+        backgroundColor: design.fond,
+        color: design.texte,
+      }}
+      className={`min-h-screen pb-24 transition-colors ${policeStyle}`}
+    >
       {/* BARRE SUPERIEURE EXÉCUTIVE */}
       <header className="sticky top-0 z-30 bg-[#111318] text-white px-4 py-3 shadow-md">
         <div className="max-w-5xl mx-auto flex items-center justify-between gap-2">
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <span className="font-black text-base tracking-tight">
                 👑 {config.title || "WENZE"} — BUREAU DG
               </span>
@@ -1533,6 +1835,9 @@ export default function DashboardDG() {
                   ⚡ {latenceMs} ms
                 </span>
               )}
+              <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-orange-500/20 text-orange-300">
+                📡 {dgFluxLocal.length} flux
+              </span>
             </div>
             <p className="text-[11px] text-gray-400">
               1 USD = {tauxCDF.toLocaleString("fr-FR")} CDF • Comm. Amb :{" "}
@@ -1569,13 +1874,21 @@ export default function DashboardDG() {
               id={"onglet-" + tab}
               type="button"
               onClick={() => setOnglet(tab)}
+              style={
+                onglet === tab
+                  ? { backgroundColor: design.main, color: "#FFFFFF" }
+                  : undefined
+              }
               className={`px-3 py-1.5 rounded-full text-xs font-black whitespace-nowrap transition ${
                 onglet === tab
-                  ? "bg-[#FF6B00] text-black"
+                  ? ""
                   : "bg-white/10 text-gray-300 hover:bg-white/20"
               }`}
             >
               {tab}
+              {tab === "CONTROLE" && dgFluxLocal.length > 0
+                ? ` (${dgFluxLocal.length})`
+                : ""}
               {tab === "PAIEMENTS" && paiementsEnAttente.length > 0
                 ? ` (${paiementsEnAttente.length})`
                 : ""}
@@ -1600,8 +1913,9 @@ export default function DashboardDG() {
           <input
             value={recherche}
             onChange={(e) => setRecherche(e.target.value)}
-            placeholder="🔍 Rechercher membre, code pro, boutique, commune, province, téléphone..."
-            className="flex-1 bg-white border border-gray-200 rounded-2xl px-4 py-2.5 text-xs font-medium"
+            placeholder="🔍 Rechercher membre, code pro, boutique, commune, province, téléphone, événement..."
+            style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+            className="flex-1 border border-gray-200 px-4 py-2.5 text-xs font-medium"
           />
           {recherche && (
             <button
@@ -1614,7 +1928,7 @@ export default function DashboardDG() {
           )}
         </div>
 
-        {/* ===== 1. DASHBOARD EXÉCUTIF & CONSOMMATION SERVEUR ===== */}
+        {/* ===== 1. DASHBOARD EXÉCUTIF ===== */}
         {onglet === "DASH" && (
           <div className="space-y-4">
             <div className="flex items-center justify-between flex-wrap gap-2">
@@ -1640,7 +1954,10 @@ export default function DashboardDG() {
             </div>
 
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-              <div className="bg-white p-4 rounded-2xl border">
+              <div
+                style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+                className="p-4 border"
+              >
                 <p className="text-[11px] text-gray-500 font-bold">
                   Revenu Total (CDF)
                 </p>
@@ -1652,7 +1969,10 @@ export default function DashboardDG() {
                 </p>
               </div>
 
-              <div className="bg-white p-4 rounded-2xl border">
+              <div
+                style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+                className="p-4 border"
+              >
                 <p className="text-[11px] text-gray-500 font-bold">
                   Bénéfice Net WENZE
                 </p>
@@ -1665,7 +1985,10 @@ export default function DashboardDG() {
                 </p>
               </div>
 
-              <div className="bg-white p-4 rounded-2xl border">
+              <div
+                style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+                className="p-4 border"
+              >
                 <p className="text-[11px] text-gray-500 font-bold">
                   Réseau RDC ({provincesCouvertesRDC}/26 prov.)
                 </p>
@@ -1678,7 +2001,10 @@ export default function DashboardDG() {
                 </p>
               </div>
 
-              <div className="bg-white p-4 rounded-2xl border">
+              <div
+                style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+                className="p-4 border"
+              >
                 <p className="text-[11px] text-gray-500 font-bold">
                   Force Terrain &amp; Alertes
                 </p>
@@ -1692,10 +2018,13 @@ export default function DashboardDG() {
               </div>
             </div>
 
-            {/* CONSOMMATION SERVEUR & CONTRÔLE TECHNIQUE */}
-            <div className="bg-white p-4 rounded-2xl border space-y-3">
+            {/* CONSOMMATION SERVEUR */}
+            <div
+              style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+              className="p-4 border space-y-3"
+            >
               <div className="flex items-center justify-between flex-wrap gap-2">
-                <h3 className="text-xs font-black uppercase tracking-wider text-gray-800">
+                <h3 className="text-xs font-black uppercase tracking-wider">
                   🖥️ Statistiques Consommation Serveur &amp; Contrôle Flux
                 </h3>
                 <span className="text-[11px] font-bold text-gray-500">
@@ -1706,7 +2035,7 @@ export default function DashboardDG() {
               </div>
 
               <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs">
-                <div className="bg-gray-50 p-3 rounded-xl border">
+                <div className="bg-gray-50/80 text-gray-900 p-3 rounded-xl border">
                   <span className="text-[11px] text-gray-500 block">
                     Latence Réponse Serveur
                   </span>
@@ -1718,13 +2047,11 @@ export default function DashboardDG() {
                   </span>
                 </div>
 
-                <div className="bg-gray-50 p-3 rounded-xl border">
+                <div className="bg-gray-50/80 text-gray-900 p-3 rounded-xl border">
                   <span className="text-[11px] text-gray-500 block">
                     Requêtes &amp; Erreurs Session
                   </span>
-                  <b className="text-base font-black">
-                    {nbRequetesSync} req.
-                  </b>
+                  <b className="text-base font-black">{nbRequetesSync} req.</b>
                   <span
                     className={`text-[10px] font-bold block ${
                       nbErreursSync > 0 ? "text-red-600" : "text-emerald-600"
@@ -1734,7 +2061,7 @@ export default function DashboardDG() {
                   </span>
                 </div>
 
-                <div className="bg-gray-50 p-3 rounded-xl border">
+                <div className="bg-gray-50/80 text-gray-900 p-3 rounded-xl border">
                   <span className="text-[11px] text-gray-500 block">
                     Volume Lignes &amp; Estimation DB
                   </span>
@@ -1746,68 +2073,166 @@ export default function DashboardDG() {
                   </span>
                 </div>
 
-                <div className="bg-gray-50 p-3 rounded-xl border">
+                <div className="bg-gray-50/80 text-gray-900 p-3 rounded-xl border">
                   <span className="text-[11px] text-gray-500 block">
                     Cache Local &amp; File Hors-Ligne
                   </span>
-                  <b className="text-base font-black">
-                    {stockageLocalKo} Ko
-                  </b>
+                  <b className="text-base font-black">{stockageLocalKo} Ko</b>
                   <span className="text-[10px] text-amber-700 font-bold block">
                     {fileAttente.length} opération(s) en file
                   </span>
                 </div>
               </div>
+            </div>
+          </div>
+        )}
 
-              <div className="text-[11px] text-gray-600 bg-[#FFFBF0] border border-amber-200/70 rounded-xl p-2.5 flex flex-wrap gap-x-4 gap-y-1">
-                <span>
-                  Annonces : <b>{annonces.length}</b>
-                </span>
-                <span>
-                  Journal audit : <b>{journal.length}</b>
-                </span>
-                <span>
-                  Commissions : <b>{commissions.length}</b>
-                </span>
-                <span>
-                  Problèmes : <b>{problemes.length}</b>
-                </span>
+        {/* ===== 2. CONTRÔLE TEMPS RÉEL (wenze_dg_controle + PUBLICATIONS LOCALES) ===== */}
+        {onglet === "CONTROLE" && (
+          <div className="space-y-4">
+            <div
+              style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+              className="p-4 border space-y-3"
+            >
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <h2 className="font-black text-sm">
+                  📡 Flux Direct wenze_dg_controle ({fluxFiltre.length})
+                </h2>
+                <div className="flex flex-wrap gap-1">
+                  {["TOUS", "compte", "publication", "boutique", "paiement", "moderation"].map(
+                    (cat) => (
+                      <button
+                        key={cat}
+                        type="button"
+                        onClick={() => setFiltreFlux(cat)}
+                        className={`px-2.5 py-1 rounded-lg text-[10px] font-black uppercase ${
+                          filtreFlux === cat
+                            ? "bg-black text-white"
+                            : "bg-gray-100 text-gray-700"
+                        }`}
+                      >
+                        {cat}
+                      </button>
+                    )
+                  )}
+                </div>
+              </div>
+
+              <div className="space-y-2 max-h-80 overflow-y-auto">
+                {fluxFiltre.length === 0 ? (
+                  <p className="text-xs text-gray-500">
+                    Aucun événement enregistré dans wenze_dg_controle pour ce filtre.
+                  </p>
+                ) : (
+                  fluxFiltre.map((ev: any) => (
+                    <div
+                      key={ev.id}
+                      className="border rounded-xl p-2.5 text-xs flex justify-between items-start gap-2"
+                    >
+                      <div>
+                        <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-orange-100 text-orange-800 mr-2">
+                          {ev.categorie}
+                        </span>
+                        <b>{ev.resume}</b>
+                        {ev.montantUSD ? (
+                          <span className="ml-2 text-emerald-700 font-bold">
+                            ({usd(Number(ev.montantUSD))} / {ev.montantCDF || ""})
+                          </span>
+                        ) : null}
+                      </div>
+                      <span className="text-[10px] text-gray-400 whitespace-nowrap">
+                        {ev.date
+                          ? new Date(ev.date).toLocaleTimeString("fr-FR")
+                          : ""}
+                      </span>
+                    </div>
+                  ))
+                )}
               </div>
             </div>
 
-            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-              <div className="bg-white p-4 rounded-2xl border">
-                <p className="text-xs font-black">Abonnements Payés</p>
-                <p className="text-xs text-gray-600 mt-2">
-                  • Premiers : <b>{premiers.length}</b>
-                  <br />• Occasionnels : <b>{occasionnels.length}</b>
-                  <br />• Renouvellements : <b>{renouvellements.length}</b>
-                </p>
-              </div>
-
-              <div className="bg-white p-4 rounded-2xl border">
-                <p className="text-xs font-black">Surveillance &amp; Conformité</p>
-                <p className="text-xs text-gray-600 mt-2">
-                  • Suspects doublons Tombola :{" "}
-                  <b className="text-red-600">{suspectsTombola.length}</b>
-                  <br />• Problèmes signalés : <b>{problemes.length}</b>
-                  <br />• Commissions en attente :{" "}
-                  <b>{totalCommissionsEnAttente.toLocaleString("fr-FR")} FC</b>
-                </p>
-              </div>
-
-              <div className="bg-white p-4 rounded-2xl border">
-                <p className="text-xs font-black">Politique Opérationnelle</p>
-                <p className="text-xs text-gray-600 mt-2">{politiqueNotes}</p>
+            <div
+              style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+              className="p-4 border space-y-3"
+            >
+              <h3 className="font-black text-sm">
+                🛒 Contrôle Direct Publications &amp; Vente Flash ({annoncesLocales.length})
+              </h3>
+              <div className="space-y-2">
+                {annoncesLocales.slice(0, 20).map((a: any) => {
+                  const estVisible =
+                    a.is_visible !== false &&
+                    a.is_public !== false &&
+                    !a.masque;
+                  const estFlash = Boolean(
+                    a.venteFlash || a.flashSale || a.isFlash || a.flash
+                  );
+                  return (
+                    <div
+                      key={a.id}
+                      className="border rounded-xl p-3 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div>
+                        <b>{a.titre || "Publication"}</b> •{" "}
+                        <span className="font-bold text-orange-600">
+                          {usd(Number(a.prixUSD ?? a.prix ?? 0))} (
+                          {toCDFString(Number(a.prixUSD ?? a.prix ?? 0))})
+                        </span>
+                        <p className="text-[11px] text-gray-500">
+                          {a.province || "Kinshasa"}
+                          {a.commune ? ` • ${a.commune}` : ""} •{" "}
+                          {estVisible ? "Visible" : "Masquée"}
+                        </p>
+                      </div>
+                      <div className="flex gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            basculerFlashAnnonceLocale(
+                              String(a.id),
+                              !estFlash
+                            )
+                          }
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold ${
+                            estFlash
+                              ? "bg-amber-400 text-black"
+                              : "bg-gray-100 text-gray-800"
+                          }`}
+                        >
+                          {estFlash ? "⚡ Flash ON" : "⚡ Flash"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            basculerVisibiliteAnnonceLocale(
+                              String(a.id),
+                              !estVisible
+                            )
+                          }
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold ${
+                            estVisible
+                              ? "bg-red-100 text-red-700"
+                              : "bg-emerald-600 text-white"
+                          }`}
+                        >
+                          {estVisible ? "Masquer" : "Publier"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           </div>
         )}
 
-        {/* ===== 2. MEMBRES (SUPERVISEURS & AMBASSADEURS) ===== */}
+        {/* ===== 3. MEMBRES ===== */}
         {onglet === "MEMBRES" && (
           <div className="space-y-4">
-            <div className="bg-white p-4 rounded-2xl border space-y-3">
+            <div
+              style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+              className="p-4 border space-y-3"
+            >
               <h2 className="font-black text-sm">
                 ➕ Créer un Superviseur ou Ambassadeur (RDC)
               </h2>
@@ -1816,18 +2241,18 @@ export default function DashboardDG() {
                   value={nomNouveau}
                   onChange={(e) => setNomNouveau(e.target.value)}
                   placeholder="Nom complet"
-                  className="border rounded-xl px-3 py-2 text-xs"
+                  className="border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
                 />
                 <input
                   value={telNouveau}
                   onChange={(e) => setTelNouveau(e.target.value)}
                   placeholder="WhatsApp (+243...)"
-                  className="border rounded-xl px-3 py-2 text-xs"
+                  className="border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
                 />
                 <select
                   value={provinceNouveau}
                   onChange={(e) => setProvinceNouveau(e.target.value)}
-                  className="border rounded-xl px-3 py-2 text-xs"
+                  className="border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
                 >
                   {PROVINCES_RDC.map((pr) => (
                     <option key={pr} value={pr}>
@@ -1838,7 +2263,7 @@ export default function DashboardDG() {
                 <select
                   value={communeNouveau}
                   onChange={(e) => setCommuneNouveau(e.target.value)}
-                  className="border rounded-xl px-3 py-2 text-xs"
+                  className="border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
                 >
                   {COMMUNES_KIN.map((c) => (
                     <option key={c} value={c}>
@@ -1849,7 +2274,7 @@ export default function DashboardDG() {
                 <select
                   value={roleNouveau}
                   onChange={(e) => setRoleNouveau(e.target.value)}
-                  className="border rounded-xl px-3 py-2 text-xs font-bold"
+                  className="border rounded-xl px-3 py-2 text-xs font-bold text-gray-900 bg-white"
                 >
                   <option value="SUPERVISEUR">SUPERVISEUR</option>
                   <option value="AMBASSADEUR">AMBASSADEUR</option>
@@ -1858,14 +2283,15 @@ export default function DashboardDG() {
               <button
                 type="button"
                 onClick={() => void creerMembre(false)}
-                className="bg-black text-white px-4 py-2.5 rounded-xl text-xs font-black"
+                style={{ backgroundColor: design.btn }}
+                className="text-white px-4 py-2.5 rounded-xl text-xs font-black"
               >
                 Créer &amp; Générer Code Pro
               </button>
             </div>
 
             {statsSel && membreSelectionne && (
-              <div className="bg-orange-50 border border-orange-200 p-4 rounded-2xl">
+              <div className="bg-orange-50 border border-orange-200 text-gray-900 p-4 rounded-2xl">
                 <div className="flex justify-between items-center">
                   <h3 className="font-black text-sm">
                     📈 Performance : {membreSelectionne.nom} (
@@ -1895,7 +2321,8 @@ export default function DashboardDG() {
               {membresFiltres.map((m) => (
                 <div
                   key={m.id}
-                  className="bg-white p-3.5 rounded-2xl border flex flex-wrap items-center justify-between gap-2"
+                  style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+                  className="p-3.5 border flex flex-wrap items-center justify-between gap-2"
                 >
                   <div
                     onClick={() => setMembreSelectionne(m)}
@@ -1905,7 +2332,7 @@ export default function DashboardDG() {
                       {m.nom}{" "}
                       <span className="text-orange-600">({m.code_pro})</span>
                     </p>
-                    <p className="text-[11px] text-gray-500">
+                    <p className="text-[11px] opacity-75">
                       {m.role} • {m.commune} ({m.province || "RDC"}) •{" "}
                       {m.telephone} • Statut : <b>{m.statut}</b>
                     </p>
@@ -1934,7 +2361,7 @@ export default function DashboardDG() {
           </div>
         )}
 
-        {/* ===== 3. BOUTIQUES ===== */}
+        {/* ===== 4. BOUTIQUES ===== */}
         {onglet === "BOUTIQUES" && (
           <div className="space-y-2">
             <h2 className="font-black text-sm">
@@ -1943,13 +2370,14 @@ export default function DashboardDG() {
             {boutiquesFiltrees.map((b) => (
               <div
                 key={b.id}
-                className="bg-white p-3.5 rounded-2xl border flex flex-wrap items-center justify-between gap-2"
+                style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+                className="p-3.5 border flex flex-wrap items-center justify-between gap-2"
               >
                 <div>
                   <p className="font-black text-xs">
                     {b.nomEtablissement || b.nom || "Boutique"}
                   </p>
-                  <p className="text-[11px] text-gray-500">
+                  <p className="text-[11px] opacity-75">
                     {b.commune} ({b.province || "RDC"}) •{" "}
                     {b.telephone || b.whatsapp} • Statut : <b>{b.statut}</b>
                   </p>
@@ -1977,7 +2405,7 @@ export default function DashboardDG() {
           </div>
         )}
 
-        {/* ===== 4. CLIENTS ===== */}
+        {/* ===== 5. CLIENTS ===== */}
         {onglet === "CLIENTS" && (
           <div className="space-y-2">
             <h2 className="font-black text-sm">
@@ -1986,11 +2414,12 @@ export default function DashboardDG() {
             {clientsFiltres.map((c) => (
               <div
                 key={c.id}
-                className="bg-white p-3.5 rounded-2xl border flex items-center justify-between"
+                style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+                className="p-3.5 border flex items-center justify-between"
               >
                 <div>
                   <p className="font-black text-xs">{c.nom || "Client"}</p>
-                  <p className="text-[11px] text-gray-500">
+                  <p className="text-[11px] opacity-75">
                     {c.commune} ({c.province || "RDC"}) • {c.telephone} •
                     Statut : <b>{c.statut}</b>
                   </p>
@@ -2009,7 +2438,7 @@ export default function DashboardDG() {
           </div>
         )}
 
-        {/* ===== 5. PAIEMENTS & COMMISSIONS ===== */}
+        {/* ===== 6. PAIEMENTS & COMMISSIONS ===== */}
         {onglet === "PAIEMENTS" && (
           <div className="space-y-4">
             <div className="flex flex-wrap gap-1.5">
@@ -2025,7 +2454,7 @@ export default function DashboardDG() {
                   type="button"
                   onClick={() => setFiltreType(f)}
                   className={`px-3 py-1.5 rounded-xl text-xs font-black ${
-                    filtreType === f ? "bg-black text-white" : "bg-white border"
+                    filtreType === f ? "bg-black text-white" : "bg-white border text-gray-900"
                   }`}
                 >
                   {f}
@@ -2037,14 +2466,15 @@ export default function DashboardDG() {
               {paiementsFiltres.map((p) => (
                 <div
                   key={p.id}
-                  className="bg-white p-3.5 rounded-2xl border flex flex-wrap items-center justify-between gap-2"
+                  style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+                  className="p-3.5 border flex flex-wrap items-center justify-between gap-2"
                 >
                   <div>
                     <p className="font-black text-xs">
                       {Number(p.montant || 0).toLocaleString("fr-FR")} CDF —{" "}
                       {typePaiement(p)}
                     </p>
-                    <p className="text-[11px] text-gray-500">
+                    <p className="text-[11px] opacity-75">
                       Statut : <b>{p.statut}</b> • Réf : {p.reference || p.id}
                     </p>
                   </div>
@@ -2053,7 +2483,7 @@ export default function DashboardDG() {
                       <button
                         type="button"
                         onClick={() => setShowPreuve(p)}
-                        className="bg-gray-100 px-3 py-1.5 rounded-xl text-[11px] font-bold"
+                        className="bg-gray-100 text-gray-900 px-3 py-1.5 rounded-xl text-[11px] font-bold"
                       >
                         Preuve
                       </button>
@@ -2080,7 +2510,8 @@ export default function DashboardDG() {
                 {commissions.map((c) => (
                   <div
                     key={c.id}
-                    className="bg-white p-3 rounded-2xl border flex items-center justify-between"
+                    style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+                    className="p-3 border flex items-center justify-between"
                   >
                     <div className="text-xs">
                       <b>
@@ -2108,10 +2539,247 @@ export default function DashboardDG() {
           </div>
         )}
 
-        {/* ===== 6. ANNONCES & DIFFUSION ===== */}
+        {/* ===== 7. TARIFS OFFICIELS (lib/paiement.ts) MODIFIABLES EN DIRECT ===== */}
+        {onglet === "TARIFS" && (
+          <div className="space-y-4">
+            <div
+              style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+              className="p-4 border space-y-3"
+            >
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div>
+                  <h2 className="font-black text-sm">
+                    💵 Grille Tarifaire lib/paiement.ts (Modifiable en direct)
+                  </h2>
+                  <p className="text-[11px] opacity-75">
+                    0 % commission • Max {grilleTarifs.maxAnnoncesActives} actives •
+                    Freemium : {grilleTarifs.freemium.maxImages} img /{" "}
+                    {grilleTarifs.freemium.dureeJours}j
+                  </p>
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={reinitialiserTarifs}
+                    className="bg-gray-100 text-gray-900 px-3 py-2 rounded-xl text-xs font-bold"
+                  >
+                    ↺ Réinitialiser
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void sauvegarderParametres()}
+                    style={{ backgroundColor: design.btn }}
+                    className="text-white px-4 py-2 rounded-xl text-xs font-black"
+                  >
+                    Enregistrer Tarifs
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                <div>
+                  <label className="text-[11px] font-bold">
+                    Taux 1 USD → CDF actif
+                  </label>
+                  <input
+                    type="number"
+                    value={tauxCDF}
+                    onChange={(e) => {
+                      const v = Math.max(1, Number(e.target.value || 2300));
+                      setTauxCDF(v);
+                      appliquerConfigTarifsDG(
+                        { ...grilleTarifs.config, tauxCDF: v },
+                        false
+                      );
+                      setGrilleTarifs(getGrilleTarifaireComplete());
+                    }}
+                    className="w-full mt-1 border rounded-xl px-3 py-2 text-xs font-black text-gray-900 bg-white"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] font-bold">
+                    Commission Ambassadeur (%)
+                  </label>
+                  <input
+                    type="number"
+                    value={commissionAmb}
+                    onChange={(e) => setCommissionAmb(Number(e.target.value))}
+                    className="w-full mt-1 border rounded-xl px-3 py-2 text-xs font-black text-gray-900 bg-white"
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* PALIERS ABONNEMENT */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+              {grilleTarifs.paliers.map((p: any) => {
+                const pid = p.id as PalierId;
+                const d1 = p.durees.find((x: any) => x.id === "1j");
+                const d7 = p.durees.find((x: any) => x.id === "7j");
+                const d30 = p.durees.find((x: any) => x.id === "30j");
+                return (
+                  <div
+                    key={pid}
+                    style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+                    className="p-4 border space-y-2.5"
+                  >
+                    <div className="flex justify-between items-center">
+                      <span className="font-black text-sm">
+                        {p.badge} {p.nom}
+                      </span>
+                      <span className="text-[11px] font-bold text-orange-600">
+                        {usd(d30?.prixUSD ?? p.prixUSD)} / 30j
+                      </span>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 text-xs">
+                      <div>
+                        <label className="text-[10px] font-bold">1j ($)</label>
+                        <input
+                          type="number"
+                          step="0.1"
+                          value={d1?.prixUSD ?? 0}
+                          onChange={(e) =>
+                            modifierPrixPalierLocal(pid, "1j", e.target.value)
+                          }
+                          className="w-full border rounded-lg px-2 py-1.5 text-xs font-bold text-gray-900 bg-white mt-0.5"
+                        />
+                        <span className="text-[9px] opacity-70 block mt-0.5">
+                          {toCDFString(d1?.prixUSD ?? 0)}
+                        </span>
+                      </div>
+
+                      <div>
+                        <label className="text-[10px] font-bold">7j ($)</label>
+                        <input
+                          type="number"
+                          step="0.5"
+                          value={d7?.prixUSD ?? 0}
+                          onChange={(e) =>
+                            modifierPrixPalierLocal(pid, "7j", e.target.value)
+                          }
+                          className="w-full border rounded-lg px-2 py-1.5 text-xs font-bold text-gray-900 bg-white mt-0.5"
+                        />
+                        <span className="text-[9px] opacity-70 block mt-0.5">
+                          {toCDFString(d7?.prixUSD ?? 0)}
+                        </span>
+                      </div>
+
+                      <div>
+                        <label className="text-[10px] font-bold">30j ($)</label>
+                        <input
+                          type="number"
+                          step="0.5"
+                          value={d30?.prixUSD ?? 0}
+                          onChange={(e) =>
+                            modifierPrixPalierLocal(pid, "30j", e.target.value)
+                          }
+                          className="w-full border rounded-lg px-2 py-1.5 text-xs font-bold text-gray-900 bg-white mt-0.5"
+                        />
+                        <span className="text-[9px] opacity-70 block mt-0.5">
+                          {toCDFString(d30?.prixUSD ?? 0)}
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-3 gap-2 text-xs pt-1 border-t">
+                      <div>
+                        <label className="text-[10px] font-bold">Img max</label>
+                        <input
+                          type="number"
+                          value={p.imagesMax}
+                          onChange={(e) =>
+                            modifierQuotaPalierLocal(
+                              pid,
+                              "imagesMax",
+                              e.target.value
+                            )
+                          }
+                          className="w-full border rounded-lg px-2 py-1 text-xs text-gray-900 bg-white mt-0.5"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-bold">Vidéos</label>
+                        <input
+                          type="number"
+                          value={p.videoCount}
+                          onChange={(e) =>
+                            modifierQuotaPalierLocal(
+                              pid,
+                              "videoCount",
+                              e.target.value
+                            )
+                          }
+                          className="w-full border rounded-lg px-2 py-1 text-xs text-gray-900 bg-white mt-0.5"
+                        />
+                      </div>
+                      <div>
+                        <label className="text-[10px] font-bold">Durée (s)</label>
+                        <input
+                          type="number"
+                          value={p.videoSecondes}
+                          onChange={(e) =>
+                            modifierQuotaPalierLocal(
+                              pid,
+                              "videoSecondes",
+                              e.target.value
+                            )
+                          }
+                          className="w-full border rounded-lg px-2 py-1 text-xs text-gray-900 bg-white mt-0.5"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* BOOSTS OCCASIONNELS */}
+            <div
+              style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+              className="p-4 border space-y-3"
+            >
+              <h3 className="font-black text-xs">
+                ⚡ Boosts Flash Occasionnels (Modifiables en direct)
+              </h3>
+              <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2.5">
+                {grilleTarifs.occasionnel.map((o: any) => (
+                  <div key={o.id} className="border rounded-xl p-3 space-y-1.5">
+                    <div className="flex justify-between items-center text-xs font-black">
+                      <span>
+                        {o.badge} {o.label}
+                      </span>
+                      <span className="text-orange-600">{usd(o.prixUSD)}</span>
+                    </div>
+                    <p className="text-[10px] opacity-75">{o.usage}</p>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="number"
+                        step="0.1"
+                        value={o.prixUSD}
+                        onChange={(e) =>
+                          modifierPrixOccLocal(o.id, e.target.value)
+                        }
+                        className="w-24 border rounded-lg px-2 py-1 text-xs font-bold text-gray-900 bg-white"
+                      />
+                      <span className="text-[11px] font-bold">
+                        $ • {toCDFString(o.prixUSD)}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ===== 8. ANNONCES & DIFFUSION ===== */}
         {onglet === "ANNONCES" && (
           <div className="space-y-4">
-            <div className="bg-white p-4 rounded-2xl border space-y-3">
+            <div
+              style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+              className="p-4 border space-y-3"
+            >
               <h2 className="font-black text-sm">
                 📢 Diffuser une note ou alerte interne
               </h2>
@@ -2119,20 +2787,20 @@ export default function DashboardDG() {
                 value={titreAnnonce}
                 onChange={(e) => setTitreAnnonce(e.target.value)}
                 placeholder="Titre de l'annonce"
-                className="w-full border rounded-xl px-3 py-2 text-xs"
+                className="w-full border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
               />
               <textarea
                 value={msgAnnonce}
                 onChange={(e) => setMsgAnnonce(e.target.value)}
                 placeholder="Message..."
                 rows={3}
-                className="w-full border rounded-xl px-3 py-2 text-xs"
+                className="w-full border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
               />
               <div className="flex flex-wrap gap-2">
                 <select
                   value={cibleAnnonce}
                   onChange={(e) => setCibleAnnonce(e.target.value)}
-                  className="border rounded-xl px-3 py-2 text-xs font-bold"
+                  className="border rounded-xl px-3 py-2 text-xs font-bold text-gray-900 bg-white"
                 >
                   <option value="TOUS">TOUS</option>
                   <option value="SUPERVISEUR">SUPERVISEURS</option>
@@ -2143,12 +2811,13 @@ export default function DashboardDG() {
                   value={personneAnnonce}
                   onChange={(e) => setPersonneAnnonce(e.target.value)}
                   placeholder="Code Pro ciblé (optionnel)"
-                  className="flex-1 border rounded-xl px-3 py-2 text-xs"
+                  className="flex-1 border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
                 />
                 <button
                   type="button"
                   onClick={() => void publierAnnonceDG()}
-                  className="bg-black text-white px-4 py-2 rounded-xl text-xs font-black"
+                  style={{ backgroundColor: design.btn }}
+                  className="text-white px-4 py-2 rounded-xl text-xs font-black"
                 >
                   Envoyer
                 </button>
@@ -2159,20 +2828,24 @@ export default function DashboardDG() {
               {annonces.map((a) => (
                 <div
                   key={a.id}
-                  className="bg-white p-3 rounded-2xl border text-xs"
+                  style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+                  className="p-3 border text-xs"
                 >
                   <b>{a.titre || "Annonce"}</b> —{" "}
-                  <span className="text-gray-500">{a.statut || "ACTIVE"}</span>
+                  <span className="opacity-70">{a.statut || "ACTIVE"}</span>
                 </div>
               ))}
             </div>
           </div>
         )}
 
-        {/* ===== 7. TOMBOLA & ANTI-TRICHE ===== */}
+        {/* ===== 9. TOMBOLA & ANTI-TRICHE ===== */}
         {onglet === "TOMBOLA" && (
           <div className="space-y-4">
-            <div className="bg-white p-4 rounded-2xl border space-y-3">
+            <div
+              style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+              className="p-4 border space-y-3"
+            >
               <div className="flex items-center justify-between">
                 <h2 className="font-black text-sm">
                   🎁 Tombola ({tombolaCfg.statut || "FERMEE"})
@@ -2190,7 +2863,7 @@ export default function DashboardDG() {
                     setTombolaCfg({ ...tombolaCfg, lot: e.target.value })
                   }
                   placeholder="Lot à gagner"
-                  className="border rounded-xl px-3 py-2 text-xs"
+                  className="border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
                 />
                 <input
                   type="number"
@@ -2202,7 +2875,7 @@ export default function DashboardDG() {
                     })
                   }
                   placeholder="Plafond points"
-                  className="border rounded-xl px-3 py-2 text-xs"
+                  className="border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
                 />
                 <input
                   type="number"
@@ -2214,7 +2887,7 @@ export default function DashboardDG() {
                     })
                   }
                   placeholder="Durée (jours)"
-                  className="border rounded-xl px-3 py-2 text-xs"
+                  className="border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
                 />
               </div>
               <div className="flex gap-2">
@@ -2236,7 +2909,7 @@ export default function DashboardDG() {
             </div>
 
             {suspectsTombola.length > 0 && (
-              <div className="bg-red-50 border border-red-200 p-4 rounded-2xl">
+              <div className="bg-red-50 border border-red-200 text-red-900 p-4 rounded-2xl">
                 <h3 className="font-black text-xs text-red-800">
                   🚨 Anti-triche : {suspectsTombola.length} compte(s) avec
                   numéro en doublon
@@ -2249,7 +2922,10 @@ export default function DashboardDG() {
               </div>
             )}
 
-            <div className="bg-white p-4 rounded-2xl border space-y-2">
+            <div
+              style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+              className="p-4 border space-y-2"
+            >
               <h3 className="font-black text-xs">
                 🏆 Classement ({classement.length} participants)
               </h3>
@@ -2270,7 +2946,7 @@ export default function DashboardDG() {
           </div>
         )}
 
-        {/* ===== 8. DETTES & FREEMIUM DÉPASSÉ ===== */}
+        {/* ===== 10. DETTES & FREEMIUM DÉPASSÉ ===== */}
         {onglet === "DETTES" && (
           <div className="space-y-2">
             <h2 className="font-black text-sm">
@@ -2279,13 +2955,14 @@ export default function DashboardDG() {
             {boutiquesCachees.map((b) => (
               <div
                 key={b.id}
-                className="bg-white p-3.5 rounded-2xl border flex items-center justify-between"
+                style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+                className="p-3.5 border flex items-center justify-between"
               >
                 <div>
                   <p className="font-black text-xs">
                     {b.nomEtablissement || b.nom}
                   </p>
-                  <p className="text-[11px] text-gray-500">
+                  <p className="text-[11px] opacity-75">
                     {b.commune} ({b.province || "RDC"}) • {b.telephone}
                   </p>
                 </div>
@@ -2303,15 +2980,18 @@ export default function DashboardDG() {
           </div>
         )}
 
-        {/* ===== 9. LOGISTIQUE & ZONES KINSHASA / RDC ===== */}
+        {/* ===== 11. LOGISTIQUE & ZONES KINSHASA / RDC ===== */}
         {onglet === "ZONES" && (
           <div className="space-y-3">
-            <div className="bg-white p-4 rounded-2xl border">
+            <div
+              style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+              className="p-4 border"
+            >
               <h2 className="font-black text-sm">
                 🗺️ Maillage Logistique RDC ({provincesCouvertesRDC}/26
                 provinces) • Kinshasa ({COMMUNES_KIN.length} communes)
               </h2>
-              <p className="text-xs text-gray-500 mt-1">
+              <p className="text-xs opacity-75 mt-1">
                 Communes sans superviseur actif :{" "}
                 <b className="text-red-600">{zonesSansSuperviseur.length}</b>
               </p>
@@ -2320,9 +3000,11 @@ export default function DashboardDG() {
               {statsZones.map((z) => (
                 <div
                   key={z.commune}
-                  className={`p-3.5 rounded-2xl border ${
-                    z.couverte ? "bg-white" : "bg-amber-50 border-amber-200"
-                  }`}
+                  style={{
+                    backgroundColor: z.couverte ? design.surface : "#FFFBEB",
+                    borderRadius: design.radius,
+                  }}
+                  className="p-3.5 border text-gray-900"
                 >
                   <div className="flex justify-between items-center">
                     <span className="font-black text-xs">{z.commune}</span>
@@ -2342,9 +3024,12 @@ export default function DashboardDG() {
           </div>
         )}
 
-        {/* ===== 10. FILE D'ATTENTE HORS-LIGNE ===== */}
+        {/* ===== 12. FILE D'ATTENTE HORS-LIGNE ===== */}
         {onglet === "FILE" && (
-          <div className="bg-white p-4 rounded-2xl border space-y-3">
+          <div
+            style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+            className="p-4 border space-y-3"
+          >
             <div className="flex justify-between items-center">
               <h2 className="font-black text-sm">
                 📴 File Hors-Ligne ({fileAttente.length})
@@ -2353,14 +3038,15 @@ export default function DashboardDG() {
                 <button
                   type="button"
                   onClick={() => void synchroniserFileAttente()}
-                  className="bg-black text-white px-3 py-1.5 rounded-xl text-xs font-black"
+                  style={{ backgroundColor: design.btn }}
+                  className="text-white px-3 py-1.5 rounded-xl text-xs font-black"
                 >
                   Synchroniser maintenant
                 </button>
               )}
             </div>
             {fileAttente.length === 0 ? (
-              <p className="text-xs text-gray-500">
+              <p className="text-xs opacity-70">
                 Aucune opération en attente de synchronisation.
               </p>
             ) : (
@@ -2373,118 +3059,239 @@ export default function DashboardDG() {
           </div>
         )}
 
-        {/* ===== 11. VITRINE PUBLIQUE (PUB) ===== */}
-        {onglet === "PUB" && (
-          <div className="bg-white p-4 rounded-2xl border space-y-3">
-            <h2 className="font-black text-sm">
-              🎨 Identité &amp; Vitrine Publique
-            </h2>
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-              <input
-                value={config.title}
-                onChange={(e) => setConfig({ ...config, title: e.target.value })}
-                placeholder="Nom plateforme"
-                className="border rounded-xl px-3 py-2 text-xs"
-              />
-              <input
-                value={config.whats}
-                onChange={(e) => setConfig({ ...config, whats: e.target.value })}
-                placeholder="WhatsApp Support"
-                className="border rounded-xl px-3 py-2 text-xs"
-              />
-            </div>
-            <input
-              value={config.slogan}
-              onChange={(e) => setConfig({ ...config, slogan: e.target.value })}
-              placeholder="Slogan"
-              className="w-full border rounded-xl px-3 py-2 text-xs"
-            />
-            <textarea
-              value={config.about}
-              onChange={(e) => setConfig({ ...config, about: e.target.value })}
-              placeholder="À propos"
-              rows={3}
-              className="w-full border rounded-xl px-3 py-2 text-xs"
-            />
-            <button
-              type="button"
-              onClick={() => void sauvegarderParametres()}
-              className="bg-black text-white px-4 py-2.5 rounded-xl text-xs font-black"
-            >
-              Enregistrer la vitrine
-            </button>
-          </div>
-        )}
-
-        {/* ===== 12. PARAMETRES, SÉCURITÉ, TELEGRAM & POLITIQUE ===== */}
-        {onglet === "PARAMETRES" && (
+        {/* ===== 13. PUB & STUDIO DESIGN DYNAMIQUE ===== */}
+        {onglet === "PUB_DESIGN" && (
           <div className="space-y-4">
-            <div className="bg-white p-4 rounded-2xl border space-y-3">
+            <div
+              style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+              className="p-4 border space-y-3"
+            >
               <h2 className="font-black text-sm">
-                💱 Taux, Commissions &amp; Politique Tarifaire
+                🎨 Studio Design Dynamique (Thème, Fond, Couleurs &amp; Police)
               </h2>
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
-                <div>
-                  <label className="text-[11px] font-bold">
-                    Taux 1 USD (CDF)
-                  </label>
-                  <input
-                    type="number"
-                    value={tauxCDF}
-                    onChange={(e) => setTauxCDF(Number(e.target.value))}
-                    className="w-full border rounded-xl px-3 py-2 text-xs mt-1"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] font-bold">
-                    Commission Amb. (%)
-                  </label>
-                  <input
-                    type="number"
-                    value={commissionAmb}
-                    onChange={(e) => setCommissionAmb(Number(e.target.value))}
-                    className="w-full border rounded-xl px-3 py-2 text-xs mt-1"
-                  />
-                </div>
-                <div>
-                  <label className="text-[11px] font-bold">
-                    Standard 30j (USD)
-                  </label>
-                  <input
-                    type="number"
-                    value={tarifs.standard_30j_usd}
-                    onChange={(e) =>
-                      setTarifs({
-                        ...tarifs,
-                        standard_30j_usd: Number(e.target.value),
+
+              <div className="flex flex-wrap gap-2">
+                {(
+                  [
+                    {
+                      id: "clair",
+                      label: "☀️ Thème Clair",
+                      fond: "#F5F6F8",
+                      surface: "#FFFFFF",
+                      texte: "#111827",
+                    },
+                    {
+                      id: "creme",
+                      label: "🌾 Thème Crème Wenze",
+                      fond: "#FFFBF0",
+                      surface: "#FFFFFF",
+                      texte: "#111827",
+                    },
+                    {
+                      id: "sombre",
+                      label: "🌙 Thème Sombre",
+                      fond: "#0F1115",
+                      surface: "#181B22",
+                      texte: "#F9FAFB",
+                    },
+                  ] as const
+                ).map((preset) => (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    onClick={() =>
+                      enregistrerDesignLocal({
+                        ...design,
+                        theme: preset.id,
+                        fond: preset.fond,
+                        surface: preset.surface,
+                        texte: preset.texte,
                       })
                     }
-                    className="w-full border rounded-xl px-3 py-2 text-xs mt-1"
+                    className={`px-3 py-2 rounded-xl text-xs font-black border ${
+                      design.theme === preset.id
+                        ? "ring-2 ring-orange-500 border-orange-500"
+                        : ""
+                    }`}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3 pt-1 text-xs">
+                <div>
+                  <label className="text-[11px] font-bold block mb-1">
+                    Couleur de fond
+                  </label>
+                  <input
+                    type="color"
+                    value={design.fond}
+                    onChange={(e) =>
+                      enregistrerDesignLocal({ ...design, fond: e.target.value })
+                    }
+                    className="w-full h-10 rounded-xl border cursor-pointer"
                   />
-                  <p className="text-[10px] text-gray-500">
-                    = {prixCDF(tarifs.standard_30j_usd).toLocaleString("fr-FR")}{" "}
-                    FC
-                  </p>
                 </div>
                 <div>
-                  <label className="text-[11px] font-bold">Pro 30j (USD)</label>
+                  <label className="text-[11px] font-bold block mb-1">
+                    Couleur cartes
+                  </label>
                   <input
-                    type="number"
-                    value={tarifs.pro_30j_usd}
+                    type="color"
+                    value={design.surface}
                     onChange={(e) =>
-                      setTarifs({
-                        ...tarifs,
-                        pro_30j_usd: Number(e.target.value),
+                      enregistrerDesignLocal({
+                        ...design,
+                        surface: e.target.value,
                       })
                     }
-                    className="w-full border rounded-xl px-3 py-2 text-xs mt-1"
+                    className="w-full h-10 rounded-xl border cursor-pointer"
                   />
-                  <p className="text-[10px] text-gray-500">
-                    = {prixCDF(tarifs.pro_30j_usd).toLocaleString("fr-FR")} FC
-                  </p>
+                </div>
+                <div>
+                  <label className="text-[11px] font-bold block mb-1">
+                    Couleur principale
+                  </label>
+                  <input
+                    type="color"
+                    value={design.main}
+                    onChange={(e) =>
+                      enregistrerDesignLocal({ ...design, main: e.target.value })
+                    }
+                    className="w-full h-10 rounded-xl border cursor-pointer"
+                  />
+                </div>
+                <div>
+                  <label className="text-[11px] font-bold block mb-1">
+                    Couleur boutons
+                  </label>
+                  <input
+                    type="color"
+                    value={design.btn}
+                    onChange={(e) =>
+                      enregistrerDesignLocal({ ...design, btn: e.target.value })
+                    }
+                    className="w-full h-10 rounded-xl border cursor-pointer"
+                  />
                 </div>
               </div>
 
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1 text-xs">
+                <div>
+                  <label className="text-[11px] font-bold block mb-1">
+                    Arrondi des cartes
+                  </label>
+                  <select
+                    value={design.radius}
+                    onChange={(e) =>
+                      enregistrerDesignLocal({
+                        ...design,
+                        radius: e.target.value as DesignConfigDG["radius"],
+                      })
+                    }
+                    className="w-full border rounded-xl px-3 py-2 text-xs font-bold text-gray-900 bg-white"
+                  >
+                    <option value="12px">Compact (12px)</option>
+                    <option value="16px">Moderne (16px)</option>
+                    <option value="24px">Arrondi (24px)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="text-[11px] font-bold block mb-1">
+                    Typographie
+                  </label>
+                  <select
+                    value={design.font}
+                    onChange={(e) =>
+                      enregistrerDesignLocal({
+                        ...design,
+                        font: e.target.value as DesignConfigDG["font"],
+                      })
+                    }
+                    className="w-full border rounded-xl px-3 py-2 text-xs font-bold text-gray-900 bg-white"
+                  >
+                    <option value="sans">Sans-Serif</option>
+                    <option value="serif">Serif éditorial</option>
+                    <option value="mono">Monospace technique</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+
+            <div
+              style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+              className="p-4 border space-y-3"
+            >
+              <h2 className="font-black text-sm">
+                🏷️ Identité &amp; Vitrine Publique
+              </h2>
+              <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                <input
+                  value={config.title}
+                  onChange={(e) =>
+                    setConfig({ ...config, title: e.target.value })
+                  }
+                  placeholder="Nom plateforme"
+                  className="border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
+                />
+                <input
+                  value={config.whats}
+                  onChange={(e) =>
+                    setConfig({ ...config, whats: e.target.value })
+                  }
+                  placeholder="WhatsApp Support"
+                  className="border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
+                />
+                <input
+                  value={config.titreFlashVente}
+                  onChange={(e) =>
+                    setConfig({ ...config, titreFlashVente: e.target.value })
+                  }
+                  placeholder="Titre Vente Flash"
+                  className="border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
+                />
+              </div>
+              <input
+                value={config.slogan}
+                onChange={(e) =>
+                  setConfig({ ...config, slogan: e.target.value })
+                }
+                placeholder="Slogan"
+                className="w-full border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
+              />
+              <textarea
+                value={config.about}
+                onChange={(e) =>
+                  setConfig({ ...config, about: e.target.value })
+                }
+                placeholder="À propos"
+                rows={3}
+                className="w-full border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
+              />
+              <button
+                type="button"
+                onClick={() => void sauvegarderParametres()}
+                style={{ backgroundColor: design.btn }}
+                className="text-white px-4 py-2.5 rounded-xl text-xs font-black"
+              >
+                Enregistrer Design &amp; Vitrine
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* ===== 14. PARAMETRES, SÉCURITÉ, TELEGRAM & POLITIQUE ===== */}
+        {onglet === "PARAMETRES" && (
+          <div className="space-y-4">
+            <div
+              style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+              className="p-4 border space-y-3"
+            >
+              <h2 className="font-black text-sm">
+                ⚙️ Paramètres Généraux, Telegram &amp; Politique
+              </h2>
               <div>
                 <label className="text-[11px] font-bold">
                   Règles de gouvernance &amp; politique interne
@@ -2493,7 +3300,7 @@ export default function DashboardDG() {
                   value={politiqueNotes}
                   onChange={(e) => setPolitiqueNotes(e.target.value)}
                   rows={2}
-                  className="w-full border rounded-xl px-3 py-2 text-xs mt-1"
+                  className="w-full border rounded-xl px-3 py-2 text-xs mt-1 text-gray-900 bg-white"
                 />
               </div>
 
@@ -2523,7 +3330,8 @@ export default function DashboardDG() {
                   <button
                     type="button"
                     onClick={() => void sauvegarderParametres()}
-                    className="bg-black text-white px-4 py-2 rounded-xl text-xs font-black"
+                    style={{ backgroundColor: design.btn }}
+                    className="text-white px-4 py-2 rounded-xl text-xs font-black"
                   >
                     Sauvegarder
                   </button>
@@ -2531,8 +3339,10 @@ export default function DashboardDG() {
               </div>
             </div>
 
-            {/* CHANGEMENT PIN DG AVEC OTP TELEGRAM */}
-            <div className="bg-white p-4 rounded-2xl border space-y-3">
+            <div
+              style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+              className="p-4 border space-y-3"
+            >
               <h2 className="font-black text-sm">
                 🔐 Sécurité : Modifier le PIN DG (validation Telegram requise)
               </h2>
@@ -2542,38 +3352,41 @@ export default function DashboardDG() {
                   value={pinActuel}
                   onChange={(e) => setPinActuel(e.target.value)}
                   placeholder="PIN actuel"
-                  className="border rounded-xl px-3 py-2 text-xs"
+                  className="border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
                 />
                 <input
                   type="password"
                   value={nouveauPin}
                   onChange={(e) => setNouveauPin(e.target.value)}
                   placeholder="Nouveau PIN (4-16)"
-                  className="border rounded-xl px-3 py-2 text-xs"
+                  className="border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
                 />
                 <input
                   type="password"
                   value={confirmPin}
                   onChange={(e) => setConfirmPin(e.target.value)}
                   placeholder="Confirmer nouveau PIN"
-                  className="border rounded-xl px-3 py-2 text-xs"
+                  className="border rounded-xl px-3 py-2 text-xs text-gray-900 bg-white"
                 />
               </div>
               <button
                 type="button"
                 onClick={() => void changerPinDG()}
-                className="bg-[#FF6B00] text-black px-4 py-2.5 rounded-xl text-xs font-black"
+                style={{ backgroundColor: design.main }}
+                className="text-black px-4 py-2.5 rounded-xl text-xs font-black"
               >
                 Changer le PIN DG
               </button>
             </div>
 
-            {/* SAUVEGARDE */}
-            <div className="bg-white p-4 rounded-2xl border flex flex-wrap items-center justify-between gap-2">
+            <div
+              style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+              className="p-4 border flex flex-wrap items-center justify-between gap-2"
+            >
               <div className="text-xs">
                 <b>Sauvegarde locale &amp; export</b>
                 {derniereSauvegarde && (
-                  <p className="text-[11px] text-gray-500">
+                  <p className="text-[11px] opacity-70">
                     Dernière sauvegarde : {derniereSauvegarde}
                   </p>
                 )}
@@ -2589,7 +3402,7 @@ export default function DashboardDG() {
           </div>
         )}
 
-        {/* ===== 13. JOURNAL D'AUDIT ===== */}
+        {/* ===== 15. JOURNAL D'AUDIT ===== */}
         {onglet === "JOURNAL" && (
           <div className="space-y-2">
             <h2 className="font-black text-sm">
@@ -2598,17 +3411,18 @@ export default function DashboardDG() {
             {journal.map((j, idx) => (
               <div
                 key={j.id || idx}
-                className="bg-white p-3 rounded-2xl border text-xs"
+                style={{ backgroundColor: design.surface, borderRadius: design.radius }}
+                className="p-3 border text-xs"
               >
                 <div className="flex justify-between">
                   <b>{j.action}</b>
-                  <span className="text-[11px] text-gray-400">
+                  <span className="text-[11px] opacity-60">
                     {j.created_at
                       ? new Date(j.created_at).toLocaleString("fr-FR")
                       : ""}
                   </span>
                 </div>
-                <p className="text-[11px] text-gray-600 mt-0.5">
+                <p className="text-[11px] opacity-75 mt-0.5">
                   Cible : {j.cible_type || "-"}{" "}
                   {j.cible_id ? `#${j.cible_id}` : ""}
                 </p>
@@ -2621,7 +3435,7 @@ export default function DashboardDG() {
       {/* MODAL TRANSFERT DE ZONE SUPERVISEUR */}
       {showTransfertZone && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-3xl p-5 max-w-sm w-full space-y-3">
+          <div className="bg-white text-gray-900 rounded-3xl p-5 max-w-sm w-full space-y-3">
             <h3 className="font-black text-sm">
               🔄 Transfert de zone — {showTransfertZone.commune}
             </h3>
@@ -2653,7 +3467,7 @@ export default function DashboardDG() {
       {/* MODAL SUSPENSION MOTIVÉE */}
       {showSuspendModal && (
         <div className="fixed inset-0 bg-black/70 flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-3xl p-5 max-w-sm w-full space-y-3">
+          <div className="bg-white text-gray-900 rounded-3xl p-5 max-w-sm w-full space-y-3">
             <h3 className="font-black text-sm">⛔ Suspendre le compte</h3>
             <select
               value={motifSuspension}
@@ -2708,7 +3522,7 @@ export default function DashboardDG() {
       {/* MODAL PREUVE PAIEMENT */}
       {showPreuve && (
         <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-3xl p-5 max-w-md w-full space-y-3">
+          <div className="bg-white text-gray-900 rounded-3xl p-5 max-w-md w-full space-y-3">
             <h3 className="font-black text-sm">🧾 Preuve de paiement</h3>
             {showPreuve.preuve_url ? (
               <img
@@ -2733,7 +3547,7 @@ export default function DashboardDG() {
       {/* MODAL OTP TELEGRAM (ACTIONS SENSIBLES INTERNES) */}
       {showTelegramModal && (
         <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
-          <div className="bg-white rounded-3xl p-5 max-w-sm w-full space-y-3">
+          <div className="bg-white text-gray-900 rounded-3xl p-5 max-w-sm w-full space-y-3">
             <h3 className="font-black text-sm">
               📲 Confirmation de sécurité Telegram
             </h3>
