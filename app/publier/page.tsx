@@ -85,16 +85,29 @@ function resolveCurrentUser() {
   return { ...(local || {}), ...(session || {}) };
 }
 
+function getOwnerKeyFromUser(u: any): string {
+  if (!u) return "";
+  const wa = cleanWa(u.ownerWhatsapp || u.whatsapp || u.phone_e164);
+  const id = String(u.id || u.uid || u.email || "").trim();
+  return wa || id || "";
+}
+
 function logActivitePublication(
   type: "navigation" | "panier" | "annonce" | "contact" | "compte",
   message: string,
-  role?: string
+  role?: string,
+  userObj?: any
 ) {
   try {
     if (typeof window === "undefined") return;
-    const prev = readList("wenze_journal_activite");
+    const u = userObj || resolveCurrentUser();
+    const owner = getOwnerKeyFromUser(u);
+    if (!owner) return;
+    const key = `wenze_journal_personnel_${owner}`;
+    const prev = readList(key);
     const entry = {
       id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      ownerKey: owner,
       ts: Date.now(),
       date: new Date().toLocaleString("fr-FR", {
         day: "2-digit",
@@ -107,8 +120,60 @@ function logActivitePublication(
       message,
     };
     const next = [entry, ...prev].slice(0, 60);
-    localStorage.setItem("wenze_journal_activite", JSON.stringify(next));
+    localStorage.setItem(key, JSON.stringify(next));
     window.dispatchEvent(new Event("wenze-update"));
+  } catch {}
+}
+
+function notifierClientsNouvellePublication(annonce: any) {
+  try {
+    if (typeof window === "undefined") return;
+    const prev = readList("wenze_notifications_list");
+    const notif = {
+      id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ts: Date.now(),
+      read: false,
+      type: annonce.venteFlash ? "vente_flash" : "nouvelle_publication",
+      titre: annonce.venteFlash
+        ? `⚡ Vente Flash : ${annonce.titre}`
+        : `🆕 Nouveau sur WENZE : ${annonce.titre}`,
+      message: `${annonce.titre} • ${annonce.prix}$ / ${annonce.prixCDFString} (${
+        annonce.province
+      }${annonce.commune ? ` - ${annonce.commune}` : ""})`,
+      annonceId: annonce.id,
+      categorieId: annonce.categorieId,
+      province: annonce.province,
+      commune: annonce.commune,
+    };
+    localStorage.setItem(
+      "wenze_notifications_list",
+      JSON.stringify([notif, ...prev].slice(0, 100))
+    );
+    window.dispatchEvent(new Event("wenze-notif"));
+  } catch {}
+}
+
+function pousserVersDgPrive(
+  categorie: "compte" | "publication" | "boutique" | "paiement" | "moderation",
+  resume: string,
+  meta: Record<string, any> = {}
+) {
+  try {
+    if (typeof window === "undefined") return;
+    const prev = readList("wenze_dg_controle");
+    const entry = {
+      id: `dg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ts: Date.now(),
+      date: new Date().toISOString(),
+      categorie,
+      resume,
+      ...meta,
+    };
+    localStorage.setItem(
+      "wenze_dg_controle",
+      JSON.stringify([entry, ...prev].slice(0, 150))
+    );
+    window.dispatchEvent(new Event("wenze-dg-update"));
   } catch {}
 }
 
@@ -154,6 +219,8 @@ function PublierContent() {
     prixGros: "",
     minimumCommande: "10",
     uniteGros: "Carton",
+    venteFlash: false,
+    remise: "0",
   });
 
   useEffect(() => {
@@ -244,6 +311,8 @@ function PublierContent() {
           prixGros: old.prixGros ? String(old.prixGros) : "",
           minimumCommande: String(old.minimumCommande || 10),
           uniteGros: old.uniteGros || "Carton",
+          venteFlash: Boolean(old.venteFlash || old.flashSale || old.isFlash),
+          remise: String(old.remise || 0),
         });
         if (typeof old.lat === "number" && typeof old.lng === "number") {
           setCoords({ lat: old.lat, lng: old.lng });
@@ -322,7 +391,7 @@ function PublierContent() {
     toastTimerRef.current = setTimeout(() => setToast(null), 4000);
   }
 
-  function setField(key: string, value: string) {
+  function setField(key: string, value: any) {
     setForm((f: any) => ({ ...f, [key]: value }));
   }
 
@@ -342,7 +411,8 @@ function PublierContent() {
         logActivitePublication(
           "navigation",
           "Position GPS associée à la publication d'annonce",
-          user?.role
+          user?.role,
+          user
         );
         notify("📍 Position GPS enregistrée pour l'annonce");
       },
@@ -465,11 +535,17 @@ function PublierContent() {
       );
       const createdAtFinal =
         original?.createdAt || original?.created_at || new Date().toISOString();
+      const expireAtFinal =
+        selectedTicket?.expireAt ||
+        ab.expireAt ||
+        original?.expireAt ||
+        new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
       const catId = normalizeCategorie(form.categorieId);
       const provinceFinal = form.province || user.province || "Kinshasa";
       const communeFinal = form.commune || user.commune || "Kinshasa";
       const quartierFinal = (form.quartier || "").trim();
       const avenueFinal = (form.avenue || "").trim();
+      const estVenteFlash = Boolean(form.venteFlash);
 
       const ticketFields = isEditMode
         ? {}
@@ -477,7 +553,7 @@ function PublierContent() {
             ticketId: selectedTicketId || null,
             palierId: selectedTicket?.palierId || ab.palierId || null,
             freemium: !!ab.isFreemium,
-            expireAt: selectedTicket?.expireAt || ab.expireAt || null,
+            expireAt: expireAtFinal,
           };
 
       const annonce = {
@@ -511,8 +587,13 @@ function PublierContent() {
         taux: TAUX_CDF,
         created_at: createdAtFinal,
         createdAt: createdAtFinal,
+        expireAt: expireAtFinal,
         statut: "actif",
-        is_visible: original?.is_visible === false ? false : true,
+        is_public: true,
+        is_visible: true,
+        venteFlash: estVenteFlash,
+        flashSale: estVenteFlash,
+        remise: estVenteFlash ? Number(form.remise || 10) : 0,
         typeAnnonce: estGros ? "gros" : "detail",
         roleVendeur: user.role,
         ...(estGros
@@ -545,7 +626,31 @@ function PublierContent() {
         isEditMode
           ? `Annonce modifiée : "${annonce.titre}" (${provinceFinal} • ${communeFinal})`
           : `Annonce publiée : "${annonce.titre}" (${prixNum}$ • ${provinceFinal} • ${communeFinal})`,
-        user?.role
+        user?.role,
+        user
+      );
+
+      if (!isEditMode) {
+        notifierClientsNouvellePublication(annonce);
+      }
+
+      pousserVersDgPrive(
+        "publication",
+        isEditMode
+          ? `Mise à jour annonce publique "${annonce.titre}" (${prixNum}$)`
+          : `Nouvelle publication publique "${annonce.titre}" (${prixNum}$ / ${toCDFString(
+              prixNum
+            )})${estVenteFlash ? " [VENTE FLASH]" : ""}`,
+        {
+          annonceId: id,
+          vendeurWa: wa,
+          boutique: annonce.ownerName,
+          province: provinceFinal,
+          commune: communeFinal,
+          venteFlash: estVenteFlash,
+          is_public: true,
+          is_visible: true,
+        }
       );
 
       let ticketLabel = "";
@@ -793,6 +898,42 @@ function PublierContent() {
           activites={activites}
         />
 
+        {/* Visibilité publique + Vente Flash */}
+        <div className="bg-white border rounded-2xl p-4 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <div>
+              <p className="font-black text-[13px]">⚡ Vente Flash & Visibilité</p>
+              <p className="text-[10px] text-gray-500">
+                Publication publique immédiate + notification aux clients.
+              </p>
+            </div>
+            <label className="flex items-center gap-2 text-[11px] font-black">
+              <input
+                type="checkbox"
+                checked={Boolean(form.venteFlash)}
+                onChange={(e) => setField("venteFlash", e.target.checked)}
+                className="h-4 w-4 accent-[#FF6B00]"
+              />
+              Vente Flash
+            </label>
+          </div>
+          {form.venteFlash && (
+            <div>
+              <label className="text-[10px] font-bold text-gray-600">
+                Remise promotionnelle (%)
+              </label>
+              <input
+                type="number"
+                min="1"
+                max="90"
+                value={form.remise}
+                onChange={(e) => setField("remise", e.target.value)}
+                className="w-full border-2 rounded-xl px-3 py-2 text-[12px] mt-1"
+              />
+            </div>
+          )}
+        </div>
+
         {/* Localisation RDC : 26 provinces, 24 communes Kinshasa, quartier, avenue + GPS */}
         <div className="bg-white border rounded-2xl p-4 space-y-3">
           <div className="flex items-center justify-between">
@@ -991,4 +1132,3 @@ export default function PublierPage() {
     </Suspense>
   );
 }
-            
