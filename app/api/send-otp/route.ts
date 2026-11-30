@@ -2,18 +2,20 @@ import { NextRequest, NextResponse } from "next/server";
 import {
   getSupabaseAdmin,
   normaliserRdcE164,
+  masquerEmail,
   hashOtp,
   genererCode6,
   envoyerViaResend,
 } from "@/lib/otp-server";
 
+export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export async function POST(req: NextRequest) {
   try {
-    const body = await req.json();
+    const body = await req.json().catch(() => ({}));
     const phoneE164 = normaliserRdcE164(body?.phone || "");
     const emailInput = String(body?.email || "").trim().toLowerCase();
 
@@ -147,16 +149,18 @@ export async function POST(req: NextRequest) {
         .eq("id", queued.id);
     }
 
-    const maskedEmail = targetEmail.replace(
-      /(^.{2})(.*)(@.*$)/,
-      (_, a, b, c) => a + "*".repeat(Math.max(2, b.length)) + c
-    );
+    if (!sendRes.ok && !queued?.id) {
+      throw new Error(sendRes.error || "Échec d'envoi Resend.");
+    }
 
     return NextResponse.json({
       ok: true,
       phone: phoneE164,
-      maskedEmail,
-      message: "Code envoyé par e-mail.",
+      maskedEmail: masquerEmail(targetEmail),
+      queuedFallback: !sendRes.ok,
+      message: sendRes.ok
+        ? "Code envoyé par e-mail."
+        : "Code enregistré et en cours d'envoi par e-mail.",
     });
   } catch (e: any) {
     return NextResponse.json(
