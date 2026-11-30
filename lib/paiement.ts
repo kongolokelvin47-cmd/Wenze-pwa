@@ -42,6 +42,9 @@ export type StatutTransaction =
   | "failed"
   | "cancelled";
 
+export type TypeOcc = "image" | "pack3" | "video";
+export type DureeOcc = "1j" | "7j";
+
 export interface IntentPaiement {
   intentId: string;
   categorie: "abonnement" | "boost_occasionnel";
@@ -63,6 +66,7 @@ export interface ResultatTransaction {
   message: string;
   erreur?: string;
 }
+
 export const TYPES_OCC: {
   id: TypeOcc;
   prefix: string;
@@ -126,6 +130,31 @@ export function safeSet(key: string, value: string): boolean {
   }
 }
 
+function emettreSyncTarifs(): void {
+  if (!hasWindow()) return;
+  try {
+    window.dispatchEvent(new Event("wenze-tarifs-update"));
+    window.dispatchEvent(new Event("wenze-update"));
+  } catch {}
+}
+
+function journaliserDgTarif(resume: string, meta: Record<string, any> = {}): void {
+  try {
+    if (!hasWindow()) return;
+    const prev = readList<any>("wenze_dg_controle");
+    const entry = {
+      id: `dg-tarif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      ts: Date.now(),
+      date: new Date().toISOString(),
+      categorie: "moderation",
+      resume,
+      ...meta,
+    };
+    writeList("wenze_dg_controle", [entry, ...prev].slice(0, 200));
+    window.dispatchEvent(new Event("wenze-dg-update"));
+  } catch {}
+}
+
 export function readList<T = any>(key: string): T[] {
   try {
     const raw = safeGet(key);
@@ -162,15 +191,25 @@ export function cleanWa(n: unknown): string {
 
 export function waOf(user: any): string {
   return user
-    ? cleanWa(user.ownerWhatsapp || user.whatsapp || user.telephone || user.id || "")
+    ? cleanWa(
+        user.ownerWhatsapp || user.whatsapp || user.telephone || user.id || ""
+      )
     : "";
 }
 
-export function setTauxCDF(nouveauTaux: number): number {
+export function setTauxCDF(nouveauTaux: number, logDg = false): number {
   const valide = nombreSur(nouveauTaux, 0);
   if (valide > 0) {
     TAUX_CDF = valide;
     safeSet("wenze_taux_cdf_actif", String(valide));
+    recalculerMontantsCDF();
+    emettreSyncTarifs();
+    if (logDg) {
+      journaliserDgTarif(
+        `Taux officiel mis à jour par DG : 1 $ = ${valide} CDF`,
+        { tauxCDF: valide }
+      );
+    }
   }
   return TAUX_CDF;
 }
@@ -267,6 +306,7 @@ export interface PalierConfig {
   badge: string;
   limiteActives: number;
   videoCount: number;
+  videoSecondes: number;
   videoDuree: string;
   videos: string;
   description: string;
@@ -291,6 +331,10 @@ function construirePalier(input: BasePalierInput): PalierConfig {
   const p1j = Math.max(0, nombreSur(input.prix1j, 0));
   const p7j = Math.max(0, nombreSur(input.prix7j, 0));
   const p30j = Math.max(0, nombreSur(input.prix30j, 0));
+  const vCount = Math.max(0, Math.round(nombreSur(input.videoCount, 1)));
+  const vSec = Math.max(5, Math.round(nombreSur(input.videoSecondes, 15)));
+  const imgMin = Math.max(1, Math.round(nombreSur(input.imagesMin, 1)));
+  const imgMax = Math.max(imgMin, Math.round(nombreSur(input.imagesMax, 4)));
 
   const durees: OffreDuree[] = [
     { id: "1j", label: "1 jour", jours: 1, prixUSD: p1j, prixCDF: toCDF(p1j) },
@@ -299,25 +343,26 @@ function construirePalier(input: BasePalierInput): PalierConfig {
   ];
 
   const libelleVideos =
-    input.videoCount > 1
-      ? `${input.videoCount} vidéos ${input.videoSecondes}s`
-      : `1 vidéo ${input.videoSecondes}s`;
+    vCount > 1 ? `${vCount} vidéos ${vSec}s` : `1 vidéo ${vSec}s`;
 
   return {
     id: input.id,
     nom: input.nom,
-    imagesMin: input.imagesMin,
-    imagesMax: input.imagesMax,
-    places: input.imagesMax,
+    imagesMin: imgMin,
+    imagesMax: imgMax,
+    places: imgMax,
     jours: 30,
     prixUSD: p30j,
     prixCDF: toCDF(p30j),
     badge: input.badge,
     limiteActives: MAX_ANNONCES_ACTIVES,
-    videoCount: input.videoCount,
-    videoDuree: `${input.videoSecondes}s`,
+    videoCount: vCount,
+    videoSecondes: vSec,
+    videoDuree: `${vSec}s`,
     videos: libelleVideos,
-    description: `${input.badge} ${input.nom} — ${input.imagesMin} à ${input.imagesMax} images + ${libelleVideos} (dès ${toUSDString(p1j)}/j, ${toUSDString(p30j)}/30j)`,
+    description: `${input.badge} ${input.nom} — ${imgMin} à ${imgMax} images + ${libelleVideos} (dès ${toUSDString(
+      p1j
+    )}/j, ${toUSDString(p30j)}/30j)`,
     durees,
     prix: {
       "1j": p1j,
@@ -373,9 +418,6 @@ export let PALIERS: Record<PalierId, PalierConfig> = {
 };
 
 // ========== 3. BOOSTS OCCASIONNELS (GRILLE OFFICIELLE PDF) ==========
-export type TypeOcc = "image" | "pack3" | "video";
-export type DureeOcc = "1j" | "7j";
-
 export interface OffreOcc {
   id: string;
   type: TypeOcc;
@@ -474,7 +516,27 @@ export let OCCASIONNEL = {
   offres: GRILLE_OCCASIONNEL_OFFICIELLE.map(construireOffreOcc) as OffreOcc[],
 };
 
-// ========== 4. COLLABORATION DG PRIVÉ & CHARGEMENT DYNAMIQUE ==========
+function recalculerMontantsCDF(): void {
+  (["STANDARD", "PRO", "PREMIUM"] as PalierId[]).forEach((pid) => {
+    const p = PALIERS[pid];
+    if (!p) return;
+    p.prixCDF = toCDF(p.prixUSD);
+    p.durees = p.durees.map((d) => ({
+      ...d,
+      prixCDF: toCDF(d.prixUSD),
+    }));
+  });
+
+  OCCASIONNEL = {
+    ...OCCASIONNEL,
+    offres: OCCASIONNEL.offres.map((o) => ({
+      ...o,
+      prixCDF: toCDF(o.prixUSD),
+    })),
+  };
+}
+
+// ========== 4. COLLABORATION DG PRIVÉ & ÉDITION DES TARIFS AU BUREAU DU DG ==========
 export interface ConfigTarifsDG {
   tauxCDF?: number;
   paliers?: Partial<
@@ -494,14 +556,75 @@ export interface ConfigTarifsDG {
   occasionnel?: Partial<Record<string, number>>;
 }
 
-export function appliquerConfigTarifsDG(config?: ConfigTarifsDG | null): void {
+export function exporterGrilleTarifsDG(): ConfigTarifsDG {
+  const occMap: Record<string, number> = {};
+  for (const o of OCCASIONNEL.offres) {
+    occMap[o.id] = o.prixUSD;
+  }
+
+  return {
+    tauxCDF: getTauxCDFActif(),
+    paliers: {
+      STANDARD: {
+        prix1j: PALIERS.STANDARD.prix["1j"],
+        prix7j: PALIERS.STANDARD.prix["7j"],
+        prix30j: PALIERS.STANDARD.prix["30j"],
+        imagesMin: PALIERS.STANDARD.imagesMin,
+        imagesMax: PALIERS.STANDARD.imagesMax,
+        videoCount: PALIERS.STANDARD.videoCount,
+        videoSecondes: PALIERS.STANDARD.videoSecondes,
+      },
+      PRO: {
+        prix1j: PALIERS.PRO.prix["1j"],
+        prix7j: PALIERS.PRO.prix["7j"],
+        prix30j: PALIERS.PRO.prix["30j"],
+        imagesMin: PALIERS.PRO.imagesMin,
+        imagesMax: PALIERS.PRO.imagesMax,
+        videoCount: PALIERS.PRO.videoCount,
+        videoSecondes: PALIERS.PRO.videoSecondes,
+      },
+      PREMIUM: {
+        prix1j: PALIERS.PREMIUM.prix["1j"],
+        prix7j: PALIERS.PREMIUM.prix["7j"],
+        prix30j: PALIERS.PREMIUM.prix["30j"],
+        imagesMin: PALIERS.PREMIUM.imagesMin,
+        imagesMax: PALIERS.PREMIUM.imagesMax,
+        videoCount: PALIERS.PREMIUM.videoCount,
+        videoSecondes: PALIERS.PREMIUM.videoSecondes,
+      },
+    },
+    occasionnel: occMap,
+  };
+}
+
+export function getGrilleTarifaireComplete() {
+  return {
+    tauxCDF: getTauxCDFActif(),
+    tauxCDFDefaut: TAUX_CDF_DEFAUT,
+    paiementMinimumUSD: PAIEMENT_MINIMUM_USD,
+    maxAnnoncesActives: MAX_ANNONCES_ACTIVES,
+    emplacementsFlash: EMPLACEMENTS_FLASH,
+    freemium: { ...FREEMIUM },
+    paliers: Object.values(PALIERS),
+    occasionnel: [...OCCASIONNEL.offres],
+    config: exporterGrilleTarifsDG(),
+  };
+}
+
+export function appliquerConfigTarifsDG(
+  config?: ConfigTarifsDG | null,
+  logDg = false
+): void {
   if (!config || typeof config !== "object") {
-    reinitialiserGrilleOfficielle();
+    reinitialiserGrilleOfficielle(logDg);
     return;
   }
 
   if (config.tauxCDF && nombreSur(config.tauxCDF, 0) > 0) {
-    setTauxCDF(nombreSur(config.tauxCDF, TAUX_CDF_DEFAUT));
+    TAUX_CDF = nombreSur(config.tauxCDF, TAUX_CDF_DEFAUT);
+    safeSet("wenze_taux_cdf_actif", String(TAUX_CDF));
+  } else {
+    getTauxCDFActif();
   }
 
   PALIERS = {
@@ -537,10 +660,73 @@ export function appliquerConfigTarifsDG(config?: ConfigTarifsDG | null): void {
     }),
   };
 
-  safeSet("wenze_tarifs_dg_override", JSON.stringify(config));
+  safeSet("wenze_tarifs_dg_override", JSON.stringify(exporterGrilleTarifsDG()));
+  emettreSyncTarifs();
+
+  if (logDg) {
+    journaliserDgTarif(
+      `Grille tarifaire mise à jour au Bureau du DG (Taux ${getTauxCDFActif()} CDF/$)`,
+      { config: exporterGrilleTarifsDG() }
+    );
+  }
 }
 
-export function reinitialiserGrilleOfficielle(): void {
+export function mettreAJourTarifDG(params: {
+  tauxCDF?: number;
+  palierId?: PalierId;
+  dureeId?: DureeId;
+  nouveauPrixUSD?: number;
+  imagesMin?: number;
+  imagesMax?: number;
+  videoCount?: number;
+  videoSecondes?: number;
+  offreOccId?: string;
+  nouveauPrixOccUSD?: number;
+}): { ok: boolean; grille: ConfigTarifsDG } {
+  const courant = exporterGrilleTarifsDG();
+
+  if (params.tauxCDF !== undefined && nombreSur(params.tauxCDF, 0) > 0) {
+    courant.tauxCDF = nombreSur(params.tauxCDF, TAUX_CDF_DEFAUT);
+  }
+
+  if (params.palierId && courant.paliers?.[params.palierId]) {
+    const pCourant = courant.paliers[params.palierId]!;
+    if (params.dureeId && params.nouveauPrixUSD !== undefined && nombreSur(params.nouveauPrixUSD, -1) >= 0) {
+      const v = nombreSur(params.nouveauPrixUSD, 0);
+      if (params.dureeId === "1j") pCourant.prix1j = v;
+      if (params.dureeId === "7j") pCourant.prix7j = v;
+      if (params.dureeId === "30j") pCourant.prix30j = v;
+    }
+    if (params.imagesMin !== undefined && nombreSur(params.imagesMin, 0) > 0) {
+      pCourant.imagesMin = Math.round(nombreSur(params.imagesMin, 1));
+    }
+    if (params.imagesMax !== undefined && nombreSur(params.imagesMax, 0) > 0) {
+      pCourant.imagesMax = Math.round(nombreSur(params.imagesMax, 4));
+    }
+    if (params.videoCount !== undefined && nombreSur(params.videoCount, -1) >= 0) {
+      pCourant.videoCount = Math.round(nombreSur(params.videoCount, 1));
+    }
+    if (params.videoSecondes !== undefined && nombreSur(params.videoSecondes, 0) > 0) {
+      pCourant.videoSecondes = Math.round(nombreSur(params.videoSecondes, 15));
+    }
+  }
+
+  if (
+    params.offreOccId &&
+    params.nouveauPrixOccUSD !== undefined &&
+    nombreSur(params.nouveauPrixOccUSD, -1) >= 0
+  ) {
+    courant.occasionnel = {
+      ...(courant.occasionnel || {}),
+      [params.offreOccId]: nombreSur(params.nouveauPrixOccUSD, 0),
+    };
+  }
+
+  appliquerConfigTarifsDG(courant, true);
+  return { ok: true, grille: exporterGrilleTarifsDG() };
+}
+
+export function reinitialiserGrilleOfficielle(logDg = false): void {
   TAUX_CDF = TAUX_CDF_DEFAUT;
   safeSet("wenze_taux_cdf_actif", String(TAUX_CDF_DEFAUT));
   if (hasWindow()) {
@@ -557,19 +743,34 @@ export function reinitialiserGrilleOfficielle(): void {
     ...OCCASIONNEL,
     offres: GRILLE_OCCASIONNEL_OFFICIELLE.map(construireOffreOcc),
   };
+  emettreSyncTarifs();
+  if (logDg) {
+    journaliserDgTarif(
+      `Grille tarifaire réinitialisée aux valeurs officielles WENZE (Taux ${TAUX_CDF_DEFAUT} CDF/$)`
+    );
+  }
 }
+
+export function initialiserTarifsLocaux(): void {
+  if (!hasWindow()) return;
+  try {
+    const localOverride = safeGet("wenze_tarifs_dg_override");
+    if (localOverride) {
+      appliquerConfigTarifsDG(JSON.parse(localOverride), false);
+    } else {
+      getTauxCDFActif();
+      recalculerMontantsCDF();
+    }
+  } catch {}
+}
+
+initialiserTarifsLocaux();
 
 export async function chargerConfigTarifsDepuisSupabase(
   supabaseClient: any
 ): Promise<void> {
   try {
-    if (hasWindow()) {
-      const localOverride = safeGet("wenze_tarifs_dg_override");
-      if (localOverride) {
-        appliquerConfigTarifsDG(JSON.parse(localOverride));
-      }
-    }
-
+    initialiserTarifsLocaux();
     if (!supabaseClient?.from) return;
 
     const { data, error } = await supabaseClient
@@ -581,17 +782,22 @@ export async function chargerConfigTarifsDepuisSupabase(
     if (error || !data) return;
 
     if (data.taux_cdf && nombreSur(data.taux_cdf, 0) > 0) {
-      setTauxCDF(nombreSur(data.taux_cdf, TAUX_CDF_DEFAUT));
+      TAUX_CDF = nombreSur(data.taux_cdf, TAUX_CDF_DEFAUT);
+      safeSet("wenze_taux_cdf_actif", String(TAUX_CDF));
     }
 
     const tarifsJson = data.tarifs_json as Record<string, any> | null;
     if (tarifsJson?.grille_paiement) {
-      appliquerConfigTarifsDG(tarifsJson.grille_paiement as ConfigTarifsDG);
+      appliquerConfigTarifsDG(tarifsJson.grille_paiement as ConfigTarifsDG, false);
+    } else {
+      recalculerMontantsCDF();
+      emettreSyncTarifs();
     }
   } catch {}
 }
 
 export function getPalier(id: unknown): PalierConfig | null {
+  initialiserTarifsLocaux();
   const key = String(id || "").toUpperCase() as PalierId;
   return Object.prototype.hasOwnProperty.call(PALIERS, key) ? PALIERS[key] : null;
 }
@@ -736,6 +942,7 @@ export function notifySafe(
       .catch(() => {});
   } catch {}
 }
+
 export function sameOwner(t: any, wa: string): boolean {
   return !t?.ownerWhatsapp || !wa || cleanWa(t.ownerWhatsapp) === cleanWa(wa);
 }
@@ -766,6 +973,7 @@ export function acheterTicket(
   if (!hasWindow()) {
     return { success: false, error: "Indisponible hors navigateur" };
   }
+  initialiserTarifsLocaux();
   const palier = getPalier(palierId);
   if (!palier) return { success: false, error: "Palier inconnu" };
 
@@ -879,9 +1087,12 @@ export function acheterTicket(
   return {
     success: true,
     ticket,
-    message: `✅ ${palier.badge} ${palier.nom} (${palier.imagesMax} images + ${palier.videos}) — ${jours}j — ${formatPrix(offre.prixUSD)}`,
+    message: `✅ ${palier.badge} ${palier.nom} (${palier.imagesMax} images + ${palier.videos}) — ${jours}j — ${formatPrix(
+      offre.prixUSD
+    )}`,
   };
 }
+
 export function renouvelerTicket(ticketId: string): AchatResult {
   const tickets = readList<Ticket>("wenze_tickets");
   const idx = tickets.findIndex((t: any) => t.ticketId === ticketId);
@@ -952,6 +1163,7 @@ export function acheterOccasionnel(
   offreId: string,
   fournisseur: FournisseurPaiement = "simulation"
 ): AchatResult {
+  initialiserTarifsLocaux();
   const offre = OCCASIONNEL.offres.find((o) => o.id === offreId);
   if (!offre) return { success: false, error: "Offre inconnue" };
 
@@ -1043,6 +1255,7 @@ export function checkFreemiumWenze(
   user: any,
   annoncesCount: number
 ): AbonnementStatus {
+  initialiserTarifsLocaux();
   const now = Date.now();
   const created = timeOf(user?.createdAt, now);
   const diffJ = Math.ceil((now - created) / DAY_MS);
@@ -1102,6 +1315,7 @@ export function checkFreemiumWenze(
 
   if (user && originOf(user) === "client") {
     const estVendeur = Boolean(user.estVendeur);
+    const minStandard1j = offreDuree("STANDARD", "1j")?.prixUSD ?? 0.5;
     return {
       isPaye: false,
       isFreemium: false,
@@ -1121,7 +1335,9 @@ export function checkFreemiumWenze(
       count: countSafe,
       ticketsOccasionnel: occsActifs,
       message: estVendeur
-        ? `Pas de freemium sur ce profil : choisissez un abonnement dès ${formatPrix(PALIERS.STANDARD.prix.find((d) => d.id === "1j")?.prixUSD || 0.5)} ou un boost`
+        ? `Pas de freemium sur ce profil : choisissez un abonnement dès ${formatPrix(
+            minStandard1j
+          )} ou un boost`
         : "Compte client : boost occasionnel disponible pour vendre",
       badge: estVendeur ? "🔒" : "👤",
       type: estVendeur ? "sans-abonnement" : "client",
@@ -1159,6 +1375,7 @@ export function checkFreemiumWenze(
     };
   }
 
+  const minStandard1j = offreDuree("STANDARD", "1j")?.prixUSD ?? 0.5;
   return {
     isPaye: false,
     isFreemium: false,
@@ -1176,7 +1393,11 @@ export function checkFreemiumWenze(
     totalAnnonces: countSafe,
     maxPlaces: MAX_ANNONCES_ACTIVES,
     count: countSafe,
-    message: `🔒 Caché — ${FREEMIUM.dureeJours}j gratuits expirés — Souscrivez à un abonnement dès ${formatPrix(0.5)} pour réapparaître`,
+    message: `🔒 Caché — ${
+      FREEMIUM.dureeJours
+    }j gratuits expirés — Souscrivez à un abonnement dès ${formatPrix(
+      minStandard1j
+    )} pour réapparaître`,
     badge: "🔒",
     type: "cache",
     prixUSD: 0,
@@ -1184,6 +1405,7 @@ export function checkFreemiumWenze(
 }
 
 export function verifierAbonnement(): AbonnementStatus {
+  initialiserTarifsLocaux();
   const defaut: AbonnementStatus = {
     isPaye: false,
     isFreemium: true,
@@ -1234,6 +1456,7 @@ export function verifierAbonnement(): AbonnementStatus {
     return { ...defaut, message: "Erreur de vérification" };
   }
 }
+
 // ========== 7. COMPATIBILITÉ & RÉSUMÉS ==========
 export function checkFreemiumLimit(): AbonnementStatus {
   return verifierAbonnement();
@@ -1255,6 +1478,7 @@ export function getBadgeForUser(user: any): string {
   return `${c.badge} ${c.message}`;
 }
 export function getPrixByCategorie(cat: string) {
+  initialiserTarifsLocaux();
   const o = offreDuree("STANDARD", "7j") || PALIERS.STANDARD.durees[1];
   return {
     prixUSD: o.prixUSD,
