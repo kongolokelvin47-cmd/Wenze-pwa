@@ -4,8 +4,11 @@ import { createClient } from "@supabase/supabase-js";
 export function getSupabaseAdmin() {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !serviceKey) {
-    throw new Error("Variables Supabase serveur manquantes.");
+  if (!url) {
+    throw new Error("Variable NEXT_PUBLIC_SUPABASE_URL manquante.");
+  }
+  if (!serviceKey) {
+    throw new Error("Variable SUPABASE_SERVICE_ROLE_KEY manquante sur Vercel.");
   }
   return createClient(url, serviceKey, {
     auth: { autoRefreshToken: false, persistSession: false },
@@ -30,6 +33,14 @@ export function normaliserRdcE164(raw: string): string {
 export function extraireCle9(phoneE164: string): string {
   const digits = String(phoneE164 || "").replace(/\D/g, "");
   return digits.slice(-9);
+}
+
+export function masquerEmail(email: string): string {
+  const clean = String(email || "").trim().toLowerCase();
+  const [local, domain] = clean.split("@");
+  if (!local || !domain) return clean;
+  if (local.length <= 2) return `${local[0] || "*"}***@${domain}`;
+  return `${local.slice(0, 2)}***${local.slice(-1)}@${domain}`;
 }
 
 export function hashOtp(identifier: string, code: string): string {
@@ -78,7 +89,15 @@ export async function envoyerViaResend(params: {
 
     if (!res.ok) {
       const errText = await res.text().catch(() => "Erreur Resend");
-      return { ok: false, error: errText };
+      try {
+        const parsed = JSON.parse(errText);
+        return {
+          ok: false,
+          error: parsed?.message || parsed?.error || errText,
+        };
+      } catch {
+        return { ok: false, error: errText };
+      }
     }
     return { ok: true };
   } catch (e: any) {
