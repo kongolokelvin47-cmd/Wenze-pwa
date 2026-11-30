@@ -2,7 +2,10 @@
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 const url = process.env.NEXT_PUBLIC_SUPABASE_URL || "";
-const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || "";
+const key =
+  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+  process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_DEFAULT_KEY ||
+  "";
 
 if (typeof window !== "undefined" && (!url || !key)) {
   console.error(
@@ -77,13 +80,18 @@ export const estPublic = (t: string): boolean =>
     ((t || "").toUpperCase() as (typeof TYPES_PUBLIC)[number])
   );
 
-export const estPaye = (p: any): boolean =>
-  p?.statut === "PAYÉ" || p?.statut === "PAYE" || p?.statut === "VALIDE";
+export const estPaye = (p: any): boolean => {
+  const s = String(p?.statut || "").toUpperCase();
+  return s === "PAYÉ" || s === "PAYE" || s === "VALIDE" || s === "VALIDÉ";
+};
 
-export const estActif = (s: string): boolean =>
-  s === "ACTIF" || s === "VALIDEE" || s === "PAYE" || s === "PAYÉ";
+export const estActif = (s: string): boolean => {
+  const v = String(s || "").toUpperCase();
+  return v === "ACTIF" || v === "VALIDEE" || v === "VALIDÉE" || v === "PAYE" || v === "PAYÉ";
+};
 
-export const typePaiement = (p: any): string => p?.type_paiement || p?.type || "";
+export const typePaiement = (p: any): string =>
+  String(p?.type_paiement || p?.type || "").toUpperCase();
 
 export const getConfig = (row: any) => ({
   title: row?.title || "WENZE WENZE",
@@ -94,20 +102,27 @@ export const getConfig = (row: any) => ({
   btn: row?.btn || row?.btn_color || "#111111",
 });
 
+function montantValide(p: any): number {
+  const n = Number(p?.montant ?? 0);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
 // Comptabilité alignée sur le modèle 0 % de commission par défaut
 export function compta(paiements: any[], pctCommission = 0) {
-  const payes = Array.isArray(paiements) ? paiements.filter(estPaye) : [];
+  const liste = Array.isArray(paiements) ? paiements : [];
+  const payes = liste.filter(estPaye);
   const premiers = payes.filter((p) => typePaiement(p) === "PREMIER");
   const occasionnels = payes.filter((p) => typePaiement(p) === "OCCASIONNELLE");
   const renouvellements = payes.filter(
     (p) => typePaiement(p) === "RENOUVELLEMENT"
   );
   const baseCommission = [...premiers, ...occasionnels].reduce(
-    (s, p) => s + Number(p.montant || 0),
+    (s, p) => s + montantValide(p),
     0
   );
-  const totalVentes = payes.reduce((s, p) => s + Number(p.montant || 0), 0);
-  const commission = Math.round((baseCommission * pctCommission) / 100);
+  const totalVentes = payes.reduce((s, p) => s + montantValide(p), 0);
+  const taux = Number.isFinite(Number(pctCommission)) ? Number(pctCommission) : 0;
+  const commission = Math.round((baseCommission * taux) / 100);
   return {
     totalVentes,
     baseCommission,
@@ -117,9 +132,7 @@ export function compta(paiements: any[], pctCommission = 0) {
     occasionnels: occasionnels.length,
     renouvellements: renouvellements.length,
     payes: payes.length,
-    enAttente: Array.isArray(paiements)
-      ? paiements.filter((p) => !estPaye(p)).length
-      : 0,
+    enAttente: liste.filter((p) => !estPaye(p)).length,
   };
 }
 
