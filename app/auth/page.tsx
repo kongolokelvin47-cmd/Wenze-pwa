@@ -20,6 +20,7 @@ export const dynamic = "force-dynamic";
 const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
 const MAX_FREE_IMAGES = Math.min(3, Number(FREEMIUM?.maxImages || 3));
 const FREE_DAYS = Number(FREEMIUM?.dureeJours || 30);
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 type RoleUtilisateur =
   | "client"
@@ -185,10 +186,6 @@ export default function AuthPage() {
         router.replace("/dg-prive");
         return;
       }
-      const ab: any = verifierAbonnement();
-      if (ab?.isCache) {
-        router.replace("/abonnement?reason=cache");
-      }
     } catch {}
 
     const onSync = () => {
@@ -235,9 +232,9 @@ export default function AuthPage() {
         try {
           const { data } = await supabase
             .from("profiles")
-            .select("*")
+            .select("id, whatsapp, phone_e164, email, role, user_type, created_at")
             .eq("id", supaUserId)
-            .single();
+            .maybeSingle();
           profile = data;
         } catch {}
       }
@@ -258,6 +255,7 @@ export default function AuthPage() {
           existing?.role ||
           "vendeur"
       );
+      const roleStandard = role === "dg" ? "vendeur" : role;
 
       const wenzeUser = {
         id: supaUserId,
@@ -266,8 +264,8 @@ export default function AuthPage() {
         telephone: wa,
         phone_e164: wa ? `+243${wa}` : existing?.phone_e164 || "",
         email: userEmail || profile?.email || existing?.email || "",
-        role: role === "dg" ? "vendeur" : role,
-        user_type: role === "dg" ? "vendeur" : role,
+        role: roleStandard,
+        user_type: roleStandard,
         createdAt: profile?.created_at || existing?.createdAt || now,
         updatedAt: now,
         isCache: false,
@@ -316,6 +314,11 @@ export default function AuthPage() {
       setErreur(
         "Numéro WhatsApp RDC invalide (ex. : +243810000000, 243970000000 ou 0825000000)."
       );
+      return;
+    }
+
+    if (emailPropre && !EMAIL_REGEX.test(emailPropre)) {
+      setErreur("Adresse Gmail invalide.");
       return;
     }
 
@@ -479,20 +482,16 @@ export default function AuthPage() {
         }
       } catch {}
 
-      if (payload?.isNewUser) {
+      if (payload?.isNewUser || !isLogin) {
         setInfoMsg(
-          `Compte créé • Freemium : ${MAX_FREE_IMAGES} images max / ${FREE_DAYS} jours puis is_visible = false • 0 % commission.`
+          `Bienvenue sur Wenze Wenze ! Compte validé • ${MAX_FREE_IMAGES} images max / ${FREE_DAYS} jours puis is_visible = false • 0 % commission.`
         );
       } else {
-        setInfoMsg("Connexion validée. Redirection...");
+        setInfoMsg("Bienvenue sur Wenze Wenze ! Connexion validée.");
       }
 
       redirectTimerRef.current = setTimeout(() => {
-        if (payload?.isNewUser || !isLogin) {
-          router.push("/onboarding");
-        } else {
-          router.push("/");
-        }
+        router.push("/");
       }, 800);
     } catch (e: any) {
       tracerAuthJournal(
