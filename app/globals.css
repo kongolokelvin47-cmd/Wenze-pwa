@@ -5,27 +5,47 @@
 :root {
   --wenze-primary: #6C3CE0;
   --wenze-primary-dark: #5A2FC0;
+  --wenze-main: #6C3CE0;
+  --wenze-btn: #111111;
   --wenze-bg: #FFFBF0;
   --wenze-card: #FFFFFF;
+  --wenze-surface: #FFFFFF;
   --wenze-text: #1A1A1A;
   --wenze-green: #00C950;
+  --wenze-radius: 16px;
 }
 
-* { 
-  box-sizing: border-box; 
-  margin: 0; 
-  padding: 0; 
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
 }
 
 html {
   scroll-behavior: smooth;
 }
 
-body { 
-  font-family: system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; 
+body {
+  font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   background: var(--wenze-bg);
   color: var(--wenze-text);
   -webkit-font-smoothing: antialiased;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+/* Typographies pilotées depuis le Bureau DG */
+html[data-wenze-font="serif"] body {
+  font-family: Georgia, "Times New Roman", serif;
+}
+
+html[data-wenze-font="mono"] body {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+}
+
+/* Adaptation automatique des cartes en mode sombre DG */
+html[data-wenze-theme="sombre"] .bg-white {
+  background-color: var(--wenze-surface) !important;
+  color: var(--wenze-text);
 }
 
 /* Images par défaut - sans !important */
@@ -48,8 +68,8 @@ img {
   width: 100%;
   aspect-ratio: 1 / 1;
   object-fit: cover;
-  background: #fff;
-  border-radius: 12px;
+  background: var(--wenze-card);
+  border-radius: var(--wenze-radius);
 }
 
 .product-image.contain {
@@ -58,15 +78,17 @@ img {
 }
 
 /* Carrousel Wenze Video */
-.scrollbar-hide::-webkit-scrollbar {
+.scrollbar-hide::-webkit-scrollbar,
+.no-scrollbar::-webkit-scrollbar {
   display: none;
 }
-.scrollbar-hide {
+.scrollbar-hide,
+.no-scrollbar {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
 
-/* Boutons WENZE - pour tes formules */
+/* Boutons WENZE - synchronisés avec la couleur principale du DG */
 .btn-wenze {
   background: var(--wenze-primary);
   color: white;
@@ -76,11 +98,14 @@ img {
 }
 .btn-wenze:hover {
   background: var(--wenze-primary-dark);
+  filter: brightness(0.92);
 }
 .btn-wenze:active {
   transform: scale(0.98);
 }
 
 @media (max-width: 768px) {
-  .product-image { aspect-ratio: 4 / 3; }
+  .product-image {
+    aspect-ratio: 4 / 3;
+  }
 }
