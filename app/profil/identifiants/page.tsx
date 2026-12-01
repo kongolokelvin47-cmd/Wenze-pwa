@@ -3,14 +3,23 @@
 import React, { useState, useEffect } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { supabase } from "@/lib/supabase";
+import {
+  supabase,
+  syncCompteVersSupabase,
+  notifierFluxDG,
+} from "@/lib/supabase";
 import { lireSession, cle9 } from "@/lib/connexion";
 
 export const dynamic = "force-dynamic";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-function tracerIdentiteJournal(message: string, role: string, wa: string) {
+function tracerIdentiteJournal(
+  message: string,
+  role: string,
+  wa: string,
+  userObj?: any
+) {
   try {
     if (typeof window === "undefined") return;
     const raw = localStorage.getItem("wenze_journal");
@@ -46,6 +55,13 @@ function tracerIdentiteJournal(message: string, role: string, wa: string) {
       "wenze_journal_activite",
       JSON.stringify(prev.slice(0, 60))
     );
+
+    notifierFluxDG("compte", message, {
+      whatsapp: wa,
+      role: role || "client",
+      email: userObj?.email || "",
+    });
+
     window.dispatchEvent(new Event("wenze-update"));
   } catch {}
 }
@@ -220,12 +236,16 @@ export default function IdentifiantsProfilPage() {
         } catch {}
       }
 
+      setSession(updatedUser);
+      void syncCompteVersSupabase(updatedUser);
+
       tracerIdentiteJournal(
         mode === "link_email"
           ? `Gmail lié (${emailClean}) au WhatsApp +243${waDigits}`
           : `Compte récupéré via ${emailClean} • nouveau WhatsApp +243${waDigits}`,
         updatedUser.role,
-        waDigits
+        waDigits,
+        updatedUser
       );
 
       setSucces(payload?.message || "Mise à jour enregistrée.");
@@ -243,10 +263,13 @@ export default function IdentifiantsProfilPage() {
   };
 
   return (
-    <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] pb-16">
+    <div
+      className="max-w-[430px] mx-auto min-h-screen pb-16"
+      style={{ background: "var(--wenze-bg, #FFFBF0)" }}
+    >
       <header className="sticky top-0 bg-white/95 backdrop-blur z-20 p-4 border-b flex items-center gap-3">
         <Link
-          href="/auth"
+          href="/profil"
           className="w-9 h-9 bg-gray-100 rounded-full flex items-center justify-center font-bold"
         >
           ←
