@@ -14,6 +14,11 @@ import {
   libererPlace,
 } from "@/lib/paiement";
 import { lireSession } from "@/lib/connexion";
+import {
+  syncPublicationVersSupabase,
+  notifierFluxDG,
+  hydraterDepuisSupabase,
+} from "@/lib/supabase";
 import { MAX_ACTIVES, MAX_PHOTOS, cleanWa, getUser, readList } from "./helpers";
 import { StatusBanners, TicketPicker, PhotoPicker } from "./Sections";
 import ProductForm from "./ProductForm";
@@ -153,30 +158,6 @@ function notifierClientsNouvellePublication(annonce: any) {
   } catch {}
 }
 
-function pousserVersDgPrive(
-  categorie: "compte" | "publication" | "boutique" | "paiement" | "moderation",
-  resume: string,
-  meta: Record<string, any> = {}
-) {
-  try {
-    if (typeof window === "undefined") return;
-    const prev = readList("wenze_dg_controle");
-    const entry = {
-      id: `dg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      ts: Date.now(),
-      date: new Date().toISOString(),
-      categorie,
-      resume,
-      ...meta,
-    };
-    localStorage.setItem(
-      "wenze_dg_controle",
-      JSON.stringify([entry, ...prev].slice(0, 150))
-    );
-    window.dispatchEvent(new Event("wenze-dg-update"));
-  } catch {}
-}
-
 function PublierContent() {
   const router = useRouter();
   const sp = useSearchParams();
@@ -224,6 +205,7 @@ function PublierContent() {
   });
 
   useEffect(() => {
+    void hydraterDepuisSupabase();
     return () => {
       if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -424,7 +406,7 @@ function PublierContent() {
     );
   }
 
-  function handlePublish() {
+  async function handlePublish() {
     if (!ab) {
       notify("Vérification de l'abonnement en cours...", "error");
       return;
@@ -588,10 +570,11 @@ function PublierContent() {
         created_at: createdAtFinal,
         createdAt: createdAtFinal,
         expireAt: expireAtFinal,
-        statut: "actif",
+        statut: "ACTIVE",
         is_public: true,
         is_visible: true,
         venteFlash: estVenteFlash,
+        vente_flash: estVenteFlash,
         flashSale: estVenteFlash,
         remise: estVenteFlash ? Number(form.remise || 10) : 0,
         typeAnnonce: estGros ? "gros" : "detail",
@@ -634,7 +617,8 @@ function PublierContent() {
         notifierClientsNouvellePublication(annonce);
       }
 
-      pousserVersDgPrive(
+      void syncPublicationVersSupabase(annonce);
+      notifierFluxDG(
         "publication",
         isEditMode
           ? `Mise à jour annonce publique "${annonce.titre}" (${prixNum}$)`
@@ -755,7 +739,10 @@ function PublierContent() {
     : `🆓 Gratuit ${ab.count || 0}/${FREEMIUM.maxImages}`;
 
   return (
-    <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] pb-28">
+    <div
+      className="max-w-[430px] mx-auto min-h-screen pb-28"
+      style={{ background: "var(--wenze-bg, #FFFBF0)" }}
+    >
       {showSuccess ? (
         <div className="fixed inset-0 bg-black/60 z-[100] flex items-center justify-center p-4">
           <div className="bg-white rounded-[28px] max-w-[360px] w-full p-6 text-center border-2 border-black shadow-2xl">
@@ -898,7 +885,6 @@ function PublierContent() {
           activites={activites}
         />
 
-        {/* Visibilité publique + Vente Flash */}
         <div className="bg-white border rounded-2xl p-4 space-y-2.5">
           <div className="flex items-center justify-between">
             <div>
@@ -934,7 +920,6 @@ function PublierContent() {
           )}
         </div>
 
-        {/* Localisation RDC : 26 provinces, 24 communes Kinshasa, quartier, avenue + GPS */}
         <div className="bg-white border rounded-2xl p-4 space-y-3">
           <div className="flex items-center justify-between">
             <p className="font-black text-[13px]">📍 Localisation (RDC)</p>
@@ -1101,7 +1086,7 @@ function PublierContent() {
         <div className="max-w-[430px] mx-auto">
           <button
             type="button"
-            onClick={handlePublish}
+            onClick={() => void handlePublish()}
             disabled={saving || !!showSuccess || blocked}
             className="w-full bg-black text-white py-3.5 rounded-full font-black text-[13px] disabled:opacity-50"
           >
