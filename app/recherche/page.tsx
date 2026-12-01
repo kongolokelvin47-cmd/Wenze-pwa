@@ -3,6 +3,7 @@
 import { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
 import { lireSession, cle9 } from "@/lib/connexion";
+import { supabase, hydraterDepuisSupabase } from "@/lib/supabase";
 import {
   getCategorieById,
   normalizeCategorie,
@@ -12,6 +13,8 @@ import {
   TAUX_CDF,
   FREEMIUM,
   MAX_ANNONCES_ACTIVES,
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
   toCDFString,
   usd,
   isCompteCache,
@@ -24,6 +27,8 @@ const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
 const MAX_FREE_IMAGES = Math.min(3, Number(FREEMIUM?.maxImages || 3));
 const FREE_DAYS = Number(FREEMIUM?.dureeJours || 30);
 
+type PorteeLogistique = "TOUS" | "QUARTIER" | "COMMUNE_PROVINCE" | "PAYS_INTERNATIONAL";
+
 const safeParse = (k: string) => {
   try {
     if (typeof window === "undefined") return [];
@@ -35,15 +40,68 @@ const safeParse = (k: string) => {
   }
 };
 
+function getOwnerKey(u: any): string {
+  if (!u) return "";
+  const wa = String(
+    u.ownerWhatsapp || u.whatsapp || u.phone_e164 || u.telephone || ""
+  )
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+/, "");
+  const id = String(u.id || u.uid || u.email || "").trim();
+  return wa || id || "";
+}
+
+function estCompteAcheteurPur(u: any): boolean {
+  if (!u || typeof u !== "object") return false;
+  const role = String(u.role || u.user_type || u.typeCompte || "")
+    .trim()
+    .toLowerCase();
+  const aBoutique = Boolean(
+    u.aBoutique ||
+      u.boutique_id ||
+      u.nomBoutique ||
+      u.nomEtablissement ||
+      ["vendeur", "grossiste", "prestataire", "boutique", "dg", "admin"].includes(
+        role
+      )
+  );
+  if (aBoutique) return false;
+  return (
+    u.searchable === false ||
+    u.estAcheteur === true ||
+    role === "client" ||
+    role === "acheteur" ||
+    role === ""
+  );
+}
+
+function estOffreGros(item: any): boolean {
+  const t = String(
+    item?.typeAnnonce ||
+      item?.typeOffre ||
+      item?.type_annonce ||
+      item?.typeEspacePro ||
+      item?.role ||
+      ""
+  )
+    .trim()
+    .toLowerCase();
+  return t === "gros" || t.includes("grossiste") || t.includes("b2b");
+}
+
 function isAnnonceVisibleRecherche(a: any): boolean {
   if (
     !a ||
     a.is_visible === false ||
+    a.is_public === false ||
+    a.masque === true ||
     a.statut === "masque" ||
     a.statut === "expire"
   ) {
     return false;
   }
+  if (estCompteAcheteurPur(a)) return false;
+
   if (a.isFreemium || a.plan === "GRATUIT" || a.palier === "GRATUIT") {
     const baseTime = new Date(
       a.createdAt || a.created_at || a.updatedAt || 0
@@ -69,55 +127,59 @@ function lireConfigPublique(): Record<string, any> {
   }
 }
 
-function tracerRechercheJournal(
-  action: "RECHERCHE_EXECUTEE",
-  acteurWa: string,
-  roleActuel: string,
-  detail?: string
-) {
+function pousserNotificationRecherchePerso(userObj: any, detail: string) {
   try {
-    if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_journal");
-    const list = raw ? JSON.parse(raw) : [];
-    const arr = Array.isArray(list) ? list : [];
-    arr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action,
-      acteurWhatsapp: acteurWa,
-      detail: detail || "",
-      createdAt: new Date().toISOString(),
-    });
-    localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
+    if (typeof window === "undefined" || !detail) return;
+    const owner = getOwnerKey(userObj);
+    if (!owner) return;
 
-    if (detail) {
-      const prevAct = safeParse("wenze_journal_activite");
-      const msg = `Recherche effectuée : "${detail}"`;
-      const last = prevAct[0];
-      if (
-        !last ||
-        last.message !== msg ||
-        Date.now() - Number(last.ts || 0) >= 4000
-      ) {
-        const entry = {
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-          ts: Date.now(),
-          date: new Date().toLocaleString("fr-FR", {
-            day: "2-digit",
-            month: "2-digit",
-            hour: "2-digit",
-            minute: "2-digit",
-          }),
-          role: roleActuel || "client",
-          type: "navigation",
-          message: msg,
-        };
-        localStorage.setItem(
-          "wenze_journal_activite",
-          JSON.stringify([entry, ...prevAct].slice(0, 60))
-        );
-        window.dispatchEvent(new Event("wenze-update"));
-      }
+    const notifKey = `wenze_notifications_perso_${owner}`;
+    const prev = safeParse(notifKey);
+    const msg = `Recherche effectuée : "${detail}"`;
+    const last = prev[0];
+    if (
+      last &&
+      last.message === msg &&
+      Date.now() - Number(last.ts || 0) < 10000
+    ) {
+      return;
     }
+
+    const entry = {
+      id: `notif_rech_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      ownerKey: owner,
+      ts: Date.now(),
+      date: new Date().toLocaleString("fr-FR", {
+        day: "2-digit",
+        month: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
+      titre: "Recherche sur Wenze Wenze",
+      message: msg,
+      lien: "/recherche",
+      lu: false,
+    };
+
+    localStorage.setItem(
+      notifKey,
+      JSON.stringify([entry, ...prev].slice(0, 60))
+    );
+
+    if (supabase?.from) {
+      void supabase
+        .from("notifications_perso")
+        .insert({
+          owner_key: owner,
+          titre: entry.titre,
+          message: entry.message,
+          lien: entry.lien,
+          lu: false,
+        })
+        .then(() => {});
+    }
+
+    window.dispatchEvent(new Event("wenze-notifications-update"));
   } catch {}
 }
 
@@ -130,14 +192,40 @@ function formatZoneCourte(item: any): string {
   return parts.join(" • ");
 }
 
+function calculerScoreLogistique(item: any, user: any): number {
+  if (!user) return 3;
+  const uQuartier = String(user?.quartier || "").trim().toLowerCase();
+  const uCommune = String(user?.commune || "").trim().toLowerCase();
+  const uProvince = String(user?.province || "").trim().toLowerCase();
+
+  const iQuartier = String(item?.quartier || "").trim().toLowerCase();
+  const iCommune = String(item?.commune || "").trim().toLowerCase();
+  const iProvince = String(item?.province || "").trim().toLowerCase();
+
+  // 1. Quartier -> 2. Commune & Province -> 3. Pays / International
+  if (uQuartier && iQuartier && iQuartier.includes(uQuartier)) return 1;
+  if (
+    (uCommune && iCommune && iCommune.includes(uCommune)) ||
+    (uProvince && iProvince && iProvince.includes(uProvince))
+  ) {
+    return 2;
+  }
+  return 3;
+}
+
 export default function RecherchePage() {
   const [search, setSearch] = useState("");
   const [debounced, setDebounced] = useState("");
   const [resultBoutiques, setResultBoutiques] = useState<any[]>([]);
   const [resultAnnonces, setResultAnnonces] = useState<any[]>([]);
   const [filterCat, setFilterCat] = useState<string>("all");
+  const [porteeLogistique, setPorteeLogistique] =
+    useState<PorteeLogistique>("TOUS");
   const [moi, setMoi] = useState<any>(null);
   const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || TAUX_CDF || 2300)
+  );
   const [syncTick, setSyncTick] = useState(0);
 
   const monRole = String(moi?.role || "client").toLowerCase();
@@ -149,7 +237,7 @@ export default function RecherchePage() {
 
   const getPrixAnnonceUSD = useCallback(
     (a: any): number => {
-      const estGros = a?.typeAnnonce === "gros";
+      const estGros = estOffreGros(a);
       if (estGros && jePeuxVoirGros) {
         const pg = Number(a?.prixGrosUSD ?? a?.prixGros ?? 0);
         if (pg > 0) return pg;
@@ -161,26 +249,48 @@ export default function RecherchePage() {
 
   useEffect(() => {
     if (typeof window === "undefined") return;
-    setCfgPublique(lireConfigPublique());
-    const session: any = lireSession();
-    const rawUser = localStorage.getItem("wenze_user");
-    const currentUser =
-      session ||
-      (() => {
-        try {
-          return rawUser ? JSON.parse(rawUser) : null;
-        } catch {
-          return null;
-        }
-      })();
-    setMoi(currentUser);
+    const loadUserAndConfig = () => {
+      setCfgPublique(lireConfigPublique());
+      setTauxActif(Number(getTauxCDFActif() || TAUX_CDF || 2300));
+      const session: any = lireSession();
+      const rawUser = localStorage.getItem("wenze_user");
+      const currentUser =
+        session ||
+        (() => {
+          try {
+            return rawUser ? JSON.parse(rawUser) : null;
+          } catch {
+            return null;
+          }
+        })();
+      setMoi(currentUser);
+    };
 
-    const onSync = () => setSyncTick((t) => t + 1);
+    loadUserAndConfig();
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) {
+          await chargerConfigTarifsDepuisSupabase(supabase);
+        }
+        loadUserAndConfig();
+        setSyncTick((t) => t + 1);
+      } catch {}
+    })();
+
+    const onSync = () => {
+      loadUserAndConfig();
+      setSyncTick((t) => t + 1);
+    };
     window.addEventListener("storage", onSync);
     window.addEventListener("wenze-update", onSync);
+    window.addEventListener("wenze-tarifs-update", onSync);
+    window.addEventListener("wenze_annonces_updated", onSync);
     return () => {
       window.removeEventListener("storage", onSync);
       window.removeEventListener("wenze-update", onSync);
+      window.removeEventListener("wenze-tarifs-update", onSync);
+      window.removeEventListener("wenze_annonces_updated", onSync);
     };
   }, []);
 
@@ -205,12 +315,19 @@ export default function RecherchePage() {
     try {
       if (currentRaw) {
         const u = JSON.parse(currentRaw);
-        const wa = cle9(u?.ownerWhatsapp || u?.whatsapp || u?.telephone || "");
-        if (wa) map.set(wa, u);
+        // Un compte acheteur sans boutique ne doit jamais apparaître dans les résultats
+        if (!estCompteAcheteurPur(u)) {
+          const wa = cle9(
+            u?.ownerWhatsapp || u?.whatsapp || u?.telephone || u?.id || ""
+          );
+          if (wa) map.set(wa, u);
+        }
       }
     } catch {}
 
     for (const u of allUsers) {
+      // Exclusion stricte des acheteurs sans boutique
+      if (estCompteAcheteurPur(u)) continue;
       const wa = cle9(
         u?.ownerWhatsapp || u?.whatsapp || u?.telephone || u?.id || ""
       );
@@ -225,11 +342,16 @@ export default function RecherchePage() {
 
     const filteredBoutiques = allBoutiques
       .filter((u: any) => {
-        const nom = String(u?.nomEtablissement || u?.nom || "").toLowerCase();
+        if (!jePeuxVoirGros && estOffreGros(u)) return false;
+
+        const nom = String(
+          u?.nomBoutique || u?.nomEtablissement || u?.nom || ""
+        ).toLowerCase();
         const province = String(u?.province || "").toLowerCase();
         const commune = String(u?.commune || "").toLowerCase();
         const quartier = String(u?.quartier || "").toLowerCase();
         const avenue = String(u?.avenue || "").toLowerCase();
+        const pays = String(u?.pays || "").toLowerCase();
         const activite = String(
           u?.activite || u?.activiteId || ""
         ).toLowerCase();
@@ -240,12 +362,23 @@ export default function RecherchePage() {
           commune.includes(q) ||
           quartier.includes(q) ||
           avenue.includes(q) ||
+          pays.includes(q) ||
           activite.includes(q) ||
           cat.includes(q);
         if (!match) return false;
         if (
           filterCat !== "all" &&
           normalizeCategorie(u?.categorieId || "") !== filterCat
+        ) {
+          return false;
+        }
+
+        const score = calculerScoreLogistique(u, moi);
+        if (porteeLogistique === "QUARTIER" && score !== 1) return false;
+        if (
+          porteeLogistique === "COMMUNE_PROVINCE" &&
+          score !== 1 &&
+          score !== 2
         ) {
           return false;
         }
@@ -265,8 +398,10 @@ export default function RecherchePage() {
             Number(ab?.placesRestantes ?? PLAFOND_ACTIVES)
           ),
           _wa: cle9(u?.ownerWhatsapp || u?.whatsapp || u?.telephone || ""),
+          _scoreLogistique: calculerScoreLogistique(u, moi),
         };
       })
+      .sort((a: any, b: any) => a._scoreLogistique - b._scoreLogistique)
       .slice(0, 20);
 
     const allAnnonces = safeParse("wenze_annonces_list");
@@ -279,8 +414,12 @@ export default function RecherchePage() {
     const filteredAnnonces = allAnnonces
       .filter((a: any) => isAnnonceVisibleRecherche(a))
       .filter((a: any) => {
+        // Un acheteur ne voit que vente au détail et prestataires
+        if (!jePeuxVoirGros && estOffreGros(a)) return false;
+
         const waA = cle9(a?.ownerWhatsapp || a?.whatsapp || a?.userId || "");
         const vendeur = usersMap.get(waA);
+        if (vendeur && estCompteAcheteurPur(vendeur)) return false;
         try {
           if (
             vendeur &&
@@ -296,22 +435,39 @@ export default function RecherchePage() {
         ) {
           return false;
         }
+
+        const score = calculerScoreLogistique(a, moi);
+        if (porteeLogistique === "QUARTIER" && score !== 1) return false;
+        if (
+          porteeLogistique === "COMMUNE_PROVINCE" &&
+          score !== 1 &&
+          score !== 2
+        ) {
+          return false;
+        }
+
         const titre = String(a?.titre || a?.title || "").toLowerCase();
         const desc = String(a?.description || "").toLowerCase();
+        const boutique = String(
+          a?.nomBoutique || a?.vendeur || ""
+        ).toLowerCase();
         const province = String(a?.province || "").toLowerCase();
         const commune = String(a?.commune || "").toLowerCase();
         const quartier = String(a?.quartier || "").toLowerCase();
         const avenue = String(a?.avenue || "").toLowerCase();
         const ville = String(a?.ville || "").toLowerCase();
+        const pays = String(a?.pays || "").toLowerCase();
         const activite = String(a?.activite || "").toLowerCase();
         return (
           titre.includes(q) ||
           desc.includes(q) ||
+          boutique.includes(q) ||
           province.includes(q) ||
           commune.includes(q) ||
           quartier.includes(q) ||
           avenue.includes(q) ||
           ville.includes(q) ||
+          pays.includes(q) ||
           activite.includes(q)
         );
       })
@@ -330,26 +486,21 @@ export default function RecherchePage() {
           : a?.photo
           ? [a.photo]
           : [];
-        const safeImgs = isPaye
-          ? imgs
-          : imgs.slice(0, MAX_FREE_IMAGES);
+        const safeImgs = isPaye ? imgs : imgs.slice(0, MAX_FREE_IMAGES);
         return {
           ...a,
           _safeImages: safeImgs,
+          _scoreLogistique: calculerScoreLogistique(a, moi),
         };
       })
+      .sort((a: any, b: any) => a._scoreLogistique - b._scoreLogistique)
       .slice(0, Math.min(30, PLAFOND_ACTIVES));
 
     setResultBoutiques(filteredBoutiques);
     setResultAnnonces(filteredAnnonces);
 
-    tracerRechercheJournal(
-      "RECHERCHE_EXECUTEE",
-      cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
-      monRole,
-      debounced
-    );
-  }, [debounced, filterCat, moi, monRole, syncTick]);
+    pousserNotificationRecherchePerso(moi, debounced);
+  }, [debounced, filterCat, porteeLogistique, moi, jePeuxVoirGros, syncTick]);
 
   const total = resultBoutiques.length + resultAnnonces.length;
 
@@ -367,7 +518,7 @@ export default function RecherchePage() {
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Rechercher boutique, article, province, commune..."
+              placeholder="Rechercher boutique, détail, prestataire, quartier..."
               className="w-full border-2 rounded-full pl-11 pr-8 py-3 text-[13px] focus:ring-2 focus:ring-black outline-none focus:border-black"
               autoFocus
             />
@@ -385,7 +536,33 @@ export default function RecherchePage() {
             ) : null}
           </div>
         </div>
-        <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
+
+        {/* PRIORITÉ LOGISTIQUE : 1. QUARTIER -> 2. COMMUNE & PROVINCE -> 3. PAYS / INTERNATIONAL */}
+        <div className="mt-2.5 flex gap-1.5 overflow-x-auto pb-1">
+          {(
+            [
+              { id: "TOUS", label: "Toutes zones" },
+              { id: "QUARTIER", label: "1. Quartier" },
+              { id: "COMMUNE_PROVINCE", label: "2. Commune & Province" },
+              { id: "PAYS_INTERNATIONAL", label: "3. Pays / International" },
+            ] as const
+          ).map((z) => (
+            <button
+              key={z.id}
+              type="button"
+              onClick={() => setPorteeLogistique(z.id)}
+              className={`whitespace-nowrap px-3 py-1 rounded-full text-[10px] font-bold border transition ${
+                porteeLogistique === z.id
+                  ? "bg-orange-500 text-white border-orange-500"
+                  : "bg-gray-50 border-gray-200 text-gray-700"
+              }`}
+            >
+              {z.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="mt-2 flex gap-2 overflow-x-auto pb-1">
           <button
             type="button"
             onClick={() => setFilterCat("all")}
@@ -415,15 +592,14 @@ export default function RecherchePage() {
 
         <div className="mt-2 bg-black text-white rounded-xl p-2.5 text-[9px] flex justify-between items-center gap-2">
           <span>
-            <b>0 % commission</b> • Freemium :{" "}
-            <b>
-              {MAX_FREE_IMAGES} images max / {FREE_DAYS} jours
-            </b>{" "}
-            puis <b>is_visible = false</b> • Max <b>{PLAFOND_ACTIVES}</b>{" "}
-            actives • Min {usd(1)} ({toCDFString(1)})
+            <b>0 % commission</b> •{" "}
+            {jePeuxVoirGros
+              ? "Détail + Gros + Prestataires"
+              : "Vente au détail & Prestataires"}{" "}
+            • Min {usd(1)} ({toCDFString(1)})
           </span>
           <span className="bg-white text-black px-2 py-0.5 rounded-full font-black shrink-0">
-            {TAUX_CDF}
+            {tauxActif}
           </span>
         </div>
       </header>
@@ -437,7 +613,7 @@ export default function RecherchePage() {
             </p>
             <p className="text-[11px] text-gray-500 mt-2 max-w-[280px] mx-auto">
               Saisissez au moins 2 caractères • 0 % commission • Taux{" "}
-              {TAUX_CDF} CDF/$
+              {tauxActif} CDF/$
             </p>
             <div className="mt-6 flex flex-wrap gap-2 justify-center">
               {[
@@ -468,14 +644,14 @@ export default function RecherchePage() {
               Aucun résultat pour &ldquo;{debounced}&rdquo;
             </p>
             <p className="text-[11px] text-gray-500 mt-1">
-              0 % commission • Taux {TAUX_CDF} CDF/$ • Max {PLAFOND_ACTIVES}{" "}
+              0 % commission • Taux {tauxActif} CDF/$ • Max {PLAFOND_ACTIVES}{" "}
               actives
             </p>
             <Link
-              href="/publier"
+              href="/acheteur"
               className="mt-4 inline-block bg-black text-white px-5 py-2.5 rounded-full text-[11px] font-black"
             >
-              Publier une annonce
+              Ouvrir une boutique / espace pro
             </Link>
           </div>
         ) : null}
@@ -483,7 +659,7 @@ export default function RecherchePage() {
         {resultBoutiques.length > 0 ? (
           <div>
             <p className="font-black text-[13px] flex items-center gap-2">
-              <span>🏪 Boutiques • {resultBoutiques.length}</span>
+              <span>🏪 Boutiques &amp; Espaces Pro • {resultBoutiques.length}</span>
             </p>
             <div className="mt-3 grid gap-3">
               {resultBoutiques.map((b: any) => {
@@ -503,7 +679,12 @@ export default function RecherchePage() {
                       {b?.photo ? (
                         <img
                           src={b.photo}
-                          alt={b?.nomEtablissement || b?.nom || "Boutique"}
+                          alt={
+                            b?.nomBoutique ||
+                            b?.nomEtablissement ||
+                            b?.nom ||
+                            "Boutique"
+                          }
                           className="w-full h-full object-cover"
                         />
                       ) : (
@@ -513,7 +694,10 @@ export default function RecherchePage() {
                     <div className="flex-1 min-w-0">
                       <p className="font-black text-[13px] truncate flex items-center gap-2">
                         <span>
-                          {b?.nomEtablissement || b?.nom || "Boutique"}
+                          {b?.nomBoutique ||
+                            b?.nomEtablissement ||
+                            b?.nom ||
+                            "Boutique"}
                         </span>
                         <span className="text-[9px] bg-gray-100 px-1.5 py-0.5 rounded-full">
                           {b?._palierId}
@@ -524,7 +708,7 @@ export default function RecherchePage() {
                         {b?.activite || b?.activiteId || cat?.titre || ""}
                       </p>
                       <p className="text-[10px] text-gray-400 mt-1">
-                        {b?._places}/{PLAFOND_ACTIVES} places • Taux {TAUX_CDF}{" "}
+                        {b?._places}/{PLAFOND_ACTIVES} places • Taux {tauxActif}{" "}
                         CDF/$ • 0 % comm
                       </p>
                     </div>
@@ -556,7 +740,7 @@ export default function RecherchePage() {
                 const prixUSD = getPrixAnnonceUSD(a);
                 const imgSrc = a?._safeImages?.[0] || a?.photo;
                 const estGrosVisible =
-                  a?.typeAnnonce === "gros" &&
+                  estOffreGros(a) &&
                   jePeuxVoirGros &&
                   Number(a?.prixGrosUSD ?? a?.prixGros ?? 0) > 0;
                 return (
@@ -595,7 +779,10 @@ export default function RecherchePage() {
                       </p>
                       <p className="text-[9px] text-gray-400 mt-1 truncate">
                         {formatZoneCourte(a)} •{" "}
-                        {a?.ownerName || a?.nomBoutique || a?.vendeur || "Boutique"}
+                        {a?.ownerName ||
+                          a?.nomBoutique ||
+                          a?.vendeur ||
+                          "Boutique"}
                       </p>
                     </div>
                   </Link>
@@ -632,10 +819,10 @@ export default function RecherchePage() {
           <span className="text-[18px]">🛒</span>Panier
         </Link>
         <Link
-          href="/profil"
+          href="/acheteur"
           className="flex flex-col items-center gap-0.5 text-gray-500"
         >
-          <span className="text-[18px]">👤</span>Profil
+          <span className="text-[18px]">👤</span>Acheteur
         </Link>
       </nav>
     </div>
