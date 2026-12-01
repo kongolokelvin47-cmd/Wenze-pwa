@@ -85,58 +85,93 @@ function safeParseList(key: string): any[] {
   }
 }
 
-function tracerPanierJournal(
+function getOwnerKey(u: any): string {
+  if (!u) return "";
+  const wa = String(
+    u.ownerWhatsapp || u.whatsapp || u.phone_e164 || u.telephone || ""
+  )
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+/, "");
+  const id = String(u.id || u.uid || u.email || "").trim();
+  return wa || id || "";
+}
+
+function pousserNotificationPanier(
+  userObj: any,
+  titre: string,
+  message: string
+) {
+  try {
+    if (typeof window === "undefined") return;
+    const owner = getOwnerKey(userObj);
+    if (!owner) return;
+
+    const notifKey = `wenze_notifications_perso_${owner}`;
+    const prev = safeParseList(notifKey);
+    const entry = {
+      id: `notif_pan_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      ownerKey: owner,
+      ts: Date.now(),
+      date: new Date().toLocaleString("fr-FR", {
+        day: "2-digit",
+        month: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
+      titre,
+      message,
+      lien: "/panier",
+      lu: false,
+    };
+
+    localStorage.setItem(
+      notifKey,
+      JSON.stringify([entry, ...prev].slice(0, 60))
+    );
+
+    if (supabase?.from) {
+      void supabase
+        .from("notifications_perso")
+        .insert({
+          owner_key: owner,
+          titre,
+          message,
+          lien: "/panier",
+          lu: false,
+        })
+        .then(() => {});
+    }
+
+    window.dispatchEvent(new Event("wenze-notifications-update"));
+    window.dispatchEvent(new Event("wenze-update"));
+  } catch {}
+}
+
+function tracerPanierNotification(
   action: "PANIER_COMMANDE_WA" | "PANIER_VIDE" | "PANIER_ARTICLE_SUPPRIME",
   acteurWa: string,
   roleActuel: string,
   detail?: string,
-  meta?: Record<string, any>
+  meta?: Record<string, any>,
+  userObj?: any
 ) {
   try {
     if (typeof window === "undefined") return;
-    const arr = safeParseList("wenze_journal");
-    arr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action,
-      acteurWhatsapp: acteurWa,
-      detail: detail || "",
-      createdAt: new Date().toISOString(),
-    });
-    localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
-
-    const prevAct = safeParseList("wenze_journal_activite");
-    const labelAction =
+    const msg =
       action === "PANIER_COMMANDE_WA"
-        ? `Commande WhatsApp panier : ${detail || ""}`
+        ? `Commande WhatsApp panier : ${detail || ""}`.trim()
         : action === "PANIER_ARTICLE_SUPPRIME"
-        ? `Article retiré du panier (${detail || ""})`
-        : `Panier vidé (${detail || "0 article"})`;
-    const msg = labelAction.trim();
-    const last = prevAct[0];
-    if (
-      !last ||
-      last.message !== msg ||
-      Date.now() - Number(last.ts || 0) >= 4000
-    ) {
-      const entry = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        ts: Date.now(),
-        date: new Date().toLocaleString("fr-FR", {
-          day: "2-digit",
-          month: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        role: roleActuel || "client",
-        type: "panier",
-        message: msg,
-      };
-      localStorage.setItem(
-        "wenze_journal_activite",
-        JSON.stringify([entry, ...prevAct].slice(0, 60))
-      );
-      window.dispatchEvent(new Event("wenze-update"));
-    }
+        ? `Article retiré du panier (${detail || ""})`.trim()
+        : `Panier vidé (${detail || "0 article"})`.trim();
+
+    const titre =
+      action === "PANIER_COMMANDE_WA"
+        ? "Commande envoyée sur WhatsApp"
+        : action === "PANIER_ARTICLE_SUPPRIME"
+        ? "Article retiré du panier"
+        : "Panier vidé";
+
+    pousserNotificationPanier(userObj, titre, msg);
 
     if (action === "PANIER_COMMANDE_WA") {
       notifierFluxDG("paiement", msg, {
@@ -398,11 +433,13 @@ export default function Panier() {
         (it: any) => String(it?.id || it?.annonceId || "") !== String(id)
       );
       localStorage.setItem("wenze_panier", JSON.stringify(next));
-      tracerPanierJournal(
+      tracerPanierNotification(
         "PANIER_ARTICLE_SUPPRIME",
         cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
         monRole,
-        String(id)
+        String(id),
+        undefined,
+        moi
       );
       window.dispatchEvent(new Event("wenze-update"));
       load();
@@ -415,11 +452,13 @@ export default function Panier() {
       return;
     }
     localStorage.setItem("wenze_panier", "[]");
-    tracerPanierJournal(
+    tracerPanierNotification(
       "PANIER_VIDE",
       cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
       monRole,
-      `${items.length} article(s)`
+      `${items.length} article(s)`,
+      undefined,
+      moi
     );
     window.dispatchEvent(new Event("wenze-update"));
     setItems([]);
@@ -683,7 +722,7 @@ export default function Panier() {
                     target="_blank"
                     rel="noopener noreferrer"
                     onClick={() =>
-                      tracerPanierJournal(
+                      tracerPanierNotification(
                         "PANIER_COMMANDE_WA",
                         cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
                         monRole,
@@ -694,7 +733,8 @@ export default function Panier() {
                           montantUSD: g.totalUSD,
                           montantCDF: toCDFString(g.totalUSD),
                           nbArticles: g.items.length,
-                        }
+                        },
+                        moi
                       )
                     }
                     className="flex-1 bg-[#25D366] text-white text-[12px] font-black py-3 rounded-full flex justify-center items-center gap-2"
@@ -761,7 +801,7 @@ export default function Panier() {
                 target="_blank"
                 rel="noopener noreferrer"
                 onClick={() =>
-                  tracerPanierJournal(
+                  tracerPanierNotification(
                     "PANIER_COMMANDE_WA",
                     cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
                     monRole,
@@ -772,7 +812,8 @@ export default function Panier() {
                       montantUSD: g.totalUSD,
                       montantCDF: toCDFString(g.totalUSD),
                       nbArticles: g.items.length,
-                    }
+                    },
+                    moi
                   )
                 }
                 className="whitespace-nowrap bg-[#25D366] text-white text-[11px] font-black px-5 py-3 rounded-full"
