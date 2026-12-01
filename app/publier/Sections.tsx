@@ -1,216 +1,273 @@
 "use client";
 
-import { lireSession } from "@/lib/connexion";
-import { FREEMIUM } from "@/lib/paiement";
+import { useRef } from "react";
+import Link from "next/link";
+import { FREEMIUM, toCDFString } from "@/lib/paiement";
+import {
+  MAX_PHOTOS,
+  compressImage,
+  appendJournalActivite,
+  pousserVersDgPrive,
+  getUser,
+} from "./helpers";
 
-export const DAY_MS = 86400000;
-export const MAX_ACTIVES = 50;
-export const MAX_PHOTOS = 4;
-export const MAX_PHOTOS_FREEMIUM = Number(FREEMIUM?.maxImages || 3);
+export function StatusBanners({
+  ab,
+  isEditMode,
+}: {
+  ab: any;
+  isEditMode: boolean;
+}) {
+  if (!ab || isEditMode) return null;
 
-export type TypeActiviteWenze =
-  | "navigation"
-  | "panier"
-  | "annonce"
-  | "contact"
-  | "compte";
-
-export type CategorieControleDg =
-  | "compte"
-  | "publication"
-  | "boutique"
-  | "paiement"
-  | "moderation";
-
-export function cleanWa(n: any): string {
-  return (n || "").toString().replace(/[^0-9]/g, "").replace(/^0+/, "");
-}
-
-export function getUser(): any {
-  try {
-    if (typeof window === "undefined") return null;
-    const session: any = lireSession();
-    if (session && typeof session === "object") return session;
-    const r = localStorage.getItem("wenze_user");
-    return r ? JSON.parse(r) : null;
-  } catch {
-    return null;
+  if (ab.isCache) {
+    return (
+      <div className="bg-red-50 border-2 border-red-300 rounded-2xl p-4 space-y-2">
+        <p className="font-black text-[13px] text-red-800">
+          🔒 Compte en cache / masqué
+        </p>
+        <p className="text-[11px] text-red-700 leading-relaxed">
+          {ab.message ||
+            "Votre compte ou quota est actuellement restreint. Activez un ticket pour reprendre la publication."}
+        </p>
+        <Link
+          href="/abonnement?msg=cache"
+          className="inline-block bg-black text-white px-4 py-2 rounded-full text-[11px] font-black"
+        >
+          Voir les tickets / abonnements →
+        </Link>
+      </div>
+    );
   }
-}
 
-export function getOwnerKey(userObj?: any): string {
-  const u = userObj || getUser();
-  if (!u) return "";
-  const wa = cleanWa(u.ownerWhatsapp || u.whatsapp || u.phone_e164);
-  const id = String(u.id || u.uid || u.email || "").trim();
-  return wa || id || "";
-}
-
-export function getJournalPersonnelKey(userObj?: any): string {
-  const owner = getOwnerKey(userObj);
-  return owner ? `wenze_journal_personnel_${owner}` : "";
-}
-
-export function readList(key: string): any[] {
-  try {
-    if (typeof window === "undefined") return [];
-    const v = JSON.parse(localStorage.getItem(key) || "[]");
-    return Array.isArray(v) ? v : [];
-  } catch {
-    return [];
+  if (!ab.peutPublier) {
+    return (
+      <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-4 space-y-2">
+        <p className="font-black text-[13px] text-amber-900">
+          ⚠️ Quota de publication atteint
+        </p>
+        <p className="text-[11px] text-amber-800 leading-relaxed">
+          {ab.message ||
+            `Offre gratuite : ${FREEMIUM?.maxImages || 3} images max / ${
+              FREEMIUM?.dureeJours || 30
+            } jours. Ticket dès 5$ (${toCDFString(5)}).`}
+        </p>
+        <Link
+          href="/abonnement"
+          className="inline-block bg-black text-white px-4 py-2 rounded-full text-[11px] font-black"
+        >
+          Recharger mes places →
+        </Link>
+      </div>
+    );
   }
-}
 
-export function writeList(key: string, value: any[]): boolean {
-  try {
-    if (typeof window === "undefined") return false;
-    localStorage.setItem(key, JSON.stringify(Array.isArray(value) ? value : []));
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-export function readJournalPersonnel(userObj?: any): any[] {
-  const u = userObj || getUser();
-  const owner = getOwnerKey(u);
-  const key = getJournalPersonnelKey(u);
-  if (!owner || !key) return [];
-  return readList(key).filter(
-    (entry: any) => !entry.ownerKey || entry.ownerKey === owner
+  return (
+    <div
+      className="border rounded-2xl p-3.5 flex items-center justify-between gap-2"
+      style={{ background: "var(--wenze-surface, #FFFFFF)" }}
+    >
+      <div className="min-w-0">
+        <p className="font-black text-[12px]">
+          {ab.badge || "🆓"} {ab.palierId || "Freemium"} • 0 % commission
+        </p>
+        <p className="text-[10px] text-gray-600 truncate">
+          {ab.message ||
+            `${ab.placesRestantes ?? ""} place(s) disponible(s)`.trim()}
+        </p>
+      </div>
+      <Link
+        href="/abonnement"
+        className="shrink-0 text-[10px] font-black underline text-gray-800"
+      >
+        Tickets
+      </Link>
+    </div>
   );
 }
 
-export function appendJournalActivite(
-  type: TypeActiviteWenze,
-  message: string,
-  role?: string,
-  userObj?: any
-): void {
-  try {
-    if (typeof window === "undefined") return;
-    const sessionUser = userObj || getUser();
-    const owner = getOwnerKey(sessionUser);
-    const key = getJournalPersonnelKey(sessionUser);
-    if (!owner || !key) return; // Strictement isolé au compte connecté
+export function TicketPicker({
+  tickets,
+  selectedId,
+  onSelect,
+}: {
+  tickets: any[];
+  selectedId: string;
+  onSelect: (id: string) => void;
+}) {
+  if (!Array.isArray(tickets) || tickets.length === 0) return null;
 
-    const prev = readList(key);
-    const last = prev[0];
-    if (
-      last &&
-      last.type === type &&
-      last.message === message &&
-      Date.now() - Number(last.ts || 0) < 4000
-    ) {
+  return (
+    <div
+      className="border rounded-2xl p-4 space-y-2.5"
+      style={{ background: "var(--wenze-surface, #FFFFFF)" }}
+    >
+      <p className="font-black text-[13px]">🎫 Choisir le ticket actif</p>
+      <div className="space-y-2">
+        {tickets.map((t: any) => {
+          const used = Number(t.imagesUsed || 0);
+          const max = Number(t.imagesMax || 0);
+          const plein = max > 0 && used >= max;
+          const actif = String(t.ticketId) === String(selectedId);
+
+          return (
+            <button
+              key={t.ticketId}
+              type="button"
+              disabled={plein}
+              onClick={() => onSelect(t.ticketId)}
+              className={`w-full text-left rounded-xl border-2 p-3 transition flex items-center justify-between gap-2 ${
+                actif
+                  ? "border-black bg-[#FFFBF0]"
+                  : plein
+                  ? "border-gray-200 bg-gray-50 opacity-50 cursor-not-allowed"
+                  : "border-gray-200 bg-white hover:border-gray-400"
+              }`}
+            >
+              <div className="min-w-0">
+                <p className="font-black text-[12px] truncate">
+                  {t.palierId || "Ticket"} #{String(t.ticketId).slice(-6)}
+                </p>
+                <p className="text-[10px] text-gray-500">
+                  {plein
+                    ? "Quota complet"
+                    : `${Math.max(0, max - used)} place(s) restante(s) (${used}/${max})`}
+                </p>
+              </div>
+              <span className="text-[10px] font-black px-2.5 py-1 rounded-full bg-black text-white shrink-0">
+                {actif ? "Sélectionné ✓" : plein ? "Plein" : "Utiliser"}
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+export function PhotoPicker({
+  photos,
+  setPhotos,
+  disabled,
+  notify,
+}: {
+  photos: string[];
+  setPhotos: (next: string[] | ((prev: string[]) => string[])) => void;
+  disabled: boolean;
+  notify: (msg: string, type?: string) => void;
+}) {
+  const inputRef = useRef<HTMLInputElement>(null);
+
+  const handleFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files || []);
+    e.target.value = "";
+    if (!files.length) return;
+
+    const restant = Math.max(0, MAX_PHOTOS - photos.length);
+    if (restant <= 0) {
+      notify(`Maximum ${MAX_PHOTOS} photos par annonce`, "error");
       return;
     }
 
-    const entry = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      ownerKey: owner,
-      ts: Date.now(),
-      date: new Date().toLocaleString("fr-FR", {
-        day: "2-digit",
-        month: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
-      role: role || sessionUser?.role || "vendeur",
-      type,
-      message,
-    };
+    const selection = files.slice(0, restant);
+    const ajoutees: string[] = [];
 
-    const next = [entry, ...prev].slice(0, 60);
-    if (writeList(key, next)) {
-      window.dispatchEvent(new Event("wenze-update"));
-    }
-  } catch {}
-}
-
-export function pousserVersDgPrive(
-  categorie: CategorieControleDg,
-  resume: string,
-  meta: Record<string, any> = {}
-): void {
-  try {
-    if (typeof window === "undefined") return;
-    const prev = readList("wenze_dg_controle");
-    const entry = {
-      id: `dg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      ts: Date.now(),
-      date: new Date().toISOString(),
-      categorie,
-      resume,
-      ...meta,
-    };
-    if (writeList("wenze_dg_controle", [entry, ...prev].slice(0, 200))) {
-      window.dispatchEvent(new Event("wenze-dg-update"));
-    }
-  } catch {}
-}
-
-export function notifierClientsPublication(annonce: any): void {
-  try {
-    if (typeof window === "undefined" || !annonce) return;
-    const prev = readList("wenze_notifications_list");
-    const notif = {
-      id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      ts: Date.now(),
-      read: false,
-      type: annonce.venteFlash ? "vente_flash" : "nouvelle_publication",
-      titre: annonce.venteFlash
-        ? `⚡ Vente Flash : ${annonce.titre}`
-        : `🆕 Nouvelle publication : ${annonce.titre}`,
-      message: `${annonce.titre} • ${annonce.prix || 0}$ (${
-        annonce.province || "Kinshasa"
-      }${annonce.commune ? ` - ${annonce.commune}` : ""})`,
-      annonceId: annonce.id,
-      categorieId: annonce.categorieId,
-      province: annonce.province || "Kinshasa",
-      commune: annonce.commune || "",
-    };
-    if (writeList("wenze_notifications_list", [notif, ...prev].slice(0, 120))) {
-      window.dispatchEvent(new Event("wenze-notif"));
-    }
-  } catch {}
-}
-
-/** Réduit une photo à 800 px en JPEG 65 % pour économiser le stockage du téléphone. */
-export function compressImage(file: File, max: number = 800): Promise<string> {
-  return new Promise((resolve, reject) => {
-    if (typeof window === "undefined" || typeof document === "undefined") {
-      reject(new Error("Compression d'image indisponible hors navigateur"));
-      return;
+    for (const file of selection) {
+      try {
+        const compressed = await compressImage(file, 800);
+        ajoutees.push(compressed);
+      } catch (err: any) {
+        notify(err?.message || "Photo ignorée", "error");
+      }
     }
 
-    const reader = new FileReader();
-    reader.onerror = () => reject(new Error("Lecture de la photo impossible"));
-    reader.onload = () => {
-      const img = new Image();
-      img.onerror = () => reject(new Error("Fichier image illisible"));
-      img.onload = () => {
-        let w = img.width || max;
-        let h = img.height || max;
-        if (w > h && w > max) {
-          h = Math.round((h * max) / w);
-          w = max;
-        } else if (h >= w && h > max) {
-          w = Math.round((w * max) / h);
-          h = max;
-        }
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.round(w));
-        canvas.height = Math.max(1, Math.round(h));
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-          reject(new Error("Contexte graphique indisponible"));
-          return;
-        }
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        resolve(canvas.toDataURL("image/jpeg", 0.65));
-      };
-      img.src = reader.result as string;
-    };
-    reader.readAsDataURL(file);
-  });
+    if (ajoutees.length > 0) {
+      setPhotos((prev: string[]) =>
+        [...prev, ...ajoutees].slice(0, MAX_PHOTOS)
+      );
+      const u = getUser();
+      appendJournalActivite(
+        "annonce",
+        `${ajoutees.length} photo(s) ajoutée(s) à la publication`,
+        u?.role,
+        u
+      );
+      pousserVersDgPrive(
+        "publication",
+        `${ajoutees.length} photo(s) préparée(s) pour une annonce`,
+        { acteur: u?.ownerWhatsapp || u?.whatsapp || "" }
+      );
+      notify(`${ajoutees.length} photo(s) ajoutée(s)`);
+    }
+  };
+
+  const retirerPhoto = (index: number) => {
+    setPhotos((prev: string[]) => prev.filter((_, i) => i !== index));
+  };
+
+  return (
+    <div
+      className="border rounded-2xl p-4 space-y-3"
+      style={{ background: "var(--wenze-surface, #FFFFFF)" }}
+    >
+      <div className="flex items-center justify-between">
+        <div>
+          <p className="font-black text-[13px]">
+            📷 Photos ({photos.length}/{MAX_PHOTOS}) *
+          </p>
+          <p className="text-[10px] text-gray-500">
+            Compressées automatiquement pour chargement rapide en RDC.
+          </p>
+        </div>
+        <button
+          type="button"
+          disabled={disabled || photos.length >= MAX_PHOTOS}
+          onClick={() => inputRef.current?.click()}
+          className="rounded-full px-3.5 py-2 text-[11px] font-black text-white disabled:opacity-40"
+          style={{ background: "var(--wenze-btn, #111111)" }}
+        >
+          + Ajouter
+        </button>
+      </div>
+
+      <input
+        ref={inputRef}
+        type="file"
+        accept="image/*"
+        multiple
+        className="hidden"
+        onChange={(e) => void handleFiles(e)}
+      />
+
+      {photos.length > 0 && (
+        <div className="grid grid-cols-4 gap-2">
+          {photos.map((src, idx) => (
+            <div
+              key={idx}
+              className="relative aspect-square rounded-xl overflow-hidden border bg-[#FFFBF0]"
+            >
+              <img
+                src={src}
+                alt={`Photo ${idx + 1}`}
+                className="w-full h-full object-cover"
+              />
+              {idx === 0 && (
+                <span className="absolute bottom-1 left-1 bg-black/80 text-white text-[8px] font-black px-1.5 py-0.5 rounded-full">
+                  Principale
+                </span>
+              )}
+              <button
+                type="button"
+                aria-label={`Supprimer la photo ${idx + 1}`}
+                onClick={() => retirerPhoto(idx)}
+                className="absolute top-1 right-1 w-5 h-5 rounded-full bg-red-600 text-white text-[10px] font-black flex items-center justify-center"
+              >
+                ✕
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
 }
