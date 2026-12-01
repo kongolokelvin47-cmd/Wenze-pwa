@@ -51,6 +51,9 @@ function appliquerStylesGlobaux() {
     root.style.setProperty("--wenze-radius", radius);
     root.dataset.wenzeTheme = theme;
     root.dataset.wenzeFont = font;
+    root.style.setProperty("--wenze-primary", main);
+root.style.setProperty("--wenze-card", surface);
+    
 
     document.body.style.backgroundColor = fond;
     document.body.style.color = texte;
