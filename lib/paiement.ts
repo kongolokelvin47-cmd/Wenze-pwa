@@ -10,6 +10,14 @@
  * - Maximum 50 annonces actives côté serveur.
  */
 
+import {
+  supabase,
+  TABLES,
+  syncPaiementVersSupabase,
+  notifierFluxDG,
+  hydraterDepuisSupabase,
+} from "@/lib/supabase";
+
 // ========== 0. CONSTANTES ET FORMATAGE ==========
 export const TAUX_CDF_DEFAUT = 2300;
 export let TAUX_CDF = TAUX_CDF_DEFAUT;
@@ -139,20 +147,7 @@ function emettreSyncTarifs(): void {
 }
 
 function journaliserDgTarif(resume: string, meta: Record<string, any> = {}): void {
-  try {
-    if (!hasWindow()) return;
-    const prev = readList<any>("wenze_dg_controle");
-    const entry = {
-      id: `dg-tarif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      ts: Date.now(),
-      date: new Date().toISOString(),
-      categorie: "moderation",
-      resume,
-      ...meta,
-    };
-    writeList("wenze_dg_controle", [entry, ...prev].slice(0, 200));
-    window.dispatchEvent(new Event("wenze-dg-update"));
-  } catch {}
+  notifierFluxDG("moderation", resume, meta);
 }
 
 export function readList<T = any>(key: string): T[] {
@@ -691,7 +686,11 @@ export function mettreAJourTarifDG(params: {
 
   if (params.palierId && courant.paliers?.[params.palierId]) {
     const pCourant = courant.paliers[params.palierId]!;
-    if (params.dureeId && params.nouveauPrixUSD !== undefined && nombreSur(params.nouveauPrixUSD, -1) >= 0) {
+    if (
+      params.dureeId &&
+      params.nouveauPrixUSD !== undefined &&
+      nombreSur(params.nouveauPrixUSD, -1) >= 0
+    ) {
       const v = nombreSur(params.nouveauPrixUSD, 0);
       if (params.dureeId === "1j") pCourant.prix1j = v;
       if (params.dureeId === "7j") pCourant.prix7j = v;
@@ -703,10 +702,16 @@ export function mettreAJourTarifDG(params: {
     if (params.imagesMax !== undefined && nombreSur(params.imagesMax, 0) > 0) {
       pCourant.imagesMax = Math.round(nombreSur(params.imagesMax, 4));
     }
-    if (params.videoCount !== undefined && nombreSur(params.videoCount, -1) >= 0) {
+    if (
+      params.videoCount !== undefined &&
+      nombreSur(params.videoCount, -1) >= 0
+    ) {
       pCourant.videoCount = Math.round(nombreSur(params.videoCount, 1));
     }
-    if (params.videoSecondes !== undefined && nombreSur(params.videoSecondes, 0) > 0) {
+    if (
+      params.videoSecondes !== undefined &&
+      nombreSur(params.videoSecondes, 0) > 0
+    ) {
       pCourant.videoSecondes = Math.round(nombreSur(params.videoSecondes, 15));
     }
   }
@@ -767,14 +772,16 @@ export function initialiserTarifsLocaux(): void {
 initialiserTarifsLocaux();
 
 export async function chargerConfigTarifsDepuisSupabase(
-  supabaseClient: any
+  supabaseClient: any = supabase
 ): Promise<void> {
   try {
     initialiserTarifsLocaux();
-    if (!supabaseClient?.from) return;
+    await hydraterDepuisSupabase();
+    const client = supabaseClient?.from ? supabaseClient : supabase;
+    if (!client?.from) return;
 
-    const { data, error } = await supabaseClient
-      .from("config_publique")
+    const { data, error } = await client
+      .from(TABLES.config)
       .select("tarifs_json, taux_cdf")
       .eq("id", 1)
       .maybeSingle();
@@ -1047,6 +1054,15 @@ export function acheterTicket(
     return { success: false, error: "Stockage plein : achat impossible" };
   }
 
+  const txRecord = {
+    id: ticket.ticketId,
+    ...ticket,
+    statut: PAIEMENT_REEL ? "pending" : "simulated",
+    success: true,
+    createdAt: ticket.startAt,
+    type: "ticket",
+  };
+
   try {
     const plusTard =
       timeOf(user.palierExpireAt, 0) > timeOf(ticket.expireAt, 0)
@@ -1072,15 +1088,24 @@ export function acheterTicket(
     writeList("wenze_all_users", all);
 
     const log = readList("wenze_transactions");
-    log.push({
-      id: ticket.ticketId,
-      ...ticket,
-      statut: PAIEMENT_REEL ? "pending" : "simulated",
-      success: true,
-      createdAt: ticket.startAt,
-      type: "ticket",
-    });
+    log.push(txRecord);
     writeList("wenze_transactions", log.slice(-MAX_TRANSACTIONS));
+
+    void syncPaiementVersSupabase(txRecord);
+    notifierFluxDG(
+      "paiement",
+      `Achat ticket ${palier.nom} (${jours}j) par ${
+        maj.nomEtablissement || maj.nom || ownerWa || "Boutique"
+      } — ${formatPrix(offre.prixUSD)}`,
+      {
+        ticketId: ticket.ticketId,
+        palierId,
+        dureeId,
+        montantUSD: offre.prixUSD,
+        ownerWhatsapp: ownerWa,
+      }
+    );
+    emettreSyncTarifs();
   } catch {}
 
   notifySafe("payed", ticket);
@@ -1109,6 +1134,20 @@ export function renouvelerTicket(ticketId: string): AchatResult {
     return { success: false, error: "Stockage plein" };
   }
 
+  void syncPaiementVersSupabase({
+    ...t,
+    id: `${t.ticketId}-RENOUVEL-${now}`,
+    type: "renouvellement",
+    statut: "paid",
+    createdAt: new Date(now).toISOString(),
+  });
+  notifierFluxDG(
+    "paiement",
+    `Renouvellement ticket ${t.palierId} (+${jours}j) pour ${t.ownerWhatsapp || "compte"}`,
+    { ticketId: t.ticketId, jours, ownerWhatsapp: t.ownerWhatsapp }
+  );
+  emettreSyncTarifs();
+
   notifySafe("payed", t);
   return { success: true, ticket: t, message: `♻️ Renouvelé +${jours}j` };
 }
@@ -1125,6 +1164,7 @@ export function consommerPlace(ticketId: string, annonceId: string): boolean {
   t.imagesIds = [...(t.imagesIds || []), annonceId];
 
   if (!writeList("wenze_tickets", tickets)) return false;
+  emettreSyncTarifs();
   notifySafe("conso", {
     annonceId,
     ticketId,
@@ -1154,6 +1194,7 @@ function retirerDeListe(key: string, annonceId: string): string {
 export function libererPlace(annonceId: string): boolean {
   const idTicket = retirerDeListe("wenze_tickets", annonceId);
   const idOcc = retirerDeListe("wenze_occasionnel", annonceId);
+  if (idTicket || idOcc) emettreSyncTarifs();
   if (idTicket) notifySafe("lib", { annonceId, ticketId: idTicket });
   if (idOcc) notifySafe("lib", { annonceId, ticketId: idOcc });
   return Boolean(idTicket || idOcc);
@@ -1210,15 +1251,33 @@ export function acheterOccasionnel(
     return { success: false, error: "Stockage plein : achat impossible" };
   }
 
-  const log = readList("wenze_transactions");
-  log.push({
+  const txOcc = {
     id: ticketOcc.ticketId,
     ...ticketOcc,
     statut: PAIEMENT_REEL ? "pending" : "simulated",
     type: "OCCASIONNEL",
     success: true,
-  });
+    createdAt: ticketOcc.startAt,
+  };
+
+  const log = readList("wenze_transactions");
+  log.push(txOcc);
   writeList("wenze_transactions", log.slice(-MAX_TRANSACTIONS));
+
+  void syncPaiementVersSupabase(txOcc);
+  notifierFluxDG(
+    "paiement",
+    `Boost occasionnel "${offre.label}" acheté par ${
+      acheteur.nomEtablissement || acheteur.nom || ownerWa || "Compte"
+    } — ${formatPrix(offre.prixUSD)}`,
+    {
+      ticketId: ticketOcc.ticketId,
+      offreId,
+      montantUSD: offre.prixUSD,
+      ownerWhatsapp: ownerWa,
+    }
+  );
+  emettreSyncTarifs();
 
   return {
     success: true,
