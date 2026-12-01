@@ -11,6 +11,7 @@ import {
   toCDFString,
   usd,
 } from "@/lib/paiement";
+import { syncCompteVersSupabase, notifierFluxDG } from "@/lib/supabase";
 
 const CHAMP =
   "w-full mt-1 border rounded-xl px-4 py-3 text-[13px] outline-none focus:ring-2 focus:ring-black bg-white";
@@ -51,6 +52,9 @@ function tracerModificationProfil(
   try {
     if (typeof window === "undefined") return;
     const roleActuel = getRole(compte);
+    const messageFinal =
+      resumeHumain || `Mise à jour profil (${Object.keys(champs).join(", ")})`;
+
     const raw = localStorage.getItem("wenze_journal");
     const list = raw ? JSON.parse(raw) : [];
     const arr = Array.isArray(list) ? list : [];
@@ -78,14 +82,22 @@ function tracerModificationProfil(
       }),
       role: roleActuel,
       type: "compte",
-      message:
-        resumeHumain ||
-        `Mise à jour profil (${Object.keys(champs).join(", ")})`,
+      message: messageFinal,
     });
     localStorage.setItem(
       "wenze_journal_activite",
       JSON.stringify(arrAct.slice(0, 60))
     );
+
+    notifierFluxDG(
+      roleActuel === "client" ? "compte" : "boutique",
+      messageFinal,
+      {
+        whatsapp: compte?.ownerWhatsapp || compte?.whatsapp || "",
+        role: roleActuel,
+      }
+    );
+
     window.dispatchEvent(new Event("wenze-update"));
   } catch {}
 }
@@ -178,8 +190,9 @@ export function EditForm({
     if (!r?.ok) {
       return setErreur(r?.erreur || "Enregistrement impossible");
     }
+    void syncCompteVersSupabase(r.compte);
     tracerModificationProfil(
-      compte,
+      r.compte,
       champs,
       `Profil mis à jour (${nom.trim()} • ${commune})`
     );
@@ -702,4 +715,4 @@ export function InvitationsCard({
       ) : null}
     </div>
   );
- }
+}
