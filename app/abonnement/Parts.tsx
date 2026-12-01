@@ -10,7 +10,7 @@ import {
   getTauxCDFActif,
   usd,
 } from "@/lib/paiement";
-import { notifierFluxDG } from "@/lib/supabase";
+import { supabase, notifierFluxDG } from "@/lib/supabase";
 
 const DAY_MS = 86400000;
 const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
@@ -69,11 +69,10 @@ function tracerPublicationDepuisTicket(ticket: any) {
     const msg = `Publication lancée via ticket ${
       ticket?.palierId || ticket?.ticketId || ""
     }`.trim();
-    const role = u?.role ? String(u.role).toLowerCase() : "vendeur";
 
     if (owner) {
-      const journalKey = `wenze_journal_personnel_${owner}`;
-      const raw = localStorage.getItem(journalKey);
+      const notifKey = `wenze_notifications_perso_${owner}`;
+      const raw = localStorage.getItem(notifKey);
       const parsed = raw ? JSON.parse(raw) : [];
       const prevAct = Array.isArray(parsed) ? parsed : [];
       const last = prevAct[0];
@@ -83,7 +82,7 @@ function tracerPublicationDepuisTicket(ticket: any) {
         Date.now() - Number(last.ts || 0) >= 4000
       ) {
         const entry = {
-          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           ownerKey: owner,
           ts: Date.now(),
           date: new Date().toLocaleString("fr-FR", {
@@ -92,14 +91,28 @@ function tracerPublicationDepuisTicket(ticket: any) {
             hour: "2-digit",
             minute: "2-digit",
           }),
-          role,
-          type: "abonnement",
+          titre: "Publication via ticket",
           message: msg,
+          lien: "/publier",
+          lu: false,
         };
         localStorage.setItem(
-          journalKey,
+          notifKey,
           JSON.stringify([entry, ...prevAct].slice(0, 60))
         );
+
+        if (supabase?.from) {
+          void supabase
+            .from("notifications_perso")
+            .insert({
+              owner_key: owner,
+              titre: entry.titre,
+              message: entry.message,
+              lien: entry.lien,
+              lu: false,
+            })
+            .then(() => {});
+        }
       }
     }
 
@@ -108,6 +121,7 @@ function tracerPublicationDepuisTicket(ticket: any) {
       ticketId: ticket?.ticketId || null,
       palierId: ticket?.palierId || null,
     });
+    window.dispatchEvent(new Event("wenze-notifications-update"));
     window.dispatchEvent(new Event("wenze-update"));
   } catch {}
 }
@@ -119,9 +133,11 @@ export function SuccessModal({ success }: { success: any }) {
   useEffect(() => {
     const sync = () => setTauxActif(getTauxCDFActif());
     window.addEventListener("wenze-tarifs-update", sync);
+    window.addEventListener("wenze-update", sync);
     window.addEventListener("storage", sync);
     return () => {
       window.removeEventListener("wenze-tarifs-update", sync);
+      window.removeEventListener("wenze-update", sync);
       window.removeEventListener("storage", sync);
     };
   }, []);
@@ -207,9 +223,11 @@ export function MesAbonnements({
   useEffect(() => {
     const sync = () => setTauxActif(getTauxCDFActif());
     window.addEventListener("wenze-tarifs-update", sync);
+    window.addEventListener("wenze-update", sync);
     window.addEventListener("storage", sync);
     return () => {
       window.removeEventListener("wenze-tarifs-update", sync);
+      window.removeEventListener("wenze-update", sync);
       window.removeEventListener("storage", sync);
     };
   }, []);
@@ -315,9 +333,11 @@ export function Comparatif() {
   useEffect(() => {
     const sync = () => setTauxActif(getTauxCDFActif());
     window.addEventListener("wenze-tarifs-update", sync);
+    window.addEventListener("wenze-update", sync);
     window.addEventListener("storage", sync);
     return () => {
       window.removeEventListener("wenze-tarifs-update", sync);
+      window.removeEventListener("wenze-update", sync);
       window.removeEventListener("storage", sync);
     };
   }, []);
