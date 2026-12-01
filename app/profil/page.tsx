@@ -18,6 +18,13 @@ import {
   libererPlace,
   MAX_ANNONCES_ACTIVES,
 } from "@/lib/paiement";
+import {
+  supabase,
+  TABLES,
+  syncCompteVersSupabase,
+  syncPublicationVersSupabase,
+  notifierFluxDG,
+} from "@/lib/supabase";
 import { EditForm, CartesEtat, InvitationsCard } from "./profil-parts";
 
 export const dynamic = "force-dynamic";
@@ -181,11 +188,40 @@ export default function ProfilPage() {
     };
     window.addEventListener("storage", sync);
     window.addEventListener("wenze-update", sync);
+    window.addEventListener("wenze-tarifs-update", sync);
     return () => {
       window.removeEventListener("storage", sync);
       window.removeEventListener("wenze-update", sync);
+      window.removeEventListener("wenze-tarifs-update", sync);
     };
   }, [chargerTout, router]);
+
+  // Synchronisation Supabase temps réel (annonces, boutiques/clients, paiements)
+  useEffect(() => {
+    if (!supabase || !compte) return;
+    const ch = supabase
+      .channel("wenze-profil-bridge")
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: TABLES.annonces },
+        () => chargerTout()
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: TABLES.boutiques },
+        () => chargerTout()
+      )
+      .on(
+        "postgres_changes",
+        { event: "*", schema: "public", table: TABLES.paiements },
+        () => chargerTout()
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(ch);
+    };
+  }, [compte, chargerTout]);
 
   const changerPhoto = async (e: any) => {
     const f = e.target.files && e.target.files[0];
@@ -196,6 +232,7 @@ export default function ProfilPage() {
       const r: any = majCompte({ photo: data, avatar: data });
       if (r?.ok) {
         setCompte(r.compte);
+        void syncCompteVersSupabase(r.compte);
         enregistrerJournal(
           "compte",
           "Photo de profil mise à jour",
@@ -210,7 +247,7 @@ export default function ProfilPage() {
     }
   };
 
-  const supprimer = (id: string) => {
+  const supprimer = async (id: string) => {
     if (!window.confirm("Supprimer cette annonce ? Sa place sera libérée.")) {
       return;
     }
@@ -223,6 +260,25 @@ export default function ProfilPage() {
       try {
         libererPlace(id);
       } catch {}
+
+      if (cible) {
+        void syncPublicationVersSupabase({
+          ...cible,
+          is_visible: false,
+          is_public: false,
+          masque: true,
+          statut: "SUPPRIMEE",
+        });
+      }
+      if (supabase) {
+        void supabase.from(TABLES.annonces).delete().eq("id", String(id));
+      }
+      notifierFluxDG(
+        "publication",
+        `Annonce supprimée depuis le profil : "${cible?.titre || `#${id}`}"`,
+        { annonceId: id }
+      );
+
       setAnnonces((prev: any[]) =>
         prev.filter((a: any) => String(a.id) !== String(id))
       );
@@ -233,6 +289,7 @@ export default function ProfilPage() {
         "annonce",
         `Annonce supprimée : "${cible?.titre || `#${id}`}"`
       );
+      window.dispatchEvent(new Event("wenze-update"));
       afficher("Annonce supprimée, place libérée");
     } catch {
       afficher("Suppression impossible");
@@ -250,10 +307,16 @@ export default function ProfilPage() {
       setMesServices((prev: any[]) =>
         prev.filter((s: any) => String(s.id) !== String(id))
       );
+      notifierFluxDG(
+        "boutique",
+        `Service supprimé : "${cible?.titre || cible?.activite || `#${id}`}"`,
+        { serviceId: id }
+      );
       enregistrerJournal(
         "annonce",
         `Service supprimé : "${cible?.titre || cible?.activite || `#${id}`}"`
       );
+      window.dispatchEvent(new Event("wenze-update"));
       afficher("Service supprimé");
     } catch {
       afficher("Suppression impossible");
@@ -331,7 +394,10 @@ export default function ProfilPage() {
     !estDG && ["client", "vendeur", "grossiste", "prestataire"].includes(role);
 
   return (
-    <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] pb-24">
+    <div
+      className="max-w-[430px] mx-auto min-h-screen pb-24"
+      style={{ background: "var(--wenze-bg, #FFFBF0)" }}
+    >
       <header className="sticky top-0 bg-white/95 backdrop-blur z-20 p-4 border-b flex items-center gap-3">
         <Link
           href="/"
@@ -561,11 +627,13 @@ export default function ProfilPage() {
               onSaved={(c: any) => {
                 setCompte(c);
                 setEdition(false);
+                void syncCompteVersSupabase(c);
                 enregistrerJournal(
                   "compte",
                   "Informations du profil enregistrées",
                   c?.role
                 );
+                window.dispatchEvent(new Event("wenze-update"));
                 afficher("Profil enregistré");
               }}
             />
@@ -593,7 +661,7 @@ export default function ProfilPage() {
                   : "Annonces recommandées"}
               </p>
               <p className="font-black text-[16px] mt-0.5">
-                  {estClient
+                {estClient
                   ? statsActivite.panierCount
                   : estPrestataire
                   ? `${statsActivite.servicesCount} / ${statsActivite.demandesCount}`
@@ -967,4 +1035,4 @@ export default function ProfilPage() {
       </div>
     </div>
   );
-  }
+}
