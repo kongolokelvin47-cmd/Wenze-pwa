@@ -1,17 +1,25 @@
 "use client";
 
+import { useState, useEffect } from "react";
 import Link from "next/link";
 import { lireSession } from "@/lib/connexion";
 import {
   FREEMIUM,
   PALIERS,
   MAX_ANNONCES_ACTIVES,
-  toCDFString,
+  getTauxCDFActif,
   usd,
 } from "@/lib/paiement";
+import { notifierFluxDG } from "@/lib/supabase";
 
 const DAY_MS = 86400000;
 const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
+
+function formaterCdfActif(montantUSD: number, taux: number): string {
+  const n = Number(montantUSD || 0);
+  if (!Number.isFinite(n)) return "0 CDF";
+  return `${Math.round(n * taux).toLocaleString("fr-FR")} CDF`;
+}
 
 function cleanWa(n: any): string {
   return (n || "").toString().replace(/[^0-9]/g, "").replace(/^0+/, "");
@@ -95,42 +103,47 @@ function tracerPublicationDepuisTicket(ticket: any) {
       }
     }
 
-    const dgRaw = localStorage.getItem("wenze_dg_controle") || "[]";
-    const dgParsed = JSON.parse(dgRaw);
-    const dgPrev = Array.isArray(dgParsed) ? dgParsed : [];
-    dgPrev.unshift({
-      id: `dg-tkt-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      ts: Date.now(),
-      date: new Date().toISOString(),
-      categorie: "paiement",
+    notifierFluxDG("paiement", msg, {
       ownerKey: owner || null,
       ticketId: ticket?.ticketId || null,
       palierId: ticket?.palierId || null,
-      resume: msg,
     });
-    localStorage.setItem(
-      "wenze_dg_controle",
-      JSON.stringify(dgPrev.slice(0, 200))
-    );
-    window.dispatchEvent(new Event("wenze-dg-update"));
     window.dispatchEvent(new Event("wenze-update"));
   } catch {}
 }
 
 /* ---------- Fenêtre de confirmation d'achat ---------- */
 export function SuccessModal({ success }: { success: any }) {
+  const [tauxActif, setTauxActif] = useState<number>(() => getTauxCDFActif());
+
+  useEffect(() => {
+    const sync = () => setTauxActif(getTauxCDFActif());
+    window.addEventListener("wenze-tarifs-update", sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener("wenze-tarifs-update", sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+
   if (!success) return null;
 
   return (
     <div className="fixed inset-0 bg-black/70 z-[100] flex items-center justify-center p-4">
-      <div className="bg-white rounded-[24px] max-w-[340px] w-full p-6 text-center border-2 border-black">
+      <div
+        className="rounded-[24px] max-w-[340px] w-full p-6 text-center border-2 border-black"
+        style={{ background: "var(--wenze-surface, #FFFFFF)" }}
+      >
         <div className="w-16 h-16 bg-green-500 rounded-full flex items-center justify-center mx-auto text-white text-3xl">
           ✓
         </div>
         <h2 className="font-black text-[14px] mt-3">
           {success.type === "renouvel" ? "Renouvelé !" : "Achat enregistré !"}
         </h2>
-        <div className="bg-[#FFFBF0] border-2 rounded-xl p-3 mt-3 text-left text-[11px]">
+        <div
+          className="border-2 rounded-xl p-3 mt-3 text-left text-[11px]"
+          style={{ background: "var(--wenze-bg, #FFFBF0)" }}
+        >
           {success.type === "palier" && success.ticket ? (
             <>
               <p className="font-black">
@@ -140,7 +153,7 @@ export function SuccessModal({ success }: { success: any }) {
               </p>
               <p className="text-green-700 font-bold mt-1">
                 {usd(success.ticket.prixUSD)} /{" "}
-                {toCDFString(success.ticket.prixUSD)}
+                {formaterCdfActif(success.ticket.prixUSD, tauxActif)}
               </p>
               <p className="text-[9px] text-gray-500 mt-1">
                 S&apos;ajoute à vos achats actifs. Expire le{" "}
@@ -157,8 +170,8 @@ export function SuccessModal({ success }: { success: any }) {
               </p>
               <p className="text-green-700 font-bold mt-1">
                 {usd(success.ticket.prixUSD)} /{" "}
-                {toCDFString(success.ticket.prixUSD)} - boost actif jusqu&apos;au{" "}
-                {dateFr(success.ticket.expireAt)}
+                {formaterCdfActif(success.ticket.prixUSD, tauxActif)} - boost actif
+                jusqu&apos;au {dateFr(success.ticket.expireAt)}
               </p>
             </>
           ) : null}
@@ -189,10 +202,25 @@ export function MesAbonnements({
   paying: boolean;
   onRenew: (t: any) => void;
 }) {
+  const [tauxActif, setTauxActif] = useState<number>(() => getTauxCDFActif());
+
+  useEffect(() => {
+    const sync = () => setTauxActif(getTauxCDFActif());
+    window.addEventListener("wenze-tarifs-update", sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener("wenze-tarifs-update", sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+
   return (
     <>
       {ab?.ticketsActifs?.length > 0 ? (
-        <div className="bg-white border-2 border-black rounded-2xl p-4">
+        <div
+          className="border-2 border-black rounded-2xl p-4"
+          style={{ background: "var(--wenze-surface, #FFFFFF)" }}
+        >
           <p className="font-black text-[12px]">
             🎫 Mes abonnements actifs ({ab.ticketsActifs.length})
           </p>
@@ -221,8 +249,11 @@ export function MesAbonnements({
                       </p>
                       <div className="mt-1 w-full bg-gray-200 h-1.5 rounded-full overflow-hidden">
                         <div
-                          className="bg-black h-full"
-                          style={{ width: pct + "%" }}
+                          className="h-full"
+                          style={{
+                            width: pct + "%",
+                            background: "var(--wenze-btn, #111111)",
+                          }}
                         />
                       </div>
                     </div>
@@ -231,9 +262,11 @@ export function MesAbonnements({
                         type="button"
                         onClick={() => onRenew(t)}
                         disabled={paying}
-                        className="bg-black text-white px-3 py-1.5 rounded-full text-[9px] font-black disabled:opacity-50 text-center"
+                        className="text-white px-3 py-1.5 rounded-full text-[9px] font-black disabled:opacity-50 text-center"
+                        style={{ background: "var(--wenze-btn, #111111)" }}
                       >
-                        ♻️ {usd(t.prixUSD)} ({toCDFString(t.prixUSD)})
+                        ♻️ {usd(t.prixUSD)} (
+                        {formaterCdfActif(t.prixUSD, tauxActif)})
                       </button>
                       <Link
                         href={"/publier?ticket=" + encodeURIComponent(t.ticketId)}
@@ -275,11 +308,25 @@ export function MesAbonnements({
 
 /* ---------- Comparatif des abonnements ---------- */
 export function Comparatif() {
+  const [tauxActif, setTauxActif] = useState<number>(() => getTauxCDFActif());
   const maxFreeImages = Number(FREEMIUM?.maxImages || 3);
   const freeDays = Number(FREEMIUM?.dureeJours || 30);
 
+  useEffect(() => {
+    const sync = () => setTauxActif(getTauxCDFActif());
+    window.addEventListener("wenze-tarifs-update", sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener("wenze-tarifs-update", sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+
   return (
-    <div className="bg-white border-2 rounded-2xl p-4">
+    <div
+      className="border-2 rounded-2xl p-4"
+      style={{ background: "var(--wenze-surface, #FFFFFF)" }}
+    >
       <p className="font-black text-[11px]">
         Comparatif (0 % commission • max {PLAFOND_ACTIVES} actives)
       </p>
@@ -304,7 +351,7 @@ export function Comparatif() {
               <span className="font-black leading-tight">
                 {usd(p.prixUSD)}
                 <span className="block text-[8px] font-normal text-gray-600">
-                  {toCDFString(p.prixUSD)}
+                  {formaterCdfActif(p.prixUSD, tauxActif)}
                 </span>
               </span>
             </div>
