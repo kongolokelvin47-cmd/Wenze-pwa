@@ -3,10 +3,13 @@
 import { useEffect, useState, useMemo, useCallback } from "react";
 import Link from "next/link";
 import { lireSession, cle9 } from "@/lib/connexion";
+import { supabase, hydraterDepuisSupabase } from "@/lib/supabase";
 import {
   TAUX_CDF,
   FREEMIUM,
   MAX_ANNONCES_ACTIVES,
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
   toCDFString,
   usd,
   isCompteCache,
@@ -43,6 +46,7 @@ type Product = {
   commune?: string;
   quartier?: string;
   avenue?: string;
+  pays?: string;
   photo?: string;
   images?: string[];
   user?: string;
@@ -53,17 +57,71 @@ type Product = {
   _isPaye?: boolean;
   _palierId?: string;
   _jours?: number;
+  _scoreLogistique?: number;
 };
+
+function getOwnerKey(u: any): string {
+  if (!u) return "";
+  const wa = String(
+    u.ownerWhatsapp || u.whatsapp || u.phone_e164 || u.telephone || ""
+  )
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+/, "");
+  const id = String(u.id || u.uid || u.email || "").trim();
+  return wa || id || "";
+}
+
+function estCompteAcheteurPur(u: any): boolean {
+  if (!u || typeof u !== "object") return false;
+  const role = String(u.role || u.user_type || u.typeCompte || "")
+    .trim()
+    .toLowerCase();
+  const aBoutique = Boolean(
+    u.aBoutique ||
+      u.boutique_id ||
+      u.nomBoutique ||
+      u.nomEtablissement ||
+      ["vendeur", "grossiste", "prestataire", "boutique", "dg", "admin"].includes(
+        role
+      )
+  );
+  if (aBoutique) return false;
+  return (
+    u.searchable === false ||
+    u.estAcheteur === true ||
+    role === "client" ||
+    role === "acheteur" ||
+    role === ""
+  );
+}
+
+function estOffreGros(item: any): boolean {
+  const t = String(
+    item?.typeAnnonce ||
+      item?.typeOffre ||
+      item?.type_annonce ||
+      item?.typeEspacePro ||
+      item?.role ||
+      ""
+  )
+    .trim()
+    .toLowerCase();
+  return t === "gros" || t.includes("grossiste") || t.includes("b2b");
+}
 
 function isAnnonceVisibleMarket(a: any): boolean {
   if (
     !a ||
     a.is_visible === false ||
+    a.is_public === false ||
+    a.masque === true ||
     a.statut === "masque" ||
     a.statut === "expire"
   ) {
     return false;
   }
+  if (estCompteAcheteurPur(a)) return false;
+
   if (a.isFreemium || a.plan === "GRATUIT" || a.palier === "GRATUIT") {
     const baseTime = new Date(
       a.createdAt || a.created_at || a.updatedAt || 0
@@ -100,35 +158,28 @@ function safeParseArray(key: string): any[] {
   }
 }
 
-function tracerMarketJournal(
-  action: "MARKET_WHATSAPP_CLIC",
+function tracerMarketNotification(
+  userObj: any,
   produitId: string,
-  acteurWa: string,
-  roleActuel: string,
   titreProduit?: string
 ) {
   try {
     if (typeof window === "undefined") return;
-    const arr = safeParseArray("wenze_journal");
-    arr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action,
-      produitId,
-      acteurWhatsapp: acteurWa,
-      createdAt: new Date().toISOString(),
-    });
-    localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
+    const owner = getOwnerKey(userObj);
+    if (!owner) return;
 
-    const prevAct = safeParseArray("wenze_journal_activite");
+    const notifKey = `wenze_notifications_perso_${owner}`;
+    const prev = safeParseArray(notifKey);
     const msg = `Contact WhatsApp Marché : "${titreProduit || produitId}"`;
-    const last = prevAct[0];
+    const last = prev[0];
     if (
       !last ||
       last.message !== msg ||
       Date.now() - Number(last.ts || 0) >= 4000
     ) {
       const entry = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        id: `notif_mkt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        ownerKey: owner,
         ts: Date.now(),
         date: new Date().toLocaleString("fr-FR", {
           day: "2-digit",
@@ -136,14 +187,30 @@ function tracerMarketJournal(
           hour: "2-digit",
           minute: "2-digit",
         }),
-        role: roleActuel || "client",
-        type: "contact",
+        titre: "Contact vendeur WhatsApp",
         message: msg,
+        lien: `/produit/${encodeURIComponent(produitId)}`,
+        lu: false,
       };
       localStorage.setItem(
-        "wenze_journal_activite",
-        JSON.stringify([entry, ...prevAct].slice(0, 60))
+        notifKey,
+        JSON.stringify([entry, ...prev].slice(0, 60))
       );
+
+      if (supabase?.from) {
+        void supabase
+          .from("notifications_perso")
+          .insert({
+            owner_key: owner,
+            titre: entry.titre,
+            message: entry.message,
+            lien: entry.lien,
+            lu: false,
+          })
+          .then(() => {});
+      }
+
+      window.dispatchEvent(new Event("wenze-notifications-update"));
       window.dispatchEvent(new Event("wenze-update"));
     }
   } catch {}
@@ -158,6 +225,27 @@ function formatZoneProduit(p: Product): string {
   return parts.join(" • ");
 }
 
+function calculerScoreLogistique(item: any, user: any): number {
+  if (!user) return 3;
+  const uQuartier = String(user?.quartier || "").trim().toLowerCase();
+  const uCommune = String(user?.commune || "").trim().toLowerCase();
+  const uProvince = String(user?.province || "").trim().toLowerCase();
+
+  const iQuartier = String(item?.quartier || "").trim().toLowerCase();
+  const iCommune = String(item?.commune || "").trim().toLowerCase();
+  const iProvince = String(item?.province || "").trim().toLowerCase();
+
+  // 1. Quartier -> 2. Commune & Province -> 3. Pays / International
+  if (uQuartier && iQuartier && iQuartier.includes(uQuartier)) return 1;
+  if (
+    (uCommune && iCommune && iCommune.includes(uCommune)) ||
+    (uProvince && iProvince && iProvince.includes(uProvince))
+  ) {
+    return 2;
+  }
+  return 3;
+}
+
 export default function MarketPage() {
   const [loading, setLoading] = useState(true);
   const [products, setProducts] = useState<Product[]>([]);
@@ -167,13 +255,34 @@ export default function MarketPage() {
   >("all");
   const [user, setUser] = useState<any>(null);
   const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || TAUX_CDF || 2300)
+  );
   const [syncTick, setSyncTick] = useState(0);
+
+  const monRole = String(user?.role || "client").toLowerCase();
+  const jeSuisDG =
+    user?.roleAdmin === "dg" ||
+    monRole === "dg" ||
+    Boolean(user?.dgSessionActive);
+  const jePeuxVoirGros = monRole === "grossiste" || jeSuisDG;
 
   const chargerMarket = useCallback(() => {
     try {
       if (typeof window === "undefined") return;
+      setTauxActif(Number(getTauxCDFActif() || TAUX_CDF || 2300));
       const session: any = lireSession();
-      setUser(session);
+      const rawUser = localStorage.getItem("wenze_user");
+      const currentUser =
+        session ||
+        (() => {
+          try {
+            return rawUser ? JSON.parse(rawUser) : null;
+          } catch {
+            return null;
+          }
+        })();
+      setUser(currentUser);
       setCfgPublique(lireConfigPublique());
 
       const raw = localStorage.getItem("wenze_annonces_list");
@@ -192,42 +301,57 @@ export default function MarketPage() {
         }
       }
 
-      const prods: Product[] = list.map((a: any) => {
-        const prixVal = Number(a.prixUSD ?? a.prix ?? a.price ?? 0);
-        const rawImgs: string[] = Array.isArray(a.images)
-          ? a.images
-          : a.photo
-          ? [a.photo]
-          : [];
-        return {
-          id: String(a.id || a.annonceId || ""),
-          titre: a.titre || a.title || a.name || "Article",
-          title: a.title,
-          name: a.name,
-          prix: prixVal,
-          prixUSD: prixVal,
-          price: a.price,
-          typeAnnonce: a.typeAnnonce,
-          prixGros: Number(a.prixGrosUSD ?? a.prixGros ?? 0),
-          prixGrosUSD: Number(a.prixGrosUSD ?? a.prixGros ?? 0),
-          uniteGros: a.uniteGros || "carton",
-          categorieId: normalizeCategorie(
-            a.categorieId || a.categorie || "commerces-services"
-          ),
-          categorieTitre: a.categorieTitre,
-          province: a.province || "Kinshasa",
-          commune: a.commune || "Kinshasa",
-          quartier: a.quartier || "",
-          avenue: a.avenue || "",
-          photo: rawImgs[0] || a.photo,
-          images: rawImgs.slice(0, MAX_FREE_IMAGES),
-          user: a.user || a.nomBoutique || a.boutiqueName || a.ownerName,
-          ownerWhatsapp: a.ownerWhatsapp || a.whatsapp || a.userId,
-          whatsapp: a.whatsapp || a.ownerWhatsapp,
-          userId: a.userId,
-          createdAt: a.createdAt || a.created_at,
-        };
-      });
+      const roleCourant = String(currentUser?.role || "client").toLowerCase();
+      const dgCourant =
+        currentUser?.roleAdmin === "dg" ||
+        roleCourant === "dg" ||
+        Boolean(currentUser?.dgSessionActive);
+      const grosAutorise = roleCourant === "grossiste" || dgCourant;
+
+      const prods: Product[] = list
+        .filter((a: any) => !(!grosAutorise && estOffreGros(a)))
+        .map((a: any) => {
+          const prixVal = Number(a.prixUSD ?? a.prix ?? a.price ?? 0);
+          const rawImgs: string[] = Array.isArray(a.images)
+            ? a.images
+            : a.photo
+            ? [a.photo]
+            : [];
+          return {
+            id: String(a.id || a.annonceId || ""),
+            titre: a.titre || a.title || a.name || "Article",
+            title: a.title,
+            name: a.name,
+            prix: prixVal,
+            prixUSD: prixVal,
+            price: a.price,
+            typeAnnonce: a.typeAnnonce,
+            prixGros: Number(a.prixGrosUSD ?? a.prixGros ?? 0),
+            prixGrosUSD: Number(a.prixGrosUSD ?? a.prixGros ?? 0),
+            uniteGros: a.uniteGros || "carton",
+            categorieId: normalizeCategorie(
+              a.categorieId || a.categorie || "commerces-services"
+            ),
+            categorieTitre: a.categorieTitre,
+            province: a.province || "Kinshasa",
+            commune: a.commune || "Kinshasa",
+            quartier: a.quartier || "",
+            avenue: a.avenue || "",
+            pays: a.pays || "RD Congo",
+            photo: rawImgs[0] || a.photo,
+            images: rawImgs.slice(0, MAX_FREE_IMAGES),
+            user:
+              a.user ||
+              a.nomBoutique ||
+              a.boutiqueName ||
+              a.ownerName ||
+              "Boutique",
+            ownerWhatsapp: a.ownerWhatsapp || a.whatsapp || a.userId,
+            whatsapp: a.whatsapp || a.ownerWhatsapp,
+            userId: a.userId,
+            createdAt: a.createdAt || a.created_at,
+          };
+        });
 
       const final = prods
         .filter((p) => {
@@ -238,6 +362,7 @@ export default function MarketPage() {
             createdAt: p.createdAt,
             id: wa,
           };
+          if (estCompteAcheteurPur(u)) return false;
           try {
             if (typeof isCompteCache === "function" && isCompteCache(u)) {
               return false;
@@ -259,6 +384,7 @@ export default function MarketPage() {
               _isPaye: Boolean(ab?.isPaye),
               _palierId: ab?.palierId || (ab?.isPaye ? "ACTIF" : "FREEMIUM"),
               _jours: ab?.joursRestants || 0,
+              _scoreLogistique: calculerScoreLogistique(p, currentUser),
             };
           } catch {
             return {
@@ -266,12 +392,16 @@ export default function MarketPage() {
               _isPaye: false,
               _palierId: "FREEMIUM",
               _jours: 0,
+              _scoreLogistique: calculerScoreLogistique(p, currentUser),
             };
           }
         })
         .sort((a: any, b: any) => {
           if (a._isPaye && !b._isPaye) return -1;
           if (!a._isPaye && b._isPaye) return 1;
+          if ((a._scoreLogistique || 3) !== (b._scoreLogistique || 3)) {
+            return (a._scoreLogistique || 3) - (b._scoreLogistique || 3);
+          }
           if (a._isPaye && b._isPaye) {
             const ordre: Record<string, number> = {
               PREMIUM: 3,
@@ -298,13 +428,26 @@ export default function MarketPage() {
 
   useEffect(() => {
     chargerMarket();
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) {
+          await chargerConfigTarifsDepuisSupabase(supabase);
+        }
+        chargerMarket();
+      } catch {}
+    })();
     if (typeof window === "undefined") return;
     const onSync = () => setSyncTick((t) => t + 1);
     window.addEventListener("storage", onSync);
     window.addEventListener("wenze-update", onSync);
+    window.addEventListener("wenze-tarifs-update", onSync);
+    window.addEventListener("wenze_annonces_updated", onSync);
     return () => {
       window.removeEventListener("storage", onSync);
       window.removeEventListener("wenze-update", onSync);
+      window.removeEventListener("wenze-tarifs-update", onSync);
+      window.removeEventListener("wenze_annonces_updated", onSync);
     };
   }, [chargerMarket]);
 
@@ -312,15 +455,9 @@ export default function MarketPage() {
     if (syncTick > 0) chargerMarket();
   }, [syncTick, chargerMarket]);
 
-  const monRole = String(user?.role || "client").toLowerCase();
-  const jeSuisDG =
-    user?.roleAdmin === "dg" ||
-    monRole === "dg" ||
-    Boolean(user?.dgSessionActive);
-
   const formatPrixDouble = (p: Product) => {
-    const estGros = p.typeAnnonce === "gros";
-    const peutVoirGros = estGros && (monRole === "grossiste" || jeSuisDG);
+    const estGros = estOffreGros(p);
+    const peutVoirGros = estGros && jePeuxVoirGros;
     const montantUSD = peutVoirGros
       ? Number(p.prixGrosUSD || p.prixGros || p.prixUSD || p.prix || 0)
       : Number(p.prixUSD || p.prix || p.price || 0);
@@ -354,6 +491,7 @@ export default function MarketPage() {
         (p.commune || "").toLowerCase().includes(q) ||
         (p.quartier || "").toLowerCase().includes(q) ||
         (p.avenue || "").toLowerCase().includes(q) ||
+        (p.pays || "").toLowerCase().includes(q) ||
         (p.user || "").toLowerCase().includes(q) ||
         (qWa && cle9(p.ownerWhatsapp || "").includes(qWa))
     );
@@ -376,7 +514,7 @@ export default function MarketPage() {
       <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-6">
         <div className="h-24 bg-white border rounded-2xl animate-pulse" />
         <p className="text-[11px] text-gray-400 mt-3">
-          Chargement du Marché RDC • 0 % commission • Taux {TAUX_CDF} CDF/$
+          Chargement du Marché RDC • 0 % commission • Taux {tauxActif} CDF/$
         </p>
       </div>
     );
@@ -397,12 +535,13 @@ export default function MarketPage() {
               {cfgPublique?.titreMarket || "Marché Wenze Wenze • RDC"}
             </h1>
             <p className="text-[10px] text-gray-500 truncate">
-              🛍️ {totalCommerces} Détail/Services • 🏭 {totalGros} Gros •{" "}
+              🛍️ {totalCommerces} Détail/Services •{" "}
+              {jePeuxVoirGros ? `🏭 ${totalGros} Gros • ` : ""}
               {products.length}/{PLAFOND_ACTIVES} max • 0 % comm
             </p>
           </div>
           <Link
-            href="/publier"
+            href="/acheteur"
             className="w-10 h-10 bg-black rounded-full flex items-center justify-center text-white font-black shrink-0"
           >
             +
@@ -412,7 +551,7 @@ export default function MarketPage() {
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Rechercher : produit, boutique, province, commune..."
+            placeholder="Rechercher : produit, boutique, quartier, commune..."
             className="w-full bg-gray-100 rounded-2xl py-3.5 px-5 pl-11 text-sm outline-none focus:ring-2 focus:ring-black"
           />
           <span className="absolute left-4 top-3.5">🔍</span>
@@ -441,27 +580,29 @@ export default function MarketPage() {
           >
             🛍️ Détail &amp; Services • {totalCommerces}
           </button>
-          <button
-            type="button"
-            onClick={() => setFilterCat("gros-autres")}
-            className={`whitespace-nowrap py-2 px-4 rounded-full font-black text-[11px] border-2 ${
-              filterCat === "gros-autres"
-                ? "bg-black text-white border-black"
-                : "bg-white border-gray-200"
-            }`}
-          >
-            🏭 Gros &amp; Dépôts • {totalGros}
-          </button>
+          {jePeuxVoirGros ? (
+            <button
+              type="button"
+              onClick={() => setFilterCat("gros-autres")}
+              className={`whitespace-nowrap py-2 px-4 rounded-full font-black text-[11px] border-2 ${
+                filterCat === "gros-autres"
+                  ? "bg-black text-white border-black"
+                  : "bg-white border-gray-200"
+              }`}
+            >
+              🏭 Gros &amp; Dépôts • {totalGros}
+            </button>
+          ) : null}
         </div>
 
         <div className="mt-3 bg-black text-white rounded-xl p-2.5 flex justify-between items-center gap-2">
           <div className="min-w-0">
             <p className="font-black text-[11px]">
-              0 % commission • Taux {TAUX_CDF} CDF/$
+              0 % commission • Taux {tauxActif} CDF/$
             </p>
             <p className="text-[9px] text-white/75 leading-tight mt-0.5">
-              Freemium : {MAX_FREE_IMAGES} images max / {FREE_DAYS} jours puis{" "}
-              <b>is_visible = false</b> • Max {PLAFOND_ACTIVES} annonces actives
+              Priorité : 1. Quartier → 2. Commune &amp; Province → 3. Pays /
+              International • Max {PLAFOND_ACTIVES} actives
             </p>
           </div>
           <span className="bg-white text-black text-[9px] px-2.5 py-1 rounded-full font-black whitespace-nowrap shrink-0">
@@ -503,10 +644,10 @@ export default function MarketPage() {
               jours • Minimum {usd(1)} ({toCDFString(1)})
             </p>
             <Link
-              href="/publier"
+              href="/acheteur"
               className="mt-4 inline-block bg-black text-white px-6 py-3 rounded-full font-black text-[12px]"
             >
-              Publier une annonce
+              Ouvrir une boutique / espace pro
             </Link>
           </div>
         ) : (
@@ -516,9 +657,7 @@ export default function MarketPage() {
               const catObj = getCategorieById(catId) as any;
               const prixLabel = formatPrixDouble(p);
               const waTarget = cle9(p.ownerWhatsapp || p.whatsapp || "");
-              const estGros = p.typeAnnonce === "gros";
-              const peutVoirGros =
-                estGros && (monRole === "grossiste" || jeSuisDG);
+              const estGros = estOffreGros(p);
 
               const waMsg = `Bonjour ${
                 p.user || "Boutique"
@@ -564,7 +703,7 @@ export default function MarketPage() {
                       <p className="text-[11px] font-black text-orange-600 mt-0.5">
                         {prixLabel}
                       </p>
-                      {estGros && !peutVoirGros ? (
+                      {estGros && !jePeuxVoirGros ? (
                         <p className="text-[9px] text-gray-500">
                           Tarif gros : Grossiste / DG uniquement
                         </p>
@@ -582,13 +721,7 @@ export default function MarketPage() {
                         target="_blank"
                         rel="noopener noreferrer"
                         onClick={() =>
-                          tracerMarketJournal(
-                            "MARKET_WHATSAPP_CLIC",
-                            p.id,
-                            cle9(user?.ownerWhatsapp || user?.whatsapp || ""),
-                            monRole,
-                            p.titre
-                          )
+                          tracerMarketNotification(user, p.id, p.titre)
                         }
                         className="mt-2 w-full bg-[#25D366] text-white text-[11px] font-black py-2.5 rounded-full flex justify-center"
                       >
@@ -649,13 +782,10 @@ export default function MarketPage() {
           <span className="text-[18px]">🏪</span>Marché
         </Link>
         <Link
-          href="/publier"
+          href="/acheteur"
           className="flex flex-col items-center gap-0.5 text-gray-500"
         >
-          <span className="text-[18px] bg-black text-white w-7 h-7 rounded-full flex items-center justify-center">
-            +
-          </span>
-          Vendre
+          <span className="text-[18px]">👤</span>Acheteur
         </Link>
         <Link
           href="/boutiques"
@@ -664,10 +794,10 @@ export default function MarketPage() {
           <span className="text-[18px]">🏬</span>Boutiques
         </Link>
         <Link
-          href="/profil"
+          href="/panier"
           className="flex flex-col items-center gap-0.5 text-gray-500"
         >
-          <span className="text-[18px]">👤</span>Profil
+          <span className="text-[18px]">🛒</span>Panier
         </Link>
       </nav>
     </div>
