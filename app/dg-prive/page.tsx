@@ -7,6 +7,8 @@ import {
   estPaye,
   estActif,
   typePaiement,
+  hydraterDepuisSupabase,
+  notifierFluxDG,
 } from "../../lib/supabase";
 import {
   getTauxCDFActif,
@@ -284,22 +286,8 @@ export default function DashboardDG() {
       resume: string,
       meta: Record<string, any> = {}
     ) => {
-      if (typeof window === "undefined") return;
-      try {
-        const prev = lireDgControleLocal();
-        const entry = {
-          id: `dg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          ts: Date.now(),
-          date: new Date().toISOString(),
-          categorie,
-          resume,
-          ...meta,
-        };
-        const next = [entry, ...prev].slice(0, 200);
-        localStorage.setItem("wenze_dg_controle", JSON.stringify(next));
-        setDgFluxLocal(next);
-        window.dispatchEvent(new Event("wenze-dg-update"));
-      } catch {}
+      notifierFluxDG(categorie, resume, meta);
+      setDgFluxLocal(lireDgControleLocal());
     },
     []
   );
@@ -499,7 +487,10 @@ export default function DashboardDG() {
     setTauxCDF(getTauxCDFActif());
 
     if (!supabase) return;
+    await hydraterDepuisSupabase();
     await chargerConfigTarifsDepuisSupabase(supabase);
+    setDgFluxLocal(lireDgControleLocal());
+    setAnnoncesLocales(lireAnnoncesLocales());
     setGrilleTarifs(getGrilleTarifaireComplete());
     setTauxCDF(getTauxCDFActif());
 
@@ -580,7 +571,13 @@ export default function DashboardDG() {
           prev.titreFlashVente ||
           "⚡ Ventes Flash • RDC",
       }));
-      if (cfg.data.taux_cdf) setTauxCDF(Number(cfg.data.taux_cdf));
+      if (cfg.data.taux_cdf && Number(cfg.data.taux_cdf) > 0) {
+        const dbTaux = Number(cfg.data.taux_cdf);
+        setTauxCDF(dbTaux);
+        try {
+          localStorage.setItem("wenze_taux_cdf_actif", String(dbTaux));
+        } catch {}
+      }
       if (
         cfg.data.commission_amb_pct !== null &&
         cfg.data.commission_amb_pct !== undefined
@@ -1488,6 +1485,7 @@ export default function DashboardDG() {
     setDerniereSauvegarde(horodatage);
     try {
       localStorage.setItem("wenze_derniere_sauvegarde", horodatage);
+      localStorage.setItem("wenze_taux_cdf_actif", String(Number(tauxCDF)));
       localStorage.setItem(
         "wenze_config_publique",
         JSON.stringify({
@@ -1499,8 +1497,11 @@ export default function DashboardDG() {
           btn: design.btn,
           titreFlashVente: config.titreFlashVente,
           tauxCDF: Number(tauxCDF),
+          taux_cdf: Number(tauxCDF),
         })
       );
+      window.dispatchEvent(new Event("wenze-tarifs-update"));
+      window.dispatchEvent(new Event("wenze-update"));
       setStockageLocalKo(calculerStockageLocalKo());
     } catch {}
 
