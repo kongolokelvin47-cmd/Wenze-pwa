@@ -4,9 +4,16 @@ import { useState, useEffect, useMemo, useCallback } from "react";
 import Link from "next/link";
 import { lireSession, cle9 } from "@/lib/connexion";
 import {
+  supabase,
+  hydraterDepuisSupabase,
+  notifierFluxDG,
+} from "@/lib/supabase";
+import {
   TAUX_CDF,
   FREEMIUM,
   MAX_ANNONCES_ACTIVES,
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
   toCDFString,
   toCDF,
   usd,
@@ -82,7 +89,8 @@ function tracerPanierJournal(
   action: "PANIER_COMMANDE_WA" | "PANIER_VIDE" | "PANIER_ARTICLE_SUPPRIME",
   acteurWa: string,
   roleActuel: string,
-  detail?: string
+  detail?: string,
+  meta?: Record<string, any>
 ) {
   try {
     if (typeof window === "undefined") return;
@@ -129,6 +137,14 @@ function tracerPanierJournal(
       );
       window.dispatchEvent(new Event("wenze-update"));
     }
+
+    if (action === "PANIER_COMMANDE_WA") {
+      notifierFluxDG("paiement", msg, {
+        acteurWhatsapp: acteurWa,
+        role: roleActuel || "client",
+        ...(meta || {}),
+      });
+    }
   } catch {}
 }
 
@@ -145,6 +161,9 @@ export default function Panier() {
   const [items, setItems] = useState<PanierItem[]>([]);
   const [moi, setMoi] = useState<any>(null);
   const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || TAUX_CDF || 2300)
+  );
 
   const monRole = String(moi?.role || "client").toLowerCase();
   const jeSuisDG =
@@ -181,6 +200,7 @@ export default function Panier() {
     try {
       if (typeof window === "undefined") return;
       setCfgPublique(lireConfigPublique());
+      setTauxActif(Number(getTauxCDFActif() || TAUX_CDF || 2300));
 
       const session: any = lireSession();
       const rawUser = localStorage.getItem("wenze_user");
@@ -281,22 +301,35 @@ export default function Panier() {
 
   useEffect(() => {
     load();
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) {
+          await chargerConfigTarifsDepuisSupabase(supabase);
+        }
+        load();
+      } catch {}
+    })();
+
     const onStorage = (e: StorageEvent) => {
       if (
         !e.key ||
         e.key.includes("panier") ||
         e.key.includes("wenze_user") ||
         e.key.includes("wenze_all_users") ||
-        e.key.includes("wenze_config_publique")
+        e.key.includes("wenze_config_publique") ||
+        e.key.includes("wenze_taux_cdf")
       ) {
         load();
       }
     };
     window.addEventListener("storage", onStorage);
     window.addEventListener("wenze-update", load);
+    window.addEventListener("wenze-tarifs-update", load);
     return () => {
       window.removeEventListener("storage", onStorage);
       window.removeEventListener("wenze-update", load);
+      window.removeEventListener("wenze-tarifs-update", load);
     };
   }, [load]);
 
@@ -411,7 +444,7 @@ export default function Panier() {
               {cfgPublique?.titrePanier || "Panier Wenze Wenze"}
             </h1>
             <p className="text-[10px] text-gray-500">
-              0 article • 0 % commission • Taux {TAUX_CDF} CDF/$
+              0 article • 0 % commission • Taux {tauxActif} CDF/$
             </p>
           </div>
         </header>
@@ -422,7 +455,7 @@ export default function Panier() {
             <p className="font-black mt-2">Votre panier est vide</p>
             <p className="text-[11px] text-gray-500 mt-1">
               0 % commission • Minimum {usd(1)} ({toCDFString(1)}) • Taux{" "}
-              {TAUX_CDF} CDF/$
+              {tauxActif} CDF/$
             </p>
             <Link
               href="/"
@@ -475,7 +508,7 @@ export default function Panier() {
 
         <div className="mt-3 bg-black text-white rounded-xl p-2.5 text-[9px] flex justify-between items-center gap-2">
           <span>
-            <b>0 % commission</b> • Taux {TAUX_CDF} CDF/$ • Max{" "}
+            <b>0 % commission</b> • Taux {tauxActif} CDF/$ • Max{" "}
             <b>{PLAFOND_ACTIVES}</b> actives • Freemium {MAX_FREE_IMAGES} img /{" "}
             {FREE_DAYS}j
           </span>
@@ -515,7 +548,7 @@ export default function Panier() {
           const text = encodeURIComponent(
             `Bonjour ${g.vendeur}, commande Wenze Wenze (0 % commission) :\n${lignes}\nTotal boutique : ${usd(
               g.totalUSD
-            )} / ${toCDFString(g.totalUSD)} (Taux ${TAUX_CDF} CDF/$)`
+            )} / ${toCDFString(g.totalUSD)} (Taux ${tauxActif} CDF/$)`
           );
 
           const catObj = getCategorieById(
@@ -654,7 +687,14 @@ export default function Panier() {
                         "PANIER_COMMANDE_WA",
                         cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
                         monRole,
-                        `${g.vendeur} (${usd(g.totalUSD)})`
+                        `${g.vendeur} (${usd(g.totalUSD)})`,
+                        {
+                          vendeur: g.vendeur,
+                          whatsappVendeur: wa,
+                          montantUSD: g.totalUSD,
+                          montantCDF: toCDFString(g.totalUSD),
+                          nbArticles: g.items.length,
+                        }
                       )
                     }
                     className="flex-1 bg-[#25D366] text-white text-[12px] font-black py-3 rounded-full flex justify-center items-center gap-2"
@@ -681,7 +721,7 @@ export default function Panier() {
             </span>
           </div>
           <p className="text-[10px] text-gray-500 mt-1">
-            0 % commission • Taux {TAUX_CDF} CDF/$ • Max {PLAFOND_ACTIVES}{" "}
+            0 % commission • Taux {tauxActif} CDF/$ • Max {PLAFOND_ACTIVES}{" "}
             annonces actives • Freemium {MAX_FREE_IMAGES} img / {FREE_DAYS}j
           </p>
         </div>
@@ -725,7 +765,14 @@ export default function Panier() {
                     "PANIER_COMMANDE_WA",
                     cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
                     monRole,
-                    `${g.vendeur} (${usd(g.totalUSD)})`
+                    `${g.vendeur} (${usd(g.totalUSD)})`,
+                    {
+                      vendeur: g.vendeur,
+                      whatsappVendeur: wa,
+                      montantUSD: g.totalUSD,
+                      montantCDF: toCDFString(g.totalUSD),
+                      nbArticles: g.items.length,
+                    }
                   )
                 }
                 className="whitespace-nowrap bg-[#25D366] text-white text-[11px] font-black px-5 py-3 rounded-full"
