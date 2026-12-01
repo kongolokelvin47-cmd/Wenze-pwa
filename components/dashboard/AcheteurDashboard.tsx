@@ -26,7 +26,7 @@ type OngletDashboard =
   | "BOUTIQUE_PRO"
   | "NOTIFICATIONS";
 
-interface CommandeAcheteur {
+export interface CommandeAcheteur {
   id: string;
   titre: string;
   vendeur: string;
@@ -38,6 +38,10 @@ interface CommandeAcheteur {
   montantUSD: number;
   statut: string;
   date: string;
+}
+
+export interface AcheteurDashboardProps {
+  ongletInitial?: OngletDashboard;
 }
 
 function cleanWa(n: unknown): string {
@@ -100,7 +104,7 @@ function estVisibleDansRecherchePublique(profilOuAnnonce: any): boolean {
     .trim()
     .toLowerCase();
 
-  // Un acheteur simple n'a jamais le droit d'apparaître dans la recherche publique
+  // Un acheteur sans boutique n'apparaît jamais dans la recherche publique
   if (
     (role === "client" ||
       role === "acheteur" ||
@@ -128,6 +132,7 @@ function classifierOffreDetailOuPrestataire(
   const typeOffre = String(
     item?.typeAnnonce ||
       item?.typeOffre ||
+      item?.type_annonce ||
       item?.typeEspacePro ||
       item?.categorie ||
       item?.type ||
@@ -208,8 +213,10 @@ function pousserNotificationPersonnelle(
   } catch {}
 }
 
-export default function AcheteurDashboard() {
-  const [onglet, setOnglet] = useState<OngletDashboard>("APERCU");
+export default function AcheteurDashboard({
+  ongletInitial = "APERCU",
+}: AcheteurDashboardProps) {
+  const [onglet, setOnglet] = useState<OngletDashboard>(ongletInitial);
   const [user, setUser] = useState<any>(null);
   const [tauxActif, setTauxActif] = useState<number>(() => getTauxCDFActif());
   const [grilleTarifs, setGrilleTarifs] = useState(() =>
@@ -254,7 +261,6 @@ export default function AcheteurDashboard() {
       if (!supabase?.from) return;
 
       try {
-        // 1. Annonces publiques (vente détail & prestataires visibles)
         const { data: annRows } = await supabase
           .from("annonces")
           .select("*")
@@ -272,7 +278,6 @@ export default function AcheteurDashboard() {
       } catch {}
 
       try {
-        // 2. Commandes de l'acheteur
         let queryCmd = supabase
           .from("commandes")
           .select("*")
@@ -307,7 +312,6 @@ export default function AcheteurDashboard() {
       } catch {}
 
       try {
-        // 3. Favoris de l'acheteur
         if (owner || activeUser?.id) {
           const favOwner = String(activeUser?.id || owner);
           const { data: favRows } = await supabase
@@ -324,7 +328,6 @@ export default function AcheteurDashboard() {
       } catch {}
 
       try {
-        // 4. Notifications personnelles
         if (owner) {
           const { data: notifRows } = await supabase
             .from("notifications_perso")
@@ -896,7 +899,7 @@ export default function AcheteurDashboard() {
         </div>
       </header>
 
-      {/* BARRE DE NAVIGATION ACHETEUR (ONGLETS) */}
+      {/* NAVIGATION ONGLETS DU DASHBOARD */}
       <nav
         aria-label="Navigation Dashboard Acheteur"
         className="flex flex-wrap gap-2 text-xs"
