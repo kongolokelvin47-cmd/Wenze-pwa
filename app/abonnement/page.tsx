@@ -22,6 +22,7 @@ import {
   usd,
 } from "@/lib/paiement";
 import {
+  supabase,
   hydraterDepuisSupabase,
   notifierFluxDG,
   syncPublicationVersSupabase,
@@ -32,6 +33,8 @@ export const dynamic = "force-dynamic";
 
 const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
 const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+type TypeEspacePro = "detail" | "grossiste" | "prestataire";
 
 function cleanWa(n: any): string {
   return (n || "").toString().replace(/[^0-9]/g, "").replace(/^0+/, "");
@@ -56,48 +59,17 @@ function getOwnerKey(u: any): string {
   return wa || id || "";
 }
 
-function tracerAbonnementActivite(
-  roleActuel: string,
-  message: string,
-  userObj?: any
-) {
-  try {
-    if (typeof window === "undefined") return;
-    const u = userObj || lireUtilisateurCourant();
-    const owner = getOwnerKey(u);
-    if (!owner) return;
-
-    const key = `wenze_journal_personnel_${owner}`;
-    const raw = localStorage.getItem(key);
-    const parsed = raw ? JSON.parse(raw) : [];
-    const prevAct = Array.isArray(parsed) ? parsed : [];
-    const last = prevAct[0];
-    if (
-      !last ||
-      last.message !== message ||
-      Date.now() - Number(last.ts || 0) >= 4000
-    ) {
-      const entry = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        ownerKey: owner,
-        ts: Date.now(),
-        date: new Date().toLocaleString("fr-FR", {
-          day: "2-digit",
-          month: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        role: roleActuel || "vendeur",
-        type: "abonnement",
-        message,
-      };
-      localStorage.setItem(
-        key,
-        JSON.stringify([entry, ...prevAct].slice(0, 60))
-      );
-      window.dispatchEvent(new Event("wenze-update"));
-    }
-  } catch {}
+function estAcheteurSansBoutique(u: any): boolean {
+  if (!u) return true;
+  const role = String(u.role || u.user_type || "client").trim().toLowerCase();
+  const aBoutique = Boolean(
+    u.aBoutique ||
+      u.boutique_id ||
+      u.nomBoutique ||
+      u.nomEtablissement ||
+      ["vendeur", "grossiste", "prestataire", "boutique"].includes(role)
+  );
+  return !aBoutique && (role === "client" || role === "acheteur" || role === "");
 }
 
 function pousserPaiementVersDgPrive(
@@ -110,7 +82,11 @@ function pousserPaiementVersDgPrive(
   });
 }
 
-function notifierUtilisateurPaiement(titre: string, message: string) {
+function notifierUtilisateurPaiement(
+  titre: string,
+  message: string,
+  userObj?: any
+) {
   try {
     if (typeof window === "undefined") return;
     const raw = localStorage.getItem("wenze_notifications_list") || "[]";
@@ -128,6 +104,46 @@ function notifierUtilisateurPaiement(titre: string, message: string) {
       "wenze_notifications_list",
       JSON.stringify([notif, ...prev].slice(0, 120))
     );
+
+    const owner = getOwnerKey(userObj || lireUtilisateurCourant());
+    if (owner) {
+      const persoKey = `wenze_notifications_perso_${owner}`;
+      const prevPerso = JSON.parse(localStorage.getItem(persoKey) || "[]");
+      const entryPerso = {
+        id: notif.id,
+        ownerKey: owner,
+        ts: notif.ts,
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        titre,
+        message,
+        lien: "/abonnement",
+        lu: false,
+      };
+      localStorage.setItem(
+        persoKey,
+        JSON.stringify([entryPerso, ...(Array.isArray(prevPerso) ? prevPerso : [])].slice(0, 60))
+      );
+
+      if (supabase?.from) {
+        void supabase
+          .from("notifications_perso")
+          .insert({
+            owner_key: owner,
+            titre,
+            message,
+            lien: "/abonnement",
+            lu: false,
+          })
+          .then(() => {});
+      }
+    }
+
+    window.dispatchEvent(new Event("wenze-notifications-update"));
     window.dispatchEvent(new Event("wenze-notif"));
   } catch {}
 }
@@ -142,7 +158,6 @@ function AbonnementContent() {
     sp.get("ticket") ||
     ""
   ).toUpperCase();
-  const isOccasionnel = mode === "occasionnel" || mode === "client";
 
   const successTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -162,6 +177,11 @@ function AbonnementContent() {
   const [paying, setPaying] = useState(false);
   const [success, setSuccess] = useState<any>(null);
   const [error, setError] = useState("");
+
+  // Création boutique / espace pro directement depuis la page abonnement
+  const [nomBoutique, setNomBoutique] = useState("");
+  const [typeEspacePro, setTypeEspacePro] = useState<TypeEspacePro>("detail");
+  const [infoBoutique, setInfoBoutique] = useState("");
 
   const refresh = useCallback(() => {
     try {
@@ -202,6 +222,116 @@ function AbonnementContent() {
     };
   }, [refresh]);
 
+  const acheteurPur = estAcheteurSansBoutique(userCourant);
+  const isOccasionnel =
+    acheteurPur || mode === "occasionnel" || mode === "client";
+
+  const activerBoutiqueDepuisAbonnement = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (typeof window === "undefined") return;
+    const nomClean = nomBoutique.trim();
+    if (!nomClean) {
+      setInfoBoutique("Indique le nom de ta boutique ou espace pro.");
+      return;
+    }
+
+    const roleCible =
+      typeEspacePro === "grossiste"
+        ? "grossiste"
+        : typeEspacePro === "prestataire"
+        ? "prestataire"
+        : "vendeur";
+    const typeAnnoncePro =
+      typeEspacePro === "grossiste"
+        ? "gros"
+        : typeEspacePro === "prestataire"
+        ? "prestataire"
+        : "detail";
+
+    const baseUser = userCourant || lireUtilisateurCourant() || {};
+    const waClean = cleanWa(
+      baseUser.ownerWhatsapp || baseUser.whatsapp || baseUser.telephone
+    );
+
+    const majUser = {
+      ...baseUser,
+      id: baseUser.id || `pro_${waClean || Date.now()}`,
+      nom: baseUser.nom || nomClean,
+      nomBoutique: nomClean,
+      nomEtablissement: nomClean,
+      whatsapp: waClean || baseUser.whatsapp || "",
+      ownerWhatsapp: waClean || baseUser.ownerWhatsapp || "",
+      role: roleCible,
+      user_type: roleCible,
+      aBoutique: true,
+      estAcheteur: false,
+      searchable: true,
+      commune: baseUser.commune || "Gombe",
+      province: baseUser.province || "Kinshasa",
+      pays: baseUser.pays || "RD Congo",
+      espaceProCreeLe: new Date().toISOString(),
+    };
+
+    try {
+      localStorage.setItem("wenze_user", JSON.stringify(majUser));
+      const listAnnonces = JSON.parse(
+        localStorage.getItem("wenze_annonces_list") || "[]"
+      );
+      const vitrine = {
+        id: `bout_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        titre: `${nomClean} — Espace Pro`,
+        nom: nomClean,
+        vendeur: nomClean,
+        nomBoutique: nomClean,
+        whatsapp: majUser.whatsapp,
+        ownerWhatsapp: majUser.ownerWhatsapp,
+        role: roleCible,
+        aBoutique: true,
+        searchable: true,
+        typeAnnonce: typeAnnoncePro,
+        typeOffre: typeAnnoncePro,
+        prixUSD: 10,
+        prix: 10,
+        quartier: majUser.quartier || "",
+        commune: majUser.commune || "Gombe",
+        province: majUser.province || "Kinshasa",
+        pays: majUser.pays || "RD Congo",
+        is_visible: true,
+        is_public: true,
+        createdAt: new Date().toISOString(),
+      };
+      localStorage.setItem(
+        "wenze_annonces_list",
+        JSON.stringify([vitrine, ...(Array.isArray(listAnnonces) ? listAnnonces : [])])
+      );
+      void syncPublicationVersSupabase(vitrine);
+    } catch {}
+
+    setUserCourant(majUser);
+    setRoleActuel(roleCible);
+    setNomBoutique("");
+    setInfoBoutique(
+      `Boutique "${nomClean}" créée : elle est visible pour les autres acheteurs et les abonnements complets sont débloqués.`
+    );
+    notifierUtilisateurPaiement(
+      "🏪 Boutique / Espace Pro visible",
+      `Votre espace "${nomClean}" (${roleCible}) est désormais visible aux acheteurs.`,
+      majUser
+    );
+    pousserPaiementVersDgPrive(
+      `Boutique créée : ${nomClean} (${roleCible}) — visible aux acheteurs`,
+      {
+        ownerKey: getOwnerKey(majUser),
+        nomBoutique: nomClean,
+        role: roleCible,
+        searchable: true,
+      }
+    );
+    window.dispatchEvent(new Event("wenze_annonces_updated"));
+    window.dispatchEvent(new Event("wenze-update"));
+    refresh();
+  };
+
   const palier: any = (PALIERS as any)[palierId] || PALIERS.STANDARD;
   const offre: any =
     palier.durees.find((d: any) => d.id === dureeId) ||
@@ -229,6 +359,12 @@ function AbonnementContent() {
 
   const handlePayPalier = async () => {
     if (paying) return;
+    if (acheteurPur) {
+      setError(
+        "Un acheteur sans boutique ne peut acheter que l'abonnement occasionnel. Créez d'abord votre boutique ci-dessous."
+      );
+      return;
+    }
     setPaying(true);
     setError("");
     await pause(1000);
@@ -239,7 +375,6 @@ function AbonnementContent() {
       const msg = `Abonnement activé : ${palierId} (${offre.jours}j - ${usd(
         offre.prixUSD
       )} / ${toCDFString(offre.prixUSD)})`;
-      tracerAbonnementActivite(roleActuel, msg, userCourant);
       pousserPaiementVersDgPrive(msg, {
         ownerKey: getOwnerKey(userCourant),
         boutique: userCourant?.nomEtablissement || userCourant?.nom || "",
@@ -249,7 +384,7 @@ function AbonnementContent() {
         montantCDF: toCDFString(offre.prixUSD),
         zone: sessionZone,
       });
-      notifierUtilisateurPaiement("✅ Abonnement WENZE activé", msg);
+      notifierUtilisateurPaiement("✅ Abonnement WENZE activé", msg, userCourant);
       if (typeof window !== "undefined") {
         window.dispatchEvent(new Event("wenze_abonnements_updated"));
         window.dispatchEvent(new Event("wenze-update"));
@@ -310,7 +445,6 @@ function AbonnementContent() {
       const msg = `Boost flash activé : ${offreOcc.label} (${offreOcc.jours}j - ${usd(
         offreOcc.prixUSD
       )} / ${toCDFString(offreOcc.prixUSD)})`;
-      tracerAbonnementActivite(roleActuel, msg, userCourant);
       pousserPaiementVersDgPrive(msg, {
         ownerKey: getOwnerKey(userCourant),
         annonceId: annonceId || null,
@@ -320,7 +454,7 @@ function AbonnementContent() {
         montantCDF: toCDFString(offreOcc.prixUSD),
         zone: sessionZone,
       });
-      notifierUtilisateurPaiement("⚡ Boost flash activé", msg);
+      notifierUtilisateurPaiement("⚡ Boost flash activé", msg, userCourant);
       if (typeof window !== "undefined") {
         window.dispatchEvent(new Event("wenze_annonces_updated"));
         window.dispatchEvent(new Event("wenze_abonnements_updated"));
@@ -328,7 +462,7 @@ function AbonnementContent() {
       }
       if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
       redirectTimerRef.current = setTimeout(
-        () => router.push(annonceId ? "/produit/" + annonceId : "/"),
+        () => router.push(annonceId ? "/produit/" + annonceId : "/acheteur"),
         2500
       );
     } else {
@@ -347,14 +481,13 @@ function AbonnementContent() {
       refresh();
       setSuccess({ type: "renouvel", ticket: res.ticket });
       const msg = `Renouvellement ticket : ${t.palierId || t.ticketId}`;
-      tracerAbonnementActivite(roleActuel, msg, userCourant);
       pousserPaiementVersDgPrive(msg, {
         ownerKey: getOwnerKey(userCourant),
         ticketId: t.ticketId,
         palierId: t.palierId || null,
         zone: sessionZone,
       });
-      notifierUtilisateurPaiement("🔄 Ticket renouvelé", msg);
+      notifierUtilisateurPaiement("🔄 Ticket renouvelé", msg, userCourant);
       if (typeof window !== "undefined") {
         window.dispatchEvent(new Event("wenze_abonnements_updated"));
         window.dispatchEvent(new Event("wenze-update"));
@@ -386,7 +519,8 @@ function AbonnementContent() {
         style={{ background: "var(--wenze-surface, #FFFFFF)" }}
       >
         <h1 className="font-black text-[14px]">
-          {isOccasionnel ? "Boost flash" : "Abonnements"} - 0% commission
+          {isOccasionnel ? "Abonnement occasionnel" : "Abonnements"} - 0%
+          commission
         </h1>
         <p className="text-[9px] text-gray-600 mt-1">
           {sessionZone} • Taux {tauxActif} CDF/$ • Minimum de paiement 1 $ (
@@ -421,7 +555,54 @@ function AbonnementContent() {
           </div>
         ) : null}
 
-        {ab?.isCache ? (
+        {/* CRÉATION BOUTIQUE / ESPACE PRO (DÉBLOQUE L'ORDINAIRE + VISIBILITÉ ACHETEURS) */}
+        <div
+          className="border-2 border-black rounded-2xl p-4 space-y-2"
+          style={{ background: "var(--wenze-surface, #FFFFFF)" }}
+        >
+          <p className="font-black text-[12px]">
+            🏪 Ouvrir un espace pro (boutique)
+          </p>
+          <p className="text-[9px] text-gray-600">
+            {acheteurPur
+              ? "Compte acheteur sans boutique : abonnement occasionnel uniquement. Créez votre boutique (vente en détail, grossiste ou prestataire) pour la rendre visible aux acheteurs et accéder aux abonnements ordinaires."
+              : `Espace pro actif (${roleActuel}) : visible aux acheteurs.`}
+          </p>
+          <form onSubmit={activerBoutiqueDepuisAbonnement} className="space-y-2">
+            <input
+              value={nomBoutique}
+              onChange={(e) => setNomBoutique(e.target.value)}
+              placeholder="Nom de la boutique / espace pro"
+              className="w-full border rounded-xl px-3 py-2 text-[11px] bg-white"
+            />
+            <div className="flex gap-2">
+              <select
+                value={typeEspacePro}
+                onChange={(e) =>
+                  setTypeEspacePro(e.target.value as TypeEspacePro)
+                }
+                className="flex-1 border rounded-xl px-2.5 py-2 text-[11px] font-bold bg-white"
+              >
+                <option value="detail">Vente en détail</option>
+                <option value="grossiste">Grossiste</option>
+                <option value="prestataire">Prestataire de service</option>
+              </select>
+              <button
+                type="submit"
+                className="px-3.5 py-2 rounded-xl font-black text-[11px] text-white bg-orange-500"
+              >
+                Créer
+              </button>
+            </div>
+          </form>
+          {infoBoutique ? (
+            <p className="text-[10px] font-bold text-emerald-700">
+              {infoBoutique}
+            </p>
+          ) : null}
+        </div>
+
+        {!acheteurPur && ab?.isCache ? (
           <div className="bg-red-50 border-2 border-red-400 rounded-2xl p-4">
             <p className="font-black text-[12px] text-red-800">
               🔒 Boutique masquée (is_visible = false) :{" "}
@@ -436,7 +617,9 @@ function AbonnementContent() {
           </div>
         ) : null}
 
-        <MesAbonnements ab={ab} paying={paying} onRenew={handleRenouveler} />
+        {!acheteurPur ? (
+          <MesAbonnements ab={ab} paying={paying} onRenew={handleRenouveler} />
+        ) : null}
 
         {isOccasionnel ? (
           <div
@@ -444,7 +627,7 @@ function AbonnementContent() {
             style={{ background: "var(--wenze-surface, #FFFFFF)" }}
           >
             <p className="font-black text-[13px]">
-              🎟️ Boost flash (vente occasionnelle)
+              🎟️ Abonnement / Boost occasionnel
             </p>
             <p className="text-[9px] text-gray-600 mt-1">
               Votre annonce passe en haut de l&apos;accueil.{" "}
@@ -663,24 +846,27 @@ function AbonnementContent() {
         )}
 
         <div className="text-center space-y-2">
+          <Link href="/acheteur" className="block text-[10px] font-bold">
+            ← Dashboard Acheteur
+          </Link>
           <Link href="/" className="block text-[10px] text-gray-500">
             ← Accueil
           </Link>
-          {isOccasionnel ? (
+          {!acheteurPur && isOccasionnel ? (
             <Link
               href="/abonnement"
               className="block text-[10px] font-bold underline"
             >
               Voir les abonnements boutique →
             </Link>
-          ) : (
+          ) : !acheteurPur ? (
             <Link
               href="/abonnement?mode=occasionnel"
               className="block text-[10px] font-bold underline"
             >
               Boost flash pour une vente occasionnelle →
             </Link>
-          )}
+          ) : null}
         </div>
       </div>
     </div>
