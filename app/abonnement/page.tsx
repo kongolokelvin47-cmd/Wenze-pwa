@@ -9,7 +9,6 @@ import {
   PALIERS,
   OCCASIONNEL,
   TYPES_OCC,
-  TAUX_CDF,
   PAIEMENT_REEL,
   EMPLACEMENTS_FLASH,
   MAX_ANNONCES_ACTIVES,
@@ -17,9 +16,16 @@ import {
   acheterTicket,
   renouvelerTicket,
   acheterOccasionnel,
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
   toCDFString,
   usd,
 } from "@/lib/paiement";
+import {
+  hydraterDepuisSupabase,
+  notifierFluxDG,
+  syncPublicationVersSupabase,
+} from "@/lib/supabase";
 import { SuccessModal, MesAbonnements, Comparatif } from "./Parts";
 
 export const dynamic = "force-dynamic";
@@ -98,26 +104,10 @@ function pousserPaiementVersDgPrive(
   resume: string,
   meta: Record<string, any> = {}
 ) {
-  try {
-    if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_dg_controle") || "[]";
-    const parsed = JSON.parse(raw);
-    const prev = Array.isArray(parsed) ? parsed : [];
-    const entry = {
-      id: `dg-pay-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      ts: Date.now(),
-      date: new Date().toISOString(),
-      categorie: "paiement",
-      statutPaiement: PAIEMENT_REEL ? "paye" : "test_valide",
-      resume,
-      ...meta,
-    };
-    localStorage.setItem(
-      "wenze_dg_controle",
-      JSON.stringify([entry, ...prev].slice(0, 200))
-    );
-    window.dispatchEvent(new Event("wenze-dg-update"));
-  } catch {}
+  notifierFluxDG("paiement", resume, {
+    statutPaiement: PAIEMENT_REEL ? "paye" : "test_valide",
+    ...meta,
+  });
 }
 
 function notifierUtilisateurPaiement(titre: string, message: string) {
@@ -158,6 +148,7 @@ function AbonnementContent() {
   const redirectTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [ab, setAb] = useState<any>(null);
+  const [tauxActif, setTauxActif] = useState<number>(() => getTauxCDFActif());
   const [sessionZone, setSessionZone] = useState<string>("RDC");
   const [roleActuel, setRoleActuel] = useState<string>("vendeur");
   const [userCourant, setUserCourant] = useState<any>(null);
@@ -174,6 +165,7 @@ function AbonnementContent() {
 
   const refresh = useCallback(() => {
     try {
+      setTauxActif(getTauxCDFActif());
       setAb(verifierAbonnement());
       if (typeof window !== "undefined") {
         const s = lireUtilisateurCourant();
@@ -189,14 +181,21 @@ function AbonnementContent() {
 
   useEffect(() => {
     refresh();
+    void (async () => {
+      await hydraterDepuisSupabase();
+      await chargerConfigTarifsDepuisSupabase();
+      refresh();
+    })();
     if (typeof window === "undefined") return;
     const onSync = () => refresh();
     window.addEventListener("storage", onSync);
     window.addEventListener("wenze-update", onSync);
+    window.addEventListener("wenze-tarifs-update", onSync);
     window.addEventListener("wenze_abonnements_updated", onSync);
     return () => {
       window.removeEventListener("storage", onSync);
       window.removeEventListener("wenze-update", onSync);
+      window.removeEventListener("wenze-tarifs-update", onSync);
       window.removeEventListener("wenze_abonnements_updated", onSync);
       if (successTimerRef.current) clearTimeout(successTimerRef.current);
       if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
@@ -283,10 +282,12 @@ function AbonnementContent() {
             list[idx].boostUntil = res.ticket.expireAt;
             list[idx].is_visible = true;
             list[idx].is_public = true;
+            list[idx].statut = "ACTIVE";
             localStorage.setItem(
               "wenze_annonces_list",
               JSON.stringify(list)
             );
+            void syncPublicationVersSupabase(list[idx]);
             const occs: any[] = JSON.parse(
               localStorage.getItem("wenze_occasionnel") || "[]"
             );
@@ -373,16 +374,22 @@ function AbonnementContent() {
 
   const choix = (actif: boolean) =>
     "border-2 rounded-xl p-3 text-center " +
-    (actif ? "border-black bg-black text-white" : "border-gray-200 bg-white");
+    (actif ? "border-black text-white" : "border-gray-200 bg-white");
 
   return (
-    <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] pb-24">
-      <div className="sticky top-0 bg-white border-b-2 border-black p-4 z-10">
+    <div
+      className="max-w-[430px] mx-auto min-h-screen pb-24"
+      style={{ background: "var(--wenze-bg, #FFFBF0)" }}
+    >
+      <div
+        className="sticky top-0 border-b-2 border-black p-4 z-10"
+        style={{ background: "var(--wenze-surface, #FFFFFF)" }}
+      >
         <h1 className="font-black text-[14px]">
           {isOccasionnel ? "Boost flash" : "Abonnements"} - 0% commission
         </h1>
         <p className="text-[9px] text-gray-600 mt-1">
-          {sessionZone} • Taux {TAUX_CDF} CDF/$ • Minimum de paiement 1 $ (
+          {sessionZone} • Taux {tauxActif} CDF/$ • Minimum de paiement 1 $ (
           {toCDFString(1)}) • Achats cumulables
         </p>
         {ab ? (
@@ -432,7 +439,10 @@ function AbonnementContent() {
         <MesAbonnements ab={ab} paying={paying} onRenew={handleRenouveler} />
 
         {isOccasionnel ? (
-          <div className="bg-white border-2 border-black rounded-2xl p-4">
+          <div
+            className="border-2 border-black rounded-2xl p-4"
+            style={{ background: "var(--wenze-surface, #FFFFFF)" }}
+          >
             <p className="font-black text-[13px]">
               🎟️ Boost flash (vente occasionnelle)
             </p>
@@ -452,6 +462,11 @@ function AbonnementContent() {
                   type="button"
                   onClick={() => setTypeOcc(t.id)}
                   className={choix(typeOcc === t.id)}
+                  style={
+                    typeOcc === t.id
+                      ? { background: "var(--wenze-btn, #111111)" }
+                      : undefined
+                  }
                 >
                   <p className="text-[16px]">{t.badge}</p>
                   <p className="font-black text-[9px]">{t.label}</p>
@@ -469,6 +484,11 @@ function AbonnementContent() {
                     type="button"
                     onClick={() => setDureeOcc(o.dureeId)}
                     className={choix(dureeOcc === o.dureeId)}
+                    style={
+                      dureeOcc === o.dureeId
+                        ? { background: "var(--wenze-btn, #111111)" }
+                        : undefined
+                    }
                   >
                     <p className="font-black text-[12px]">{o.jours} j</p>
                     <p className="font-black text-[11px]">{usd(o.prixUSD)}</p>
@@ -481,9 +501,10 @@ function AbonnementContent() {
 
             <button
               type="button"
-              onClick={handlePayOcc}
+              onClick={() => void handlePayOcc()}
               disabled={paying}
-              className="mt-4 w-full bg-black text-white py-4 rounded-full font-black text-[12px] disabled:opacity-50"
+              className="mt-4 w-full text-white py-4 rounded-full font-black text-[12px] disabled:opacity-50"
+              style={{ background: "var(--wenze-btn, #111111)" }}
             >
               {paying
                 ? "Paiement..."
@@ -497,7 +518,10 @@ function AbonnementContent() {
           </div>
         ) : (
           <>
-            <div className="bg-white border-2 border-black rounded-2xl p-4">
+            <div
+              className="border-2 border-black rounded-2xl p-4"
+              style={{ background: "var(--wenze-surface, #FFFFFF)" }}
+            >
               <p className="font-black text-[13px]">Acheter un abonnement</p>
               <p className="text-[9px] text-gray-600 mt-1">
                 Chaque achat s&apos;ajoute aux précédents sans les écraser.
@@ -513,6 +537,11 @@ function AbonnementContent() {
                       type="button"
                       onClick={() => choisirPalier(k)}
                       className={choix(palierId === k)}
+                      style={
+                        palierId === k
+                          ? { background: "var(--wenze-btn, #111111)" }
+                          : undefined
+                      }
                     >
                       <p className="text-[16px]">{p.badge}</p>
                       <p className="font-black text-[10px]">{k}</p>
@@ -535,6 +564,11 @@ function AbonnementContent() {
                     className={
                       choix(offre.id === d.id) +
                       (d.id === "30j" ? " ring-2 ring-green-400" : "")
+                    }
+                    style={
+                      offre.id === d.id
+                        ? { background: "var(--wenze-btn, #111111)" }
+                        : undefined
                     }
                   >
                     <p className="font-black text-[12px]">{d.jours} j</p>
@@ -565,6 +599,11 @@ function AbonnementContent() {
                           type="button"
                           onClick={() => setDureeId(d.id)}
                           className={choix(offre.id === d.id)}
+                          style={
+                            offre.id === d.id
+                              ? { background: "var(--wenze-btn, #111111)" }
+                              : undefined
+                          }
                         >
                           <p className="font-black text-[12px]">{d.jours} j</p>
                           <p className="font-black text-[11px]">
@@ -597,9 +636,10 @@ function AbonnementContent() {
 
               <button
                 type="button"
-                onClick={handlePayPalier}
+                onClick={() => void handlePayPalier()}
                 disabled={paying}
-                className="mt-4 w-full bg-black text-white py-4 rounded-full font-black text-[12px] disabled:opacity-50"
+                className="mt-4 w-full text-white py-4 rounded-full font-black text-[12px] disabled:opacity-50"
+                style={{ background: "var(--wenze-btn, #111111)" }}
               >
                 {paying
                   ? "Achat..."
