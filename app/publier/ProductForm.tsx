@@ -1,8 +1,9 @@
 "use client";
 
+import { useState, useEffect } from "react";
 import { CATEGORIES_WENZE } from "@/lib/categories";
-import { TAUX_CDF, toCDFString } from "@/lib/paiement";
-import { appendJournalActivite } from "./helpers";
+import { toCDFString } from "@/lib/paiement";
+import { appendJournalActivite, getTauxCdfActif } from "./helpers";
 
 const INPUT =
   "w-full border rounded-xl p-3.5 text-[13px] outline-none focus:ring-2 focus:ring-black";
@@ -31,6 +32,18 @@ export default function ProductForm({
   role?: string;
   estGros?: boolean;
 }) {
+  const [tauxActif, setTauxActif] = useState<number>(() => getTauxCdfActif());
+
+  useEffect(() => {
+    const syncTaux = () => setTauxActif(getTauxCdfActif());
+    window.addEventListener("wenze-tarifs-update", syncTaux);
+    window.addEventListener("storage", syncTaux);
+    return () => {
+      window.removeEventListener("wenze-tarifs-update", syncTaux);
+      window.removeEventListener("storage", syncTaux);
+    };
+  }, []);
+
   const estGrossiste = role === "grossiste";
   const modeGros = Boolean(estGros ?? form?.typeAnnonce === "gros");
 
@@ -45,8 +58,16 @@ export default function ProductForm({
     return true;
   });
 
+  const cdfAffiche =
+    prixNum > 0
+      ? `${Math.round(prixNum * tauxActif).toLocaleString("fr-FR")} FC`
+      : toCDFString(0);
+
   return (
-    <div className="bg-white border rounded-2xl p-4 space-y-3 shadow-sm">
+    <div
+      className="border rounded-2xl p-4 space-y-3 shadow-sm"
+      style={{ background: "var(--wenze-surface, #FFFFFF)" }}
+    >
       <div className="flex items-center justify-between gap-2">
         <p className="font-black text-[13px]">
           {modeGros ? "🏭 Détails du produit gros" : "Détails du produit"}
@@ -103,8 +124,8 @@ export default function ProductForm({
           />
           <p className="text-[10px] text-gray-500 mt-1">
             {prixNum > 0
-              ? `${prixNum}$ = ${toCDFString(prixNum)}`
-              : `Taux ${TAUX_CDF} FC`}
+              ? `${prixNum}$ = ${cdfAffiche}`
+              : `Taux ${tauxActif} FC`}
           </p>
           {modeGros ? (
             <p className="text-[9px] text-orange-600 mt-0.5">
@@ -158,8 +179,13 @@ export default function ProductForm({
                 className={
                   "text-left p-3 rounded-xl border-2 text-[11px] font-bold " +
                   (selected
-                    ? "bg-black text-white border-black"
+                    ? "text-white border-black"
                     : "bg-white border-gray-200")
+                }
+                style={
+                  selected
+                    ? { background: "var(--wenze-btn, #111111)" }
+                    : undefined
                 }
               >
                 {c.icon} {c.titreCourt || c.titre}
