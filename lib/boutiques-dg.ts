@@ -1,12 +1,15 @@
 import { createClient } from "@supabase/supabase-js";
 import { cle9 } from "@/lib/connexion";
+import { notifierFluxDG } from "@/lib/supabase";
 import {
   TAUX_CDF,
   FREEMIUM,
   MAX_ANNONCES_ACTIVES,
+  getTauxCDFActif,
   toCDFString,
   usd,
 } from "@/lib/paiement-base";
+import { normalizeTypeCompte, type TypeCompteWenze } from "@/lib/categories";
 
 const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
 const MAX_FREE_IMAGES = Math.min(3, Number(FREEMIUM?.maxImages || 3));
@@ -31,6 +34,7 @@ export type BoutiqueDG = {
   ownerWhatsapp: string;
   telephone: string;
   role: string;
+  typeCompte: TypeCompteWenze;
   pays?: string;
   province?: string;
   commune: string;
@@ -69,29 +73,96 @@ function safeReadObject(key: string): any | null {
   }
 }
 
-function journaliserBoutiqueDG(
-  action: "DG_SYNC_BOUTIQUES_ESSAI" | "BOUTIQUE_CREEE_SYNC_DG",
-  acteurWa: string,
-  detail?: string
+function getOwnerKey(u: any): string {
+  if (!u) return "";
+  const wa = String(
+    u.ownerWhatsapp || u.whatsapp || u.phone_e164 || u.telephone || ""
+  )
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+/, "");
+  const id = String(u.id || u.uid || u.email || "").trim();
+  return wa || id || "";
+}
+
+function estAcheteurSansBoutique(raw: any): boolean {
+  if (!raw || typeof raw !== "object") return true;
+  const role = String(raw.role || raw.user_type || raw.typeCompte || "")
+    .trim()
+    .toLowerCase();
+  const aBoutique = Boolean(
+    raw.aBoutique ||
+      raw.boutique_id ||
+      raw.nomBoutique ||
+      raw.nomEtablissement ||
+      ["vendeur", "grossiste", "prestataire", "boutique", "dg", "admin"].includes(
+        role
+      )
+  );
+  if (aBoutique) return false;
+  return (
+    raw.estAcheteur === true ||
+    raw.searchable === false ||
+    role === "client" ||
+    role === "acheteur" ||
+    role === ""
+  );
+}
+
+function pousserNotificationPersoBoutique(
+  userObj: any,
+  titre: string,
+  message: string
 ) {
   try {
     if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_journal");
-    const list = raw ? JSON.parse(raw) : [];
-    const arr = Array.isArray(list) ? list : [];
-    arr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action,
-      acteurWhatsapp: acteurWa,
-      detail: detail || "",
-      createdAt: new Date().toISOString(),
-    });
-    localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
+    const owner = getOwnerKey(userObj);
+    if (!owner) return;
+
+    const notifKey = `wenze_notifications_perso_${owner}`;
+    const prev = safeReadArray(notifKey);
+    const entry = {
+      id: `notif_btq_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      ownerKey: owner,
+      ts: Date.now(),
+      date: new Date().toLocaleString("fr-FR", {
+        day: "2-digit",
+        month: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
+      titre,
+      message,
+      lien: "/acheteur",
+      lu: false,
+    };
+
+    localStorage.setItem(
+      notifKey,
+      JSON.stringify([entry, ...prev].slice(0, 60))
+    );
+
+    if (supabase?.from) {
+      void supabase
+        .from("notifications_perso")
+        .insert({
+          owner_key: owner,
+          titre,
+          message,
+          lien: "/acheteur",
+          lu: false,
+        })
+        .then(() => {});
+    }
+
+    window.dispatchEvent(new Event("wenze-notifications-update"));
+    window.dispatchEvent(new Event("wenze-update"));
   } catch {}
 }
 
 export function normaliserBoutiquePourDG(raw: any): BoutiqueDG | null {
   if (!raw || typeof raw !== "object") return null;
+  if (estAcheteurSansBoutique(raw)) return null;
+
   const waClean = cle9(
     raw.ownerWhatsapp || raw.whatsapp || raw.telephone || raw.phone || ""
   );
@@ -104,6 +175,17 @@ export function normaliserBoutiquePourDG(raw: any): BoutiqueDG | null {
   ).trim();
 
   if (!nom && !waClean) return null;
+
+  const typeCompte = normalizeTypeCompte(
+    raw.typeCompte ||
+      raw.type_compte ||
+      raw.role ||
+      raw.activiteSlug ||
+      raw.activite
+  );
+  if (typeCompte === "acheteur" && !raw.aBoutique && !raw.boutique_id) {
+    return null;
+  }
 
   const createdAt = String(
     raw.createdAt || raw.created_at || new Date().toISOString()
@@ -133,6 +215,7 @@ export function normaliserBoutiquePourDG(raw: any): BoutiqueDG | null {
   const id = String(
     raw.id || (waClean ? `B-${waClean}` : `B-${Date.now()}`)
   );
+  const tauxActif = Number(getTauxCDFActif() || TAUX_CDF || 2300);
 
   return {
     id,
@@ -142,7 +225,8 @@ export function normaliserBoutiquePourDG(raw: any): BoutiqueDG | null {
     whatsapp: waClean,
     ownerWhatsapp: waClean,
     telephone: String(raw.telephone || raw.whatsapp || waClean || ""),
-    role: String(raw.role || "vendeur"),
+    role: String(raw.role || (typeCompte === "grossiste" ? "grossiste" : typeCompte === "prestataire" ? "prestataire" : "vendeur")),
+    typeCompte,
     pays: String(raw.pays || "République Démocratique du Congo (RDC)"),
     province: String(raw.province || "Kinshasa"),
     commune: String(raw.commune || "Kinshasa"),
@@ -150,7 +234,7 @@ export function normaliserBoutiquePourDG(raw: any): BoutiqueDG | null {
     categorieId: String(
       raw.categorieId || raw.categorie_id || "commerces-services"
     ),
-    activite: String(raw.activite || raw.activiteId || ""),
+    activite: String(raw.activite || raw.activiteId || typeCompte),
     statut,
     is_visible: isVisible,
     isEssai: Boolean(raw.isEssai || raw.essai || statutRaw === "ESSAI"),
@@ -158,7 +242,7 @@ export function normaliserBoutiquePourDG(raw: any): BoutiqueDG | null {
     code_amb: raw.code_amb || raw.codeAmb || undefined,
     resumeTarif: `0 % comm • Max ${MAX_FREE_IMAGES} img / ${FREE_DAYS}j • Min ${usd(
       1
-    )} (${toCDFString(1)}) • Taux ${TAUX_CDF}`,
+    )} (${toCDFString(1)}) • Taux ${tauxActif} CDF/$`,
   };
 }
 
@@ -173,7 +257,9 @@ export async function synchroniserEtChargerBoutiquesDG(): Promise<BoutiqueDG[]> 
   ];
 
   const userCourant = safeReadObject("wenze_user");
-  if (userCourant) sources.push(userCourant);
+  if (userCourant && !estAcheteurSansBoutique(userCourant)) {
+    sources.push(userCourant);
+  }
 
   if (supabase) {
     try {
@@ -220,14 +306,7 @@ export async function synchroniserEtChargerBoutiquesDG(): Promise<BoutiqueDG[]> 
 
   try {
     localStorage.setItem("wenze_dg_boutiques", JSON.stringify(resultat));
-    localStorage.setItem("wenze_all_users", JSON.stringify(resultat));
   } catch {}
-
-  journaliserBoutiqueDG(
-    "DG_SYNC_BOUTIQUES_ESSAI",
-    cle9(userCourant?.ownerWhatsapp || userCourant?.whatsapp || ""),
-    `total:${resultat.length}`
-  );
 
   return resultat;
 }
@@ -239,6 +318,8 @@ export async function enregistrerBoutiqueEtNotifierDG(
 
   const norm = normaliserBoutiquePourDG({
     ...boutiqueInput,
+    aBoutique: true,
+    searchable: true,
     createdAt: boutiqueInput?.createdAt || new Date().toISOString(),
   });
   if (!norm) return null;
@@ -248,6 +329,7 @@ export async function enregistrerBoutiqueEtNotifierDG(
 
   const filtrerSansDoublon = (arr: any[]) =>
     arr.filter((x: any) => {
+      if (estAcheteurSansBoutique(x)) return false;
       const waX = cle9(x?.ownerWhatsapp || x?.whatsapp || x?.telephone || "");
       const cleX = waX || String(x?.id || "");
       const cleN = norm.ownerWhatsapp || norm.id;
@@ -282,12 +364,25 @@ export async function enregistrerBoutiqueEtNotifierDG(
     } catch {}
   }
 
-  journaliserBoutiqueDG(
-    "BOUTIQUE_CREEE_SYNC_DG",
-    norm.ownerWhatsapp,
-    `${norm.id}:${norm.nom}`
+  pousserNotificationPersoBoutique(
+    { ...boutiqueInput, ownerWhatsapp: norm.ownerWhatsapp, id: norm.id },
+    "Espace professionnel activé",
+    `Votre espace "${norm.nom}" (${norm.typeCompte}) est actif et visible dans ${norm.commune}${norm.quartier ? ` • Q/ ${norm.quartier}` : ""}.`
   );
+
+  notifierFluxDG("boutique", `Nouvel espace pro : ${norm.nom}`, {
+    boutiqueId: norm.id,
+    boutique: norm.nom,
+    typeCompte: norm.typeCompte,
+    ownerWhatsapp: norm.ownerWhatsapp,
+    commune: norm.commune,
+    quartier: norm.quartier,
+    is_visible: norm.is_visible,
+    searchable: true,
+  });
+
+  window.dispatchEvent(new Event("wenze_annonces_updated"));
+  window.dispatchEvent(new Event("wenze-update"));
 
   return norm;
 }
-                                         
