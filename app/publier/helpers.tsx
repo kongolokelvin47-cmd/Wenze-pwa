@@ -1,7 +1,11 @@
 "use client";
 
 import { lireSession } from "@/lib/connexion";
-import { FREEMIUM } from "@/lib/paiement";
+import { FREEMIUM, TAUX_CDF, toCDFString } from "@/lib/paiement";
+import {
+  notifierFluxDG,
+  syncPublicationVersSupabase,
+} from "@/lib/supabase";
 
 export const DAY_MS = 86400000;
 export const MAX_ACTIVES = 50;
@@ -71,6 +75,20 @@ export function writeList(key: string, value: any[]): boolean {
   }
 }
 
+export function getTauxCdfActif(): number {
+  try {
+    if (typeof window === "undefined") return Number(TAUX_CDF || 2300);
+    const rawTaux = localStorage.getItem("wenze_taux_cdf_actif");
+    if (rawTaux && Number(rawTaux) > 0) return Number(rawTaux);
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    if (rawCfg) {
+      const cfg = JSON.parse(rawCfg);
+      if (Number(cfg?.taux_cdf) > 0) return Number(cfg.taux_cdf);
+    }
+  } catch {}
+  return Number(TAUX_CDF || 2300);
+}
+
 export function readJournalPersonnel(userObj?: any): any[] {
   const u = userObj || getUser();
   const owner = getOwnerKey(u);
@@ -92,7 +110,7 @@ export function appendJournalActivite(
     const sessionUser = userObj || getUser();
     const owner = getOwnerKey(sessionUser);
     const key = getJournalPersonnelKey(sessionUser);
-    if (!owner || !key) return; // Strictement isolé au compte connecté
+    if (!owner || !key) return;
 
     const prev = readList(key);
     const last = prev[0];
@@ -132,26 +150,19 @@ export function pousserVersDgPrive(
   resume: string,
   meta: Record<string, any> = {}
 ): void {
-  try {
-    if (typeof window === "undefined") return;
-    const prev = readList("wenze_dg_controle");
-    const entry = {
-      id: `dg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      ts: Date.now(),
-      date: new Date().toISOString(),
-      categorie,
-      resume,
-      ...meta,
-    };
-    if (writeList("wenze_dg_controle", [entry, ...prev].slice(0, 200))) {
-      window.dispatchEvent(new Event("wenze-dg-update"));
-    }
-  } catch {}
+  notifierFluxDG(categorie, resume, meta);
+}
+
+export function synchroniserAnnonceBridge(annonce: any): void {
+  if (!annonce) return;
+  void syncPublicationVersSupabase(annonce);
 }
 
 export function notifierClientsPublication(annonce: any): void {
   try {
     if (typeof window === "undefined" || !annonce) return;
+    const prixUsd = Number(annonce.prixUSD ?? annonce.prix ?? 0);
+    const cdfLabel = annonce.prixCDFString || toCDFString(prixUsd);
     const prev = readList("wenze_notifications_list");
     const notif = {
       id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
@@ -161,7 +172,7 @@ export function notifierClientsPublication(annonce: any): void {
       titre: annonce.venteFlash
         ? `⚡ Vente Flash : ${annonce.titre}`
         : `🆕 Nouvelle publication : ${annonce.titre}`,
-      message: `${annonce.titre} • ${annonce.prix || 0}$ (${
+      message: `${annonce.titre} • ${prixUsd}$ / ${cdfLabel} (${
         annonce.province || "Kinshasa"
       }${annonce.commune ? ` - ${annonce.commune}` : ""})`,
       annonceId: annonce.id,
@@ -214,4 +225,3 @@ export function compressImage(file: File, max: number = 800): Promise<string> {
     reader.readAsDataURL(file);
   });
 }
-  
