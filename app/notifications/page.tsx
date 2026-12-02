@@ -3,8 +3,8 @@
 import { useState, useEffect, useMemo, useCallback } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
-import { createClient } from "@supabase/supabase-js";
 import { lireSession, cle9 } from "@/lib/connexion";
+import { normalizeTypeCompte, type TypeCompteWenze } from "@/lib/categories";
 import {
   getNotifications,
   markAsRead,
@@ -12,28 +12,25 @@ import {
   checkAndNotifyExpirations,
 } from "@/lib/notifications";
 import {
-  TAUX_CDF,
   FREEMIUM,
   MAX_ANNONCES_ACTIVES,
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
   toCDFString,
   usd,
   verifierAbonnement,
 } from "@/lib/paiement";
+import {
+  supabase,
+  notifierFluxDG,
+  hydraterDepuisSupabase,
+} from "@/lib/supabase";
 
 export const dynamic = "force-dynamic";
 
 const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
 const MAX_FREE_IMAGES = Math.min(3, Number(FREEMIUM?.maxImages || 3));
 const FREE_DAYS = Number(FREEMIUM?.dureeJours || 30);
-
-const supabase: any =
-  process.env.NEXT_PUBLIC_SUPABASE_URL &&
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
-    ? createClient(
-        process.env.NEXT_PUBLIC_SUPABASE_URL!,
-        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
-      )
-    : null;
 
 function formatNotifDate(d?: string) {
   if (!d) return "";
@@ -154,6 +151,27 @@ function lireConfigPublique(): Record<string, any> {
   }
 }
 
+function readDesignPerso(): any {
+  try {
+    if (typeof window === "undefined") return {};
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "20px",
+    };
+  } catch {
+    return {};
+  }
+}
+
 function readList(k: string): any[] {
   try {
     if (typeof window === "undefined") return [];
@@ -165,54 +183,87 @@ function readList(k: string): any[] {
   }
 }
 
-function tracerNotifJournal(
+function getOwnerKeyFromUser(userObj: any): string {
+  if (!userObj) return "";
+  const wa = String(
+    userObj.ownerWhatsapp ||
+      userObj.whatsapp ||
+      userObj.phone_e164 ||
+      userObj.telephone ||
+      ""
+  )
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+/, "");
+  const id = String(userObj.id || userObj.uid || userObj.email || "")
+    .trim()
+    .toLowerCase();
+  return wa || id || "";
+}
+
+function pousserNotificationAction(
   action: "NOTIF_LUE" | "NOTIFS_TOUT_LU",
-  acteurWa: string,
-  roleActuel: string,
+  userObj: any,
+  typeCompte: TypeCompteWenze,
   detail?: string
 ) {
   try {
     if (typeof window === "undefined") return;
-    const arr = readList("wenze_journal");
-    arr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action,
-      acteurWhatsapp: acteurWa,
-      detail: detail || "",
-      createdAt: new Date().toISOString(),
-    });
-    localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
-
-    const prevAct = readList("wenze_journal_activite");
+    const acteurWa = cle9(
+      userObj?.ownerWhatsapp || userObj?.whatsapp || userObj?.telephone || ""
+    );
+    const owner = getOwnerKeyFromUser(userObj);
     const msg =
       action === "NOTIFS_TOUT_LU"
         ? `Notifications marquées comme lues (${detail || "tout"})`
         : `Notification ouverte (${detail || ""})`.trim();
-    const last = prevAct[0];
-    if (
-      !last ||
-      last.message !== msg ||
-      Date.now() - Number(last.ts || 0) >= 4000
-    ) {
-      const entry = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        ts: Date.now(),
-        date: new Date().toLocaleString("fr-FR", {
-          day: "2-digit",
-          month: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        role: roleActuel || "client",
-        type: "notification",
-        message: msg,
-      };
-      localStorage.setItem(
-        "wenze_journal_activite",
-        JSON.stringify([entry, ...prevAct].slice(0, 60))
-      );
-      window.dispatchEvent(new Event("wenze-update"));
+
+    if (owner) {
+      const key = `wenze_notifications_perso_${owner}`;
+      const prev = readList(key);
+      const last = prev[0];
+      if (
+        !last ||
+        last.message !== msg ||
+        Date.now() - Number(last.ts || 0) >= 4000
+      ) {
+        const entry = {
+          id: `notif_act_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          ownerKey: owner,
+          ts: Date.now(),
+          date: new Date().toLocaleString("fr-FR", {
+            day: "2-digit",
+            month: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          titre: "Notifications WENZE",
+          role: typeCompte,
+          type: "compte",
+          message: msg,
+          lu: false,
+        };
+        localStorage.setItem(key, JSON.stringify([entry, ...prev].slice(0, 60)));
+
+        if (supabase?.from) {
+          void supabase
+            .from("notifications_perso")
+            .insert({
+              owner_key: owner,
+              titre: "Notifications WENZE",
+              message: msg,
+              lu: false,
+            })
+            .then(() => {});
+        }
+      }
     }
+
+    notifierFluxDG("compte", msg, {
+      whatsapp: acteurWa,
+      typeCompte,
+    });
+    window.dispatchEvent(new Event("wenze-notifications-update"));
+    window.dispatchEvent(new Event("wenze-update"));
   } catch {}
 }
 
@@ -234,11 +285,17 @@ export default function NotificationsPage() {
   const [selected, setSelected] = useState<any>(null);
   const [moi, setMoi] = useState<any>(null);
   const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || 2300)
+  );
 
   const load = useCallback(async () => {
     try {
       if (typeof window === "undefined") return;
       setCfgPublique(lireConfigPublique());
+      setDesign(readDesignPerso());
+      setTauxActif(Number(getTauxCDFActif() || 2300));
 
       const session: any = lireSession();
       const rawUser = localStorage.getItem("wenze_user");
@@ -252,7 +309,21 @@ export default function NotificationsPage() {
           }
         })();
 
-      setMoi(user);
+      const typeCompte: TypeCompteWenze = normalizeTypeCompte(
+        user?.typeCompte ||
+          user?.type_compte ||
+          user?.role ||
+          (user?.estGrossiste
+            ? "grossiste"
+            : user?.estPrestataire
+            ? "prestataire"
+            : user?.estVendeur
+            ? "detail"
+            : "acheteur")
+      );
+      const userNorm = { ...user, typeCompte };
+
+      setMoi(userNorm);
       const monWa = cle9(
         user?.ownerWhatsapp || user?.whatsapp || user?.telephone || ""
       );
@@ -274,15 +345,16 @@ export default function NotificationsPage() {
       }));
 
       let distantes: any[] = [];
-      if (supabase) {
-        const roleBrut = String(
-          user?.type_public || user?.type || user?.role || "CLIENT"
-        )
-          .toUpperCase()
-          .trim();
-        const isRoleNonInvite =
-          roleBrut === "AMBASSADEUR" || roleBrut === "SUPERVISEUR";
-        const monType = isRoleNonInvite ? "CLIENT" : roleBrut;
+      if (supabase?.from) {
+        const typeCompteMaj = typeCompte.toUpperCase();
+        const roleLegacyMaj =
+          typeCompte === "acheteur"
+            ? "CLIENT"
+            : typeCompte === "detail"
+            ? "VENDEUR"
+            : typeCompte === "grossiste"
+            ? "GROSSISTE"
+            : "PRESTATAIRE";
         const monId = user?.id;
         const monCode = user?.code_pro || user?.code_invitation || user?.id;
 
@@ -298,10 +370,17 @@ export default function NotificationsPage() {
             if (monWa && n.user_id && cle9(n.user_id) === monWa) {
               return true;
             }
-            if (n.type_compte === monType) return true;
+            if (monWa && n.owner_key && cle9(n.owner_key) === monWa) {
+              return true;
+            }
+            if (
+              n.type_compte === typeCompteMaj ||
+              n.type_compte === roleLegacyMaj
+            ) {
+              return true;
+            }
             if (n.type_compte === "TOUS") return true;
             if (
-              !isRoleNonInvite &&
               monCode &&
               n.code_invitation &&
               n.code_invitation === monCode
@@ -343,18 +422,27 @@ export default function NotificationsPage() {
   }, []);
 
   useEffect(() => {
-    try {
-      checkAndNotifyExpirations();
-    } catch {}
-    load();
-    if (!supabase) {
-      const onSync = () => load();
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) await chargerConfigTarifsDepuisSupabase(supabase);
+      } catch {}
+      try {
+        checkAndNotifyExpirations();
+      } catch {}
+      await load();
+    })();
+
+    if (!supabase?.channel) {
+      const onSync = () => void load();
       window.addEventListener("storage", onSync);
       window.addEventListener("wenze-update", onSync);
+      window.addEventListener("wenze-notifications-update", onSync);
       window.addEventListener("wenze_abonnements_updated", onSync);
       return () => {
         window.removeEventListener("storage", onSync);
         window.removeEventListener("wenze-update", onSync);
+        window.removeEventListener("wenze-notifications-update", onSync);
         window.removeEventListener("wenze_abonnements_updated", onSync);
       };
     }
@@ -365,14 +453,14 @@ export default function NotificationsPage() {
         "postgres_changes",
         { event: "INSERT", schema: "public", table: "notifications_perso" },
         () => {
-          load();
+          void load();
         }
       )
       .on(
         "postgres_changes",
         { event: "UPDATE", schema: "public", table: "notifications_perso" },
         () => {
-          load();
+          void load();
         }
       )
       .subscribe();
@@ -381,7 +469,7 @@ export default function NotificationsPage() {
       try {
         checkAndNotifyExpirations();
       } catch {}
-      load();
+      void load();
     }, 30000);
 
     const onStorage = (e: StorageEvent) => {
@@ -390,21 +478,32 @@ export default function NotificationsPage() {
         e.key.includes("wenze_notif") ||
         e.key.includes("wenze_user") ||
         e.key.includes("wenze_config_publique") ||
-        e.key.includes("wenze_abonnements")
+        e.key.includes("wenze_abonnements") ||
+        e.key.includes("wenze_design") ||
+        e.key.includes("wenze_theme") ||
+        e.key.includes("wenze_taux")
       ) {
-        load();
+        void load();
       }
     };
 
+    const onLocalSync = () => void load();
+
     window.addEventListener("storage", onStorage);
-    window.addEventListener("wenze-update", load);
-    window.addEventListener("wenze_abonnements_updated", load);
+    window.addEventListener("wenze-update", onLocalSync);
+    window.addEventListener("wenze-notifications-update", onLocalSync);
+    window.addEventListener("wenze-design-update", onLocalSync);
+    window.addEventListener("wenze-tarifs-update", onLocalSync);
+    window.addEventListener("wenze_abonnements_updated", onLocalSync);
     return () => {
       supabase.removeChannel(ch);
       clearInterval(interval);
       window.removeEventListener("storage", onStorage);
-      window.removeEventListener("wenze-update", load);
-      window.removeEventListener("wenze_abonnements_updated", load);
+      window.removeEventListener("wenze-update", onLocalSync);
+      window.removeEventListener("wenze-notifications-update", onLocalSync);
+      window.removeEventListener("wenze-design-update", onLocalSync);
+      window.removeEventListener("wenze-tarifs-update", onLocalSync);
+      window.removeEventListener("wenze_abonnements_updated", onLocalSync);
     };
   }, [load]);
 
@@ -491,11 +590,13 @@ export default function NotificationsPage() {
     return { today, yesterday, older };
   }, [filtered]);
 
-  const roleActuel = String(moi?.role || "client").toLowerCase();
+  const typeCompteActuel: TypeCompteWenze = normalizeTypeCompte(
+    moi?.typeCompte || moi?.type_compte || moi?.role || "acheteur"
+  );
 
   const handleOpen = async (n: any) => {
     try {
-      if (n.source === "DG" && supabase) {
+      if (n.source === "DG" && supabase?.from) {
         await supabase
           .from("notifications_perso")
           .update({ lu: true })
@@ -503,10 +604,10 @@ export default function NotificationsPage() {
       } else {
         markAsRead(n.id);
       }
-      tracerNotifJournal(
+      pousserNotificationAction(
         "NOTIF_LUE",
-        cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
-        roleActuel,
+        moi,
+        typeCompteActuel,
         n.titre || n.title || String(n.id || "")
       );
     } catch {}
@@ -518,7 +619,7 @@ export default function NotificationsPage() {
 
   const handleToutLire = async () => {
     try {
-      if (supabase) {
+      if (supabase?.from) {
         const idsDG = notifs
           .filter((n) => n.source === "DG" && !n.read)
           .map((n) => n.id);
@@ -531,13 +632,13 @@ export default function NotificationsPage() {
       }
       const wa = cle9(moi?.ownerWhatsapp || moi?.whatsapp || "");
       markAllAsRead(wa || moi?.id || "guest");
-      tracerNotifJournal(
+      pousserNotificationAction(
         "NOTIFS_TOUT_LU",
-        wa,
-        roleActuel,
+        moi,
+        typeCompteActuel,
         `${stats.unread} notif(s)`
       );
-      load();
+      void load();
     } catch {}
   };
 
@@ -557,10 +658,18 @@ export default function NotificationsPage() {
     Number(abInfo?.placesRestantes || 0)
   );
   const zoneLabel =
-    [moi?.commune, moi?.province].filter(Boolean).join(" • ") || "RDC";
+    [moi?.commune, moi?.province].filter(Boolean).join(" • ") ||
+    "Kinshasa & 26 provinces";
+
+  const bgCouleur = design.couleurFond || "#FFFBF0";
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "16px";
 
   return (
-    <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] pb-24">
+    <div
+      style={{ background: bgCouleur }}
+      className="max-w-[430px] mx-auto min-h-screen pb-24"
+    >
       <header className="sticky top-0 bg-white/95 backdrop-blur z-20 p-4 border-b">
         <div className="flex items-center gap-3">
           <Link
@@ -580,13 +689,14 @@ export default function NotificationsPage() {
             </h1>
             <p className="text-[10px] text-gray-500 truncate">
               {moi?.nom || moi?.proprietaire || "Compte Wenze Wenze"} •{" "}
-              {zoneLabel} • 0 % commission • Taux {TAUX_CDF} CDF/$
+              {zoneLabel} • 0 % commission • Taux {tauxActif} CDF/$
             </p>
           </div>
           <button
             type="button"
-            onClick={handleToutLire}
-            className="text-[11px] bg-black text-white px-3 py-1.5 rounded-full font-bold shrink-0"
+            onClick={() => void handleToutLire()}
+            style={{ background: couleurBtn }}
+            className="text-[11px] text-white px-3 py-1.5 rounded-full font-bold shrink-0"
           >
             ✓ Tout lire
           </button>
@@ -608,9 +718,14 @@ export default function NotificationsPage() {
               key={c.id}
               type="button"
               onClick={() => setFilter(c.id as any)}
+              style={
+                filter === c.id
+                  ? { background: couleurBtn, borderColor: couleurBtn }
+                  : undefined
+              }
               className={`whitespace-nowrap py-2 px-4 rounded-full font-black text-[11px] border-2 ${
                 filter === c.id
-                  ? "bg-black text-white border-black"
+                  ? "text-white"
                   : "bg-white border-gray-200"
               }`}
             >
@@ -661,18 +776,22 @@ export default function NotificationsPage() {
 
       <div>
         {filtered.length === 0 ? (
-          <div className="mt-6 mx-3 bg-white border-2 border-dashed rounded-2xl p-8 text-center">
+          <div
+            style={{ borderRadius: rayonCarte }}
+            className="mt-6 mx-3 bg-white border-2 border-dashed p-8 text-center"
+          >
             <p className="text-4xl">🔔</p>
             <p className="font-black mt-2 text-[13px]">
               Aucune notification pour le moment
             </p>
             <p className="text-[11px] text-gray-500 mt-1">
-              Vos alertes de boutique, rappels ({FREE_DAYS}j freemium) et
-              tombola en RDC apparaîtront ici.
+              Vos alertes d&apos;espace, rappels ({FREE_DAYS}j freemium) et
+              tombola à Kinshasa et dans les 26 provinces apparaîtront ici.
             </p>
             <Link
               href="/"
-              className="mt-4 inline-block bg-black text-white px-6 py-3 rounded-full font-black text-[12px]"
+              style={{ background: couleurBtn }}
+              className="mt-4 inline-block text-white px-6 py-3 rounded-full font-black text-[12px]"
             >
               Retour à l&apos;accueil
             </Link>
@@ -696,7 +815,7 @@ export default function NotificationsPage() {
                       <button
                         key={n.id}
                         type="button"
-                        onClick={() => handleOpen(n)}
+                        onClick={() => void handleOpen(n)}
                         className={`w-full text-left flex gap-3 p-4 hover:bg-gray-50 transition ${
                           isUnread
                             ? "bg-orange-50/60 border-l-4 border-l-orange-500"
@@ -792,9 +911,12 @@ export default function NotificationsPage() {
               {formatNotifDate(
                 (selected as any).date || (selected as any).createdAt
               )}{" "}
-              • Taux {TAUX_CDF} CDF/$
+              • Taux {tauxActif} CDF/$
             </p>
-            <div className="mt-4 bg-[#FFFBF0] border rounded-2xl p-4">
+            <div
+              style={{ background: bgCouleur }}
+              className="mt-4 border rounded-2xl p-4"
+            >
               <p className="text-[13px] leading-[19px] whitespace-pre-wrap">
                 {(selected as any).message ||
                   (selected as any).text ||
@@ -814,7 +936,8 @@ export default function NotificationsPage() {
                 <button
                   type="button"
                   onClick={handleGoLink}
-                  className="flex-1 bg-black text-white font-black py-3 rounded-full text-[13px]"
+                  style={{ background: couleurBtn }}
+                  className="flex-1 text-white font-black py-3 rounded-full text-[13px]"
                 >
                   Ouvrir →
                 </button>
