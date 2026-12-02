@@ -1,17 +1,24 @@
 "use client";
 
-import { useState, useEffect, useMemo, useCallback } from "react";
+import React, { useState, useEffect, useMemo, useCallback } from "react";
 import Link from "next/link";
 import { lireSession, cle9 } from "@/lib/connexion";
+import { normalizeTypeCompte, type TypeCompteWenze } from "@/lib/categories";
 import {
-  TAUX_CDF,
   FREEMIUM,
   MAX_ANNONCES_ACTIVES,
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
   toCDFString,
   usd,
   isCompteCache,
   checkFreemiumWenze,
 } from "@/lib/paiement";
+import {
+  supabase,
+  notifierFluxDG,
+  hydraterDepuisSupabase,
+} from "@/lib/supabase";
 
 export const dynamic = "force-dynamic";
 
@@ -41,7 +48,12 @@ function isAnnonceActuelleVisible(a: any): boolean {
   ) {
     return false;
   }
-  if (a.isFreemium || a.freemium || a.plan === "GRATUIT" || a.palier === "GRATUIT") {
+  if (
+    a.isFreemium ||
+    a.freemium ||
+    a.plan === "GRATUIT" ||
+    a.palier === "GRATUIT"
+  ) {
     const baseTime = new Date(
       a.createdAt || a.created_at || a.updatedAt || 0
     ).getTime();
@@ -66,28 +78,99 @@ function lireConfigPublique(): Record<string, any> {
   }
 }
 
-function pousserVersDgPrive(
-  categorie: "compte" | "publication" | "boutique" | "paiement" | "moderation",
+function readDesignPerso(): any {
+  try {
+    if (typeof window === "undefined") return {};
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "16px",
+    };
+  } catch {
+    return {};
+  }
+}
+
+function getOwnerKeyFromUser(userObj: any): string {
+  if (!userObj) return "";
+  const wa = String(
+    userObj.ownerWhatsapp ||
+      userObj.whatsapp ||
+      userObj.phone_e164 ||
+      userObj.telephone ||
+      ""
+  )
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+/, "");
+  const id = String(userObj.id || userObj.uid || userObj.email || "")
+    .trim()
+    .toLowerCase();
+  return wa || id || "";
+}
+
+function pousserEvenementFlash(
+  userObj: any,
+  categorie: "publication" | "moderation",
   resume: string,
-  meta: Record<string, any> = {}
+  meta: Record<string, any> = {},
+  cibleOwnerWa?: string
 ) {
   try {
     if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_dg_controle") || "[]";
-    const prev = Array.isArray(JSON.parse(raw)) ? JSON.parse(raw) : [];
-    const entry = {
-      id: `dg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      ts: Date.now(),
-      date: new Date().toISOString(),
-      categorie,
-      resume,
-      ...meta,
-    };
-    localStorage.setItem(
-      "wenze_dg_controle",
-      JSON.stringify([entry, ...prev].slice(0, 200))
-    );
-    window.dispatchEvent(new Event("wenze-dg-update"));
+    notifierFluxDG(categorie, resume, meta);
+
+    const targets = new Set<string>();
+    const acteurOwner = getOwnerKeyFromUser(userObj);
+    if (acteurOwner) targets.add(acteurOwner);
+    const cibleClean = cle9(cibleOwnerWa || "");
+    if (cibleClean) targets.add(cibleClean);
+
+    for (const owner of targets) {
+      const key = `wenze_notifications_perso_${owner}`;
+      const raw = localStorage.getItem(key);
+      const parsed = raw ? JSON.parse(raw) : [];
+      const prev = Array.isArray(parsed) ? parsed : [];
+      const entry = {
+        id: `notif_flash_${Date.now()}_${Math.random()
+          .toString(36)
+          .slice(2, 7)}`,
+        ownerKey: owner,
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        titre: "Ventes Flash WENZE",
+        type: categorie,
+        message: resume,
+        lu: false,
+      };
+      localStorage.setItem(key, JSON.stringify([entry, ...prev].slice(0, 60)));
+
+      if (supabase?.from) {
+        void supabase
+          .from("notifications_perso")
+          .insert({
+            owner_key: owner,
+            titre: "Ventes Flash WENZE",
+            message: resume,
+            lu: false,
+          })
+          .then(() => {});
+      }
+    }
+
+    window.dispatchEvent(new Event("wenze-notifications-update"));
   } catch {}
 }
 
@@ -97,6 +180,10 @@ export default function FlashVentePage() {
   const [now, setNow] = useState(() => Date.now());
   const [user, setUser] = useState<any>(null);
   const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || 2300)
+  );
 
   useEffect(() => {
     const id = setInterval(() => setNow(Date.now()), 1000);
@@ -107,8 +194,22 @@ export default function FlashVentePage() {
     try {
       if (typeof window === "undefined") return;
       const session: any = lireSession();
-      setUser(session);
+      const typeCompteSession: TypeCompteWenze = normalizeTypeCompte(
+        session?.typeCompte ||
+          session?.type_compte ||
+          session?.role ||
+          (session?.estGrossiste
+            ? "grossiste"
+            : session?.estPrestataire
+            ? "prestataire"
+            : session?.estVendeur
+            ? "detail"
+            : "acheteur")
+      );
+      setUser(session ? { ...session, typeCompte: typeCompteSession } : null);
       setCfgPublique(lireConfigPublique());
+      setDesign(readDesignPerso());
+      setTauxActif(Number(getTauxCDFActif() || 2300));
 
       const rawList = localStorage.getItem("wenze_annonces_list") || "[]";
       const parsedList = JSON.parse(rawList);
@@ -121,14 +222,18 @@ export default function FlashVentePage() {
       const userMap = new Map<string, any>();
       if (Array.isArray(allUsers)) {
         for (const u of allUsers) {
-          const wa = cle9(u?.ownerWhatsapp || u?.whatsapp || u?.telephone || "");
+          const wa = cle9(
+            u?.ownerWhatsapp || u?.whatsapp || u?.telephone || ""
+          );
           if (wa) userMap.set(wa, u);
         }
       }
 
       const nowMs = Date.now();
       let flash = list.filter((a: any) => {
-        const createdMs = new Date(a?.createdAt || a?.created_at || 0).getTime();
+        const createdMs = new Date(
+          a?.createdAt || a?.created_at || 0
+        ).getTime();
         const isRecent = createdMs > 0 && nowMs - createdMs < 48 * 3600000;
         return Boolean(
           a?.venteFlash ||
@@ -146,7 +251,9 @@ export default function FlashVentePage() {
       }
 
       flash = flash.filter((a: any) => {
-        const wa = cle9(a?.ownerWhatsapp || a?.whatsapp || a?.userId || "");
+        const wa = cle9(
+          a?.ownerWhatsapp || a?.whatsapp || a?.userId || ""
+        );
         const u = userMap.get(wa) || {
           ownerWhatsapp: wa,
           whatsapp: wa,
@@ -162,7 +269,9 @@ export default function FlashVentePage() {
       });
 
       flash = flash.map((a: any) => {
-        const wa = cle9(a?.ownerWhatsapp || a?.whatsapp || a?.userId || "");
+        const wa = cle9(
+          a?.ownerWhatsapp || a?.whatsapp || a?.userId || ""
+        );
         const u = userMap.get(wa) || {
           ownerWhatsapp: wa,
           whatsapp: wa,
@@ -226,19 +335,39 @@ export default function FlashVentePage() {
 
   useEffect(() => {
     chargerVentesFlash();
+
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) await chargerConfigTarifsDepuisSupabase(supabase);
+        chargerVentesFlash();
+      } catch {}
+    })();
+
     window.addEventListener("storage", chargerVentesFlash);
     window.addEventListener("wenze-update", chargerVentesFlash);
+    window.addEventListener("wenze-design-update", chargerVentesFlash);
+    window.addEventListener("wenze-tarifs-update", chargerVentesFlash);
     return () => {
       window.removeEventListener("storage", chargerVentesFlash);
       window.removeEventListener("wenze-update", chargerVentesFlash);
+      window.removeEventListener("wenze-design-update", chargerVentesFlash);
+      window.removeEventListener("wenze-tarifs-update", chargerVentesFlash);
     };
   }, [chargerVentesFlash]);
 
-  const monRole = String(user?.role || "client").toLowerCase();
+  const monTypeCompte: TypeCompteWenze = normalizeTypeCompte(
+    user?.typeCompte || user?.type_compte || user?.role || "acheteur"
+  );
+  const monRole = String(user?.role || "").toLowerCase();
   const jeSuisDG =
     user?.roleAdmin === "dg" ||
     monRole === "dg" ||
     Boolean(user?.dgSessionActive);
+  const peutPublierOffre =
+    monTypeCompte === "detail" ||
+    monTypeCompte === "grossiste" ||
+    jeSuisDG;
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -264,6 +393,7 @@ export default function FlashVentePage() {
       const payload = {
         section: "Ventes Flash WENZE RDC",
         date: new Date().toISOString(),
+        tauxCDF: tauxActif,
         total: filtered.length,
         offres: filtered.map((a) => ({
           id: a.id,
@@ -285,14 +415,20 @@ export default function FlashVentePage() {
       link.click();
       document.body.removeChild(link);
       URL.revokeObjectURL(url);
-      pousserVersDgPrive(
+      pousserEvenementFlash(
+        user,
         "publication",
         `Téléchargement sélection Ventes Flash (${filtered.length} offres)`
       );
     } catch {}
   };
 
-  const masquerParDG = (e: React.MouseEvent, id: string, titre: string) => {
+  const masquerParDG = (
+    e: React.MouseEvent,
+    id: string,
+    titre: string,
+    ownerWa?: string
+  ) => {
     e.preventDefault();
     e.stopPropagation();
     if (!jeSuisDG) return;
@@ -306,18 +442,33 @@ export default function FlashVentePage() {
           : item
       );
       localStorage.setItem("wenze_annonces_list", JSON.stringify(next));
-      pousserVersDgPrive(
+
+      if (supabase?.from) {
+        void supabase
+          .from("annonces")
+          .update({ is_visible: false, statut: "masque" })
+          .eq("id", String(id))
+          .then(() => {});
+      }
+
+      pousserEvenementFlash(
+        user,
         "moderation",
         `Offre Vente Flash masquée par DG : "${titre}" (#${id})`,
-        { annonceId: id }
+        { annonceId: id },
+        ownerWa
       );
       window.dispatchEvent(new Event("wenze-update"));
       chargerVentesFlash();
     } catch {}
   };
 
+  const bgCouleur = design.couleurFond || "#FFFBF0";
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "16px";
+
   return (
-    <div className="min-h-screen bg-[#FFFBF0] pb-24">
+    <div style={{ background: bgCouleur }} className="min-h-screen pb-24">
       <header className="sticky top-0 z-20 bg-black text-white p-3.5 border-b border-white/10">
         <div className="flex items-center gap-2">
           <Link
@@ -328,10 +479,11 @@ export default function FlashVentePage() {
           </Link>
           <div className="flex-1 min-w-0">
             <h1 className="font-black text-[16px] truncate">
-              {cfgPublique?.titreFlashVente || "⚡ Ventes Flash • RDC"}
+              {cfgPublique?.titreFlashVente ||
+                "⚡ Ventes Flash • Kinshasa & 26 provinces"}
             </h1>
             <p className="text-[10px] text-white/75 truncate">
-              0 % commission • Taux {TAUX_CDF} CDF/$ • Max {PLAFOND_ACTIVES}{" "}
+              0 % commission • Taux {tauxActif} CDF/$ • Max {PLAFOND_ACTIVES}{" "}
               annonces actives
             </p>
           </div>
@@ -354,12 +506,14 @@ export default function FlashVentePage() {
             placeholder="Rechercher une vente flash, province, commune..."
             className="flex-1 bg-white/10 border border-white/20 rounded-xl px-4 py-2 text-[13px] text-white placeholder:text-white/50 focus:outline-none focus:ring-2 focus:ring-amber-400"
           />
-          <Link
-            href="/publier"
-            className="bg-white text-black px-4 py-2 rounded-xl text-[11px] font-black flex items-center shrink-0"
-          >
-            + Publier
-          </Link>
+          {peutPublierOffre ? (
+            <Link
+              href="/publier"
+              className="bg-white text-black px-4 py-2 rounded-xl text-[11px] font-black flex items-center shrink-0"
+            >
+              + Publier
+            </Link>
+          ) : null}
         </div>
 
         <div className="mt-2.5 text-[10px] text-white/80 bg-white/10 px-3 py-2 rounded-xl leading-relaxed">
@@ -376,10 +530,13 @@ export default function FlashVentePage() {
         {filtered.map((a: any) => {
           const tl = getTimeLeft(a._expireAt, now);
           const estGros = a?.typeAnnonce === "gros";
-          const peutVoirGros = estGros && (monRole === "grossiste" || jeSuisDG);
+          const peutVoirGros =
+            estGros && (monTypeCompte === "grossiste" || jeSuisDG);
 
           const prixUnitaire = peutVoirGros
-            ? Number(a?.prixGrosUSD ?? a?.prixGros ?? a?.prixUSD ?? a?.prix ?? 0)
+            ? Number(
+                a?.prixGrosUSD ?? a?.prixGros ?? a?.prixUSD ?? a?.prix ?? 0
+              )
             : Number(a?.prixUSD ?? a?.prix ?? 0);
 
           const prixAncienNum = Number(a?.prixAncien || 0);
@@ -398,15 +555,17 @@ export default function FlashVentePage() {
                 )
               );
 
-          const waShort = cle9(
+          const waClean = cle9(
             a?.ownerWhatsapp || a?.whatsapp || a?.userId || ""
-          ).slice(-9);
+          );
+          const waShort = waClean.slice(-9);
 
           return (
             <Link
               key={a.id || a.annonceId}
               href={`/produit/${encodeURIComponent(a.id || a.annonceId)}`}
-              className="bg-white rounded-2xl border border-black/10 overflow-hidden hover:shadow-md transition relative flex flex-col"
+              style={{ borderRadius: rayonCarte }}
+              className="bg-white border border-black/10 overflow-hidden hover:shadow-md transition relative flex flex-col"
             >
               <div className="aspect-square bg-gray-100 relative">
                 {a._safeImages?.[0] ? (
@@ -436,14 +595,16 @@ export default function FlashVentePage() {
                       masquerParDG(
                         e,
                         String(a.id || a.annonceId),
-                        String(a.titre || a.title || "Offre")
+                        String(a.titre || a.title || "Offre"),
+                        waClean
                       )
                     }
                     className="absolute bottom-1.5 right-1.5 bg-black text-white text-[9px] font-black px-2 py-0.5 rounded-full"
                   >
                     Masquer (DG)
                   </button>
-                ) : prixAncienNum > prixUnitaire || Number(a?.remise || 0) > 0 ? (
+                ) : prixAncienNum > prixUnitaire ||
+                  Number(a?.remise || 0) > 0 ? (
                   <div className="absolute bottom-1.5 left-1.5 bg-amber-300 text-black text-[9px] font-black px-2 py-0.5 rounded-full">
                     {Number(a?.remise || 0) > 0 ? `-${a.remise}%` : "PROMO"}
                   </div>
@@ -498,12 +659,15 @@ export default function FlashVentePage() {
             <b>is_visible = false</b>) sont masquées. Tarif minimum :{" "}
             <b>{usd(1)}</b> ({toCDFString(1)}) • 0 % commission.
           </div>
-          <Link
-            href="/publier"
-            className="inline-block mt-4 bg-black text-white px-6 py-3 rounded-xl text-xs font-black"
-          >
-            Publier une offre flash
-          </Link>
+          {peutPublierOffre ? (
+            <Link
+              href="/publier"
+              style={{ background: couleurBtn }}
+              className="inline-block mt-4 text-white px-6 py-3 rounded-xl text-xs font-black"
+            >
+              Publier une offre flash
+            </Link>
+          ) : null}
         </div>
       ) : null}
     </div>
