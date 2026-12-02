@@ -3,10 +3,16 @@
 import { useState, useEffect, useRef, Suspense, useMemo } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { getCategorieById, normalizeCategorie } from "@/lib/categories";
+import {
+  getCategorieById,
+  normalizeCategorie,
+  normalizeTypeCompte,
+  type TypeCompteWenze,
+} from "@/lib/categories";
 import {
   FREEMIUM,
-  TAUX_CDF,
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
   toCDF,
   toCDFString,
   verifierAbonnement,
@@ -15,6 +21,7 @@ import {
 } from "@/lib/paiement";
 import { lireSession } from "@/lib/connexion";
 import {
+  supabase,
   syncPublicationVersSupabase,
   notifierFluxDG,
   hydraterDepuisSupabase,
@@ -92,15 +99,39 @@ function resolveCurrentUser() {
 
 function getOwnerKeyFromUser(u: any): string {
   if (!u) return "";
-  const wa = cleanWa(u.ownerWhatsapp || u.whatsapp || u.phone_e164);
-  const id = String(u.id || u.uid || u.email || "").trim();
+  const wa = cleanWa(u.ownerWhatsapp || u.whatsapp || u.phone_e164 || u.telephone);
+  const id = String(u.id || u.uid || u.email || "")
+    .trim()
+    .toLowerCase();
   return wa || id || "";
 }
 
-function logActivitePublication(
+function readDesignPerso(): any {
+  try {
+    if (typeof window === "undefined") return {};
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      couleur: theme?.main || pub?.couleur || cfg?.couleur || "#6C3CE0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "20px",
+    };
+  } catch {
+    return {};
+  }
+}
+
+function pousserNotificationPersoPublication(
   type: "navigation" | "panier" | "annonce" | "contact" | "compte",
   message: string,
-  role?: string,
+  typeCompte?: string,
   userObj?: any
 ) {
   try {
@@ -108,10 +139,10 @@ function logActivitePublication(
     const u = userObj || resolveCurrentUser();
     const owner = getOwnerKeyFromUser(u);
     if (!owner) return;
-    const key = `wenze_journal_personnel_${owner}`;
+    const key = `wenze_notifications_perso_${owner}`;
     const prev = readList(key);
     const entry = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: `notif_${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       ownerKey: owner,
       ts: Date.now(),
       date: new Date().toLocaleString("fr-FR", {
@@ -120,17 +151,33 @@ function logActivitePublication(
         hour: "2-digit",
         minute: "2-digit",
       }),
-      role: role || "vendeur",
+      titre: "Publication WENZE",
+      role: typeCompte || "detail",
       type,
       message,
+      lu: false,
     };
     const next = [entry, ...prev].slice(0, 60);
     localStorage.setItem(key, JSON.stringify(next));
+
+    if (supabase?.from) {
+      void supabase
+        .from("notifications_perso")
+        .insert({
+          owner_key: owner,
+          titre: "Publication WENZE",
+          message,
+          lu: false,
+        })
+        .then(() => {});
+    }
+
+    window.dispatchEvent(new Event("wenze-notifications-update"));
     window.dispatchEvent(new Event("wenze-update"));
   } catch {}
 }
 
-function notifierClientsNouvellePublication(annonce: any) {
+function notifierAcheteursNouvellePublication(annonce: any) {
   try {
     if (typeof window === "undefined") return;
     const prev = readList("wenze_notifications_list");
@@ -179,9 +226,14 @@ function PublierContent() {
   const [selectedTicketId, setSelectedTicketId] = useState<string>(ticketFromUrl);
   const [isEditMode, setIsEditMode] = useState(false);
   const [original, setOriginal] = useState<any>(null);
-  const [bloqueRole, setBloqueRole] = useState<string | null>(null);
+  const [bloqueTypeCompte, setBloqueTypeCompte] =
+    useState<TypeCompteWenze | null>(null);
   const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [geoLoading, setGeoLoading] = useState(false);
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || 2300)
+  );
 
   const [form, setForm] = useState<any>({
     titre: "",
@@ -205,8 +257,28 @@ function PublierContent() {
   });
 
   useEffect(() => {
-    void hydraterDepuisSupabase();
+    const syncConfig = () => {
+      setDesign(readDesignPerso());
+      setTauxActif(Number(getTauxCDFActif() || 2300));
+    };
+    syncConfig();
+
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) await chargerConfigTarifsDepuisSupabase(supabase);
+        syncConfig();
+      } catch {}
+    })();
+
+    window.addEventListener("wenze-design-update", syncConfig);
+    window.addEventListener("wenze-tarifs-update", syncConfig);
+    window.addEventListener("storage", syncConfig);
+
     return () => {
+      window.removeEventListener("wenze-design-update", syncConfig);
+      window.removeEventListener("wenze-tarifs-update", syncConfig);
+      window.removeEventListener("storage", syncConfig);
       if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     };
@@ -219,20 +291,29 @@ function PublierContent() {
       return;
     }
 
-    const vraiRole = String(
-      u.role || u.typeCompte || (u.estVendeur ? "vendeur" : "client")
-    ).toLowerCase();
-    const waU = cleanWa(u.ownerWhatsapp || u.whatsapp || u.id);
+    const typeCompte: TypeCompteWenze = normalizeTypeCompte(
+      u.typeCompte ||
+        u.type_compte ||
+        u.role ||
+        (u.estGrossiste
+          ? "grossiste"
+          : u.estPrestataire
+          ? "prestataire"
+          : u.estVendeur
+          ? "detail"
+          : "acheteur")
+    );
+    const waU = cleanWa(u.ownerWhatsapp || u.whatsapp || u.telephone || u.id);
 
-    if (vraiRole === "client") {
-      setBloqueRole("client");
-      setUser({ ...u, role: "client" });
+    if (typeCompte === "acheteur") {
+      setBloqueTypeCompte("acheteur");
+      setUser({ ...u, typeCompte: "acheteur", role: "client" });
       setLoading(false);
       return;
     }
-    if (vraiRole === "prestataire") {
-      setBloqueRole("prestataire");
-      setUser({ ...u, role: "prestataire" });
+    if (typeCompte === "prestataire") {
+      setBloqueTypeCompte("prestataire");
+      setUser({ ...u, typeCompte: "prestataire", role: "prestataire" });
       setLoading(false);
       return;
     }
@@ -330,7 +411,8 @@ function PublierContent() {
       quartier: u.quartier || "",
       avenue: u.avenue || "",
       categorieId: fixedCat,
-      role: vraiRole,
+      typeCompte,
+      role: typeCompte === "detail" ? "vendeur" : typeCompte,
       roleAdmin: u.roleAdmin || "",
     });
 
@@ -364,7 +446,7 @@ function PublierContent() {
     [ab, selectedTicketId]
   );
 
-  const estGrossiste = user?.role === "grossiste";
+  const estGrossiste = user?.typeCompte === "grossiste";
   const estGros = form.typeAnnonce === "gros";
 
   function notify(msg: string, type: string = "success") {
@@ -390,10 +472,10 @@ function PublierContent() {
           lng: pos.coords.longitude,
         });
         setGeoLoading(false);
-        logActivitePublication(
+        pousserNotificationPersoPublication(
           "navigation",
           "Position GPS associée à la publication d'annonce",
-          user?.role,
+          user?.typeCompte,
           user
         );
         notify("📍 Position GPS enregistrée pour l'annonce");
@@ -446,7 +528,7 @@ function PublierContent() {
         user?.role !== "dg" &&
         user?.roleAdmin !== "dg"
       ) {
-        notify("🔒 Le gros est réservé aux Grossistes", "error");
+        notify("🔒 Le gros est réservé au type Grossiste et autres", "error");
         return;
       }
       if (!(prixGrosNum > 0)) {
@@ -566,7 +648,7 @@ function PublierContent() {
         ...(coords ? { lat: coords.lat, lng: coords.lng } : {}),
         stock: Number(form.stock || 1),
         livraison: form.livraison,
-        taux: TAUX_CDF,
+        taux: tauxActif,
         created_at: createdAtFinal,
         createdAt: createdAtFinal,
         expireAt: expireAtFinal,
@@ -578,7 +660,7 @@ function PublierContent() {
         flashSale: estVenteFlash,
         remise: estVenteFlash ? Number(form.remise || 10) : 0,
         typeAnnonce: estGros ? "gros" : "detail",
-        roleVendeur: user.role,
+        roleVendeur: user.typeCompte || user.role,
         ...(estGros
           ? {
               prixGros: prixGrosNum,
@@ -604,17 +686,17 @@ function PublierContent() {
         JSON.stringify(list.slice(0, 200))
       );
 
-      logActivitePublication(
+      pousserNotificationPersoPublication(
         "annonce",
         isEditMode
           ? `Annonce modifiée : "${annonce.titre}" (${provinceFinal} • ${communeFinal})`
           : `Annonce publiée : "${annonce.titre}" (${prixNum}$ • ${provinceFinal} • ${communeFinal})`,
-        user?.role,
+        user?.typeCompte,
         user
       );
 
       if (!isEditMode) {
-        notifierClientsNouvellePublication(annonce);
+        notifierAcheteursNouvellePublication(annonce);
       }
 
       void syncPublicationVersSupabase(annonce);
@@ -669,28 +751,41 @@ function PublierContent() {
     }
   }
 
+  const bgCouleur = design.couleurFond || "#FFFBF0";
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "16px";
+
   if (loading) {
     return (
-      <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-6">
+      <div
+        style={{ background: bgCouleur }}
+        className="max-w-[430px] mx-auto min-h-screen p-6"
+      >
         <div className="h-24 bg-white border rounded-2xl animate-pulse" />
       </div>
     );
   }
 
-  if (bloqueRole === "client") {
+  if (bloqueTypeCompte === "acheteur") {
     return (
-      <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-6 flex flex-col justify-center text-center">
+      <div
+        style={{ background: bgCouleur }}
+        className="max-w-[430px] mx-auto min-h-screen p-6 flex flex-col justify-center text-center"
+      >
         <p className="text-5xl">🛍️</p>
-        <h1 className="font-black text-[18px] mt-4">Tu es encore Client</h1>
+        <h1 className="font-black text-[18px] mt-4">
+          Votre compte est Acheteur
+        </h1>
         <p className="text-[12px] text-gray-600 mt-2">
-          Pour publier une annonce, ouvre d&apos;abord ta boutique. 0 % de
-          commission sur tes ventes.
+          Pour publier une annonce, ouvrez d&apos;abord votre espace Vente en
+          détail ou Grossiste et autres. 0 % de commission sur vos ventes.
         </p>
         <Link
-          href="/ouvrir-boutique"
-          className="bg-black text-white py-3.5 rounded-full font-black text-[13px] mt-6 block"
+          href="/acheteur"
+          style={{ background: couleurBtn }}
+          className="text-white py-3.5 rounded-full font-black text-[13px] mt-6 block"
         >
-          Ouvrir ma boutique →
+          Ouvrir mon espace professionnel →
         </Link>
         <Link
           href="/"
@@ -702,17 +797,23 @@ function PublierContent() {
     );
   }
 
-  if (bloqueRole === "prestataire") {
+  if (bloqueTypeCompte === "prestataire") {
     return (
-      <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-6 flex flex-col justify-center text-center">
+      <div
+        style={{ background: bgCouleur }}
+        className="max-w-[430px] mx-auto min-h-screen p-6 flex flex-col justify-center text-center"
+      >
         <p className="text-5xl">🔧</p>
-        <h1 className="font-black text-[18px] mt-4">Tu es Prestataire</h1>
+        <h1 className="font-black text-[18px] mt-4">
+          Votre compte est Prestataire de service
+        </h1>
         <p className="text-[12px] text-gray-600 mt-2">
-          Tu ne publies pas des produits, tu publies des services.
+          Vous ne publiez pas des produits, vous publiez des services.
         </p>
         <Link
           href="/publier-service"
-          className="bg-black text-white py-3.5 rounded-full font-black text-[13px] mt-6 block"
+          style={{ background: couleurBtn }}
+          className="text-white py-3.5 rounded-full font-black text-[13px] mt-6 block"
         >
           Publier un service →
         </Link>
@@ -741,18 +842,24 @@ function PublierContent() {
   return (
     <div
       className="max-w-[430px] mx-auto min-h-screen pb-28"
-      style={{ background: "var(--wenze-bg, #FFFBF0)" }}
+      style={{ background: bgCouleur }}
     >
       {showSuccess ? (
         <div className="fixed inset-0 bg-black/60 z-[100] flex items-center justify-center p-4">
-          <div className="bg-white rounded-[28px] max-w-[360px] w-full p-6 text-center border-2 border-black shadow-2xl">
+          <div
+            style={{ borderRadius: rayonCarte }}
+            className="bg-white max-w-[360px] w-full p-6 text-center border-2 border-black shadow-2xl"
+          >
             <div className="w-16 h-16 bg-green-500 rounded-full flex items-center justify-center mx-auto text-white text-3xl">
               ✓
             </div>
             <h2 className="font-black text-[18px] mt-4">
               {isEditMode ? "Modification enregistrée !" : "Annonce publiée !"}
             </h2>
-            <div className="bg-[#FFFBF0] border-2 rounded-2xl p-4 mt-4 text-left">
+            <div
+              style={{ background: bgCouleur }}
+              className="border-2 rounded-2xl p-4 mt-4 text-left"
+            >
               <p className="font-black text-[13px]">{showSuccess.titre}</p>
               <p className="text-[12px] font-black text-orange-600 mt-1">
                 {showSuccess.prix}
@@ -792,7 +899,7 @@ function PublierContent() {
               : "Publier une annonce"}
           </h1>
           <p className="text-[9px] text-gray-500 truncate">
-            {headerStatus} • Taux {TAUX_CDF} • 0 % comm
+            {headerStatus} • Taux {tauxActif} CDF/$ • 0 % comm
           </p>
         </div>
         <span
@@ -826,12 +933,17 @@ function PublierContent() {
         ) : null}
 
         {estGrossiste ? (
-          <div className="bg-orange-50 border border-orange-200 rounded-2xl p-4">
-            <p className="font-black text-[12px]">🏭 Mode Grossiste</p>
+          <div
+            style={{ borderRadius: rayonCarte }}
+            className="bg-orange-50 border border-orange-200 p-4"
+          >
+            <p className="font-black text-[12px]">
+              🏭 Mode Grossiste et autres
+            </p>
             <p className="text-[11px] text-gray-600 mt-1">
-              Tu peux publier en Détail OU en Gros. Choisis ci-dessous. Ton prix
-              détail est visible par tout le monde. Ton prix gros est visible
-              seulement par les Grossistes + DG.
+              Vous pouvez publier en Vente en détail OU en Gros. Le prix détail
+              est visible par tous ; le prix gros est réservé aux Grossistes et
+              DG.
             </p>
             <div className="flex gap-2 mt-3">
               <button
@@ -885,12 +997,17 @@ function PublierContent() {
           activites={activites}
         />
 
-        <div className="bg-white border rounded-2xl p-4 space-y-2.5">
+        <div
+          style={{ borderRadius: rayonCarte }}
+          className="bg-white border p-4 space-y-2.5"
+        >
           <div className="flex items-center justify-between">
             <div>
-              <p className="font-black text-[13px]">⚡ Vente Flash & Visibilité</p>
+              <p className="font-black text-[13px]">
+                ⚡ Vente Flash &amp; Visibilité
+              </p>
               <p className="text-[10px] text-gray-500">
-                Publication publique immédiate + notification aux clients.
+                Publication publique immédiate + notification aux acheteurs.
               </p>
             </div>
             <label className="flex items-center gap-2 text-[11px] font-black">
@@ -920,14 +1037,18 @@ function PublierContent() {
           )}
         </div>
 
-        <div className="bg-white border rounded-2xl p-4 space-y-3">
+        <div
+          style={{ borderRadius: rayonCarte }}
+          className="bg-white border p-4 space-y-3"
+        >
           <div className="flex items-center justify-between">
             <p className="font-black text-[13px]">📍 Localisation (RDC)</p>
             <button
               type="button"
               onClick={capturerPositionGPS}
               disabled={geoLoading}
-              className="rounded-full bg-black text-white px-3 py-1 text-[10px] font-black"
+              style={{ background: couleurBtn }}
+              className="rounded-full text-white px-3 py-1 text-[10px] font-black"
             >
               {geoLoading
                 ? "GPS..."
@@ -1026,7 +1147,10 @@ function PublierContent() {
         </div>
 
         {estGros ? (
-          <div className="bg-white border-2 border-orange-300 rounded-2xl p-4 space-y-3">
+          <div
+            style={{ borderRadius: rayonCarte }}
+            className="bg-white border-2 border-orange-300 p-4 space-y-3"
+          >
             <p className="font-black text-[13px]">🏭 Prix Gros</p>
             <div>
               <label className="text-[11px] font-bold">
@@ -1076,7 +1200,7 @@ function PublierContent() {
             </div>
             <p className="text-[10px] text-orange-700">
               Exemple : Prix détail 6$ / pièce. Prix gros 45$ / carton de 10.
-              Le Client voit 6$, le Grossiste voit 45$.
+              L&apos;Acheteur voit 6$, le Grossiste voit 45$.
             </p>
           </div>
         ) : null}
@@ -1088,7 +1212,8 @@ function PublierContent() {
             type="button"
             onClick={() => void handlePublish()}
             disabled={saving || !!showSuccess || blocked}
-            className="w-full bg-black text-white py-3.5 rounded-full font-black text-[13px] disabled:opacity-50"
+            style={{ background: couleurBtn }}
+            className="w-full text-white py-3.5 rounded-full font-black text-[13px] disabled:opacity-50"
           >
             {saving
               ? "Enregistrement..."
