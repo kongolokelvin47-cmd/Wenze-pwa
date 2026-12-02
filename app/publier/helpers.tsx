@@ -1,11 +1,18 @@
 "use client";
 
 import { lireSession } from "@/lib/connexion";
-import { FREEMIUM, TAUX_CDF, toCDFString } from "@/lib/paiement";
 import {
+  FREEMIUM,
+  TAUX_CDF,
+  getTauxCDFActif,
+  toCDFString,
+} from "@/lib/paiement";
+import {
+  supabase,
   notifierFluxDG,
   syncPublicationVersSupabase,
 } from "@/lib/supabase";
+import { normalizeTypeCompte, type TypeCompteWenze } from "@/lib/categories";
 
 export const DAY_MS = 86400000;
 export const MAX_ACTIVES = 50;
@@ -34,9 +41,33 @@ export function getUser(): any {
   try {
     if (typeof window === "undefined") return null;
     const session: any = lireSession();
-    if (session && typeof session === "object") return session;
     const r = localStorage.getItem("wenze_user");
-    return r ? JSON.parse(r) : null;
+    const local = r ? JSON.parse(r) : null;
+    if (!session && !local) return null;
+    const merged = { ...(local || {}), ...(session || {}) };
+    const typeCompte: TypeCompteWenze = normalizeTypeCompte(
+      merged.typeCompte ||
+        merged.type_compte ||
+        merged.role ||
+        (merged.estGrossiste
+          ? "grossiste"
+          : merged.estPrestataire
+          ? "prestataire"
+          : merged.estVendeur
+          ? "detail"
+          : "acheteur")
+    );
+    return {
+      ...merged,
+      typeCompte,
+      type_compte: typeCompte,
+      role:
+        typeCompte === "acheteur"
+          ? "client"
+          : typeCompte === "detail"
+          ? "vendeur"
+          : typeCompte,
+    };
   } catch {
     return null;
   }
@@ -45,14 +76,18 @@ export function getUser(): any {
 export function getOwnerKey(userObj?: any): string {
   const u = userObj || getUser();
   if (!u) return "";
-  const wa = cleanWa(u.ownerWhatsapp || u.whatsapp || u.phone_e164);
-  const id = String(u.id || u.uid || u.email || "").trim();
+  const wa = cleanWa(
+    u.ownerWhatsapp || u.whatsapp || u.phone_e164 || u.telephone
+  );
+  const id = String(u.id || u.uid || u.email || "")
+    .trim()
+    .toLowerCase();
   return wa || id || "";
 }
 
-export function getJournalPersonnelKey(userObj?: any): string {
+export function getNotificationsPersoKey(userObj?: any): string {
   const owner = getOwnerKey(userObj);
-  return owner ? `wenze_journal_personnel_${owner}` : "";
+  return owner ? `wenze_notifications_perso_${owner}` : "";
 }
 
 export function readList(key: string): any[] {
@@ -77,39 +112,33 @@ export function writeList(key: string, value: any[]): boolean {
 
 export function getTauxCdfActif(): number {
   try {
-    if (typeof window === "undefined") return Number(TAUX_CDF || 2300);
-    const rawTaux = localStorage.getItem("wenze_taux_cdf_actif");
-    if (rawTaux && Number(rawTaux) > 0) return Number(rawTaux);
-    const rawCfg = localStorage.getItem("wenze_config_publique");
-    if (rawCfg) {
-      const cfg = JSON.parse(rawCfg);
-      if (Number(cfg?.taux_cdf) > 0) return Number(cfg.taux_cdf);
-    }
+    const actif = Number(getTauxCDFActif());
+    if (actif > 0) return actif;
   } catch {}
   return Number(TAUX_CDF || 2300);
 }
 
-export function readJournalPersonnel(userObj?: any): any[] {
+export function readNotificationsPerso(userObj?: any): any[] {
   const u = userObj || getUser();
   const owner = getOwnerKey(u);
-  const key = getJournalPersonnelKey(u);
+  const key = getNotificationsPersoKey(u);
   if (!owner || !key) return [];
   return readList(key).filter(
     (entry: any) => !entry.ownerKey || entry.ownerKey === owner
   );
 }
 
-export function appendJournalActivite(
+export function appendNotificationPerso(
   type: TypeActiviteWenze,
   message: string,
-  role?: string,
+  typeCompte?: string,
   userObj?: any
 ): void {
   try {
     if (typeof window === "undefined") return;
     const sessionUser = userObj || getUser();
     const owner = getOwnerKey(sessionUser);
-    const key = getJournalPersonnelKey(sessionUser);
+    const key = getNotificationsPersoKey(sessionUser);
     if (!owner || !key) return;
 
     const prev = readList(key);
@@ -123,8 +152,12 @@ export function appendJournalActivite(
       return;
     }
 
+    const compteNorm = normalizeTypeCompte(
+      typeCompte || sessionUser?.typeCompte || sessionUser?.role || "detail"
+    );
+
     const entry = {
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      id: `notif_${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       ownerKey: owner,
       ts: Date.now(),
       date: new Date().toLocaleString("fr-FR", {
@@ -133,13 +166,27 @@ export function appendJournalActivite(
         hour: "2-digit",
         minute: "2-digit",
       }),
-      role: role || sessionUser?.role || "vendeur",
+      titre: "Activité WENZE",
+      role: compteNorm,
       type,
       message,
+      lu: false,
     };
 
     const next = [entry, ...prev].slice(0, 60);
     if (writeList(key, next)) {
+      if (supabase?.from) {
+        void supabase
+          .from("notifications_perso")
+          .insert({
+            owner_key: owner,
+            titre: "Activité WENZE",
+            message,
+            lu: false,
+          })
+          .then(() => {});
+      }
+      window.dispatchEvent(new Event("wenze-notifications-update"));
       window.dispatchEvent(new Event("wenze-update"));
     }
   } catch {}
@@ -158,7 +205,7 @@ export function synchroniserAnnonceBridge(annonce: any): void {
   void syncPublicationVersSupabase(annonce);
 }
 
-export function notifierClientsPublication(annonce: any): void {
+export function notifierAcheteursPublication(annonce: any): void {
   try {
     if (typeof window === "undefined" || !annonce) return;
     const prixUsd = Number(annonce.prixUSD ?? annonce.prix ?? 0);
