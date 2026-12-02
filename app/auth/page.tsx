@@ -3,13 +3,22 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { supabase } from "@/lib/supabase";
+import {
+  supabase,
+  notifierFluxDG,
+  hydraterDepuisSupabase,
+} from "@/lib/supabase";
 import { lireSession, cle9 } from "@/lib/connexion";
 import { verifierPinDG } from "@/lib/dg-prive";
 import {
-  TAUX_CDF,
+  normalizeTypeCompte,
+  type TypeCompteWenze,
+} from "@/lib/categories";
+import {
   FREEMIUM,
   MAX_ANNONCES_ACTIVES,
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
   verifierAbonnement,
   toCDFString,
   usd,
@@ -22,22 +31,14 @@ const MAX_FREE_IMAGES = Math.min(3, Number(FREEMIUM?.maxImages || 3));
 const FREE_DAYS = Number(FREEMIUM?.dureeJours || 30);
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-type RoleUtilisateur =
-  | "client"
-  | "vendeur"
-  | "prestataire"
-  | "grossiste"
-  | "dg";
+type RoleOuTypeAuth = TypeCompteWenze | "dg";
 
-function normaliserRole(rawRole: any): RoleUtilisateur {
-  const r = String(rawRole || "vendeur")
+function normaliserRoleOuType(raw: any): RoleOuTypeAuth {
+  const r = String(raw || "")
     .toLowerCase()
     .trim();
   if (r === "dg" || r === "admin") return "dg";
-  if (r === "client" || r === "customer") return "client";
-  if (r === "prestataire") return "prestataire";
-  if (r === "grossiste") return "grossiste";
-  return "vendeur";
+  return normalizeTypeCompte(raw || "detail");
 }
 
 function lireConfigPubliqueLocale(): Record<string, any> {
@@ -52,75 +53,102 @@ function lireConfigPubliqueLocale(): Record<string, any> {
   }
 }
 
-function pousserJournalActiviteAuth(message: string, role: string) {
+function readDesignPerso(): any {
   try {
-    if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_journal_activite");
-    const parsed = raw ? JSON.parse(raw) : [];
-    const prev = Array.isArray(parsed) ? parsed : [];
-    const last = prev[0];
-    if (
-      !last ||
-      last.message !== message ||
-      Date.now() - Number(last.ts || 0) >= 4000
-    ) {
-      const entry = {
-        id: "act_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-        ts: Date.now(),
-        date: new Date().toLocaleString("fr-FR", {
-          day: "2-digit",
-          month: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        role: (role || "vendeur").toLowerCase(),
-        type: "auth",
-        message,
-      };
-      localStorage.setItem(
-        "wenze_journal_activite",
-        JSON.stringify([entry, ...prev].slice(0, 60))
-      );
-      window.dispatchEvent(new Event("wenze-update"));
-    }
-  } catch {}
+    if (typeof window === "undefined") return {};
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "16px",
+    };
+  } catch {
+    return {};
+  }
 }
 
-function tracerAuthJournal(
+function pousserNotificationAuth(
   action:
     | "AUTH_OTP_ENVOYE"
     | "AUTH_CONNEXION_OK"
     | "AUTH_INSCRIPTION_OK"
     | "AUTH_ECHEC",
-  role: string,
+  roleOrType: string,
   waDigits: string,
   detail?: string
 ) {
   try {
     if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_journal");
-    const list = raw ? JSON.parse(raw) : [];
-    const arr = Array.isArray(list) ? list : [];
-    arr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action,
-      role,
-      acteurWhatsapp: waDigits,
-      detail: detail || "",
-      createdAt: new Date().toISOString(),
-    });
-    localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
-  } catch {}
+    const owner = cle9(waDigits);
+    const msg =
+      action === "AUTH_OTP_ENVOYE"
+        ? `Code OTP envoyé (${roleOrType}${owner ? ` • +243${owner}` : ""})`
+        : action === "AUTH_CONNEXION_OK"
+        ? `Connexion réussie (${roleOrType}${owner ? ` • +243${owner}` : ""})`
+        : action === "AUTH_INSCRIPTION_OK"
+        ? `Inscription réussie (${roleOrType}${owner ? ` • +243${owner}` : ""})`
+        : `Échec authentification (${roleOrType}${detail ? ` • ${detail}` : ""})`;
 
-  const msg =
-    action === "AUTH_OTP_ENVOYE"
-      ? `Code OTP envoyé (${role}${waDigits ? ` • ${waDigits}` : ""})`
-      : action === "AUTH_CONNEXION_OK"
-      ? `Connexion réussie (${role}${waDigits ? ` • ${waDigits}` : ""})`
-      : action === "AUTH_INSCRIPTION_OK"
-      ? `Inscription réussie (${role}${waDigits ? ` • ${waDigits}` : ""})`
-      : `Échec authentification (${role}${detail ? ` • ${detail}` : ""})`;
-  pousserJournalActiviteAuth(msg, role);
+    if (owner) {
+      const key = `wenze_notifications_perso_${owner}`;
+      const raw = localStorage.getItem(key);
+      const parsed = raw ? JSON.parse(raw) : [];
+      const prev = Array.isArray(parsed) ? parsed : [];
+      const last = prev[0];
+      if (
+        !last ||
+        last.message !== msg ||
+        Date.now() - Number(last.ts || 0) >= 4000
+      ) {
+        const entry = {
+          id: `notif_auth_${Date.now()}_${Math.random()
+            .toString(36)
+            .slice(2, 7)}`,
+          ownerKey: owner,
+          ts: Date.now(),
+          date: new Date().toLocaleString("fr-FR", {
+            day: "2-digit",
+            month: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          titre: "Sécurité WENZE WENZE",
+          role: roleOrType,
+          type: "auth",
+          message: msg,
+          lu: false,
+        };
+        localStorage.setItem(key, JSON.stringify([entry, ...prev].slice(0, 60)));
+
+        if (supabase?.from) {
+          void supabase
+            .from("notifications_perso")
+            .insert({
+              owner_key: owner,
+              titre: "Sécurité WENZE WENZE",
+              message: msg,
+              lu: false,
+            })
+            .then(() => {});
+        }
+      }
+    }
+
+    notifierFluxDG("compte", msg, {
+      whatsapp: owner,
+      role: roleOrType,
+      detail: detail || "",
+    });
+    window.dispatchEvent(new Event("wenze-notifications-update"));
+    window.dispatchEvent(new Event("wenze-update"));
+  } catch {}
 }
 
 export default function AuthPage() {
@@ -139,40 +167,50 @@ export default function AuthPage() {
   const [infoMsg, setInfoMsg] = useState("");
   const [showDgPin, setShowDgPin] = useState(false);
   const [dgPinInput, setDgPinInput] = useState("");
-  const [userRole, setUserRole] = useState<RoleUtilisateur | null>(null);
-  const [tauxActif, setTauxActif] = useState<number>(Number(TAUX_CDF) || 2300);
+  const [userRole, setUserRole] = useState<RoleOuTypeAuth | null>(null);
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || 2300)
+  );
   const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
   const [latenceMs, setLatenceMs] = useState<number | null>(null);
 
   const synchroniserConfig = useCallback(async () => {
     const locale = lireConfigPubliqueLocale();
     setCfgPublique(locale);
-    if (Number(locale?.taux_cdf) > 0) {
-      setTauxActif(Number(locale.taux_cdf));
-    }
+    setDesign(readDesignPerso());
+    setTauxActif(Number(getTauxCDFActif() || 2300));
 
-    if (!supabase) return;
-    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
     try {
-      const { data } = await supabase
-        .from("config_publique")
-        .select("*")
-        .eq("id", 1)
-        .maybeSingle();
-      const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
-      setLatenceMs(Math.max(1, Math.round(t1 - t0)));
-      if (data) {
-        const merged = { ...locale, ...data };
-        setCfgPublique(merged);
-        if (Number(data.taux_cdf) > 0) {
-          setTauxActif(Number(data.taux_cdf));
+      await hydraterDepuisSupabase();
+      if (supabase) await chargerConfigTarifsDepuisSupabase(supabase);
+    } catch {}
+
+    const t0 =
+      typeof performance !== "undefined" ? performance.now() : Date.now();
+    try {
+      if (supabase?.from) {
+        const { data } = await supabase
+          .from("config_publique")
+          .select("*")
+          .eq("id", 1)
+          .maybeSingle();
+        const t1 =
+          typeof performance !== "undefined" ? performance.now() : Date.now();
+        setLatenceMs(Math.max(1, Math.round(t1 - t0)));
+        if (data) {
+          const merged = { ...locale, ...data };
+          setCfgPublique(merged);
+          if (Number(data.taux_cdf) > 0) {
+            setTauxActif(Number(data.taux_cdf));
+          }
+          try {
+            localStorage.setItem(
+              "wenze_config_publique",
+              JSON.stringify(merged)
+            );
+          } catch {}
         }
-        try {
-          localStorage.setItem(
-            "wenze_config_publique",
-            JSON.stringify(merged)
-          );
-        } catch {}
       }
     } catch {}
   }, []);
@@ -191,17 +229,20 @@ export default function AuthPage() {
     const onSync = () => {
       const locale = lireConfigPubliqueLocale();
       setCfgPublique(locale);
-      if (Number(locale?.taux_cdf) > 0) {
-        setTauxActif(Number(locale.taux_cdf));
-      }
+      setDesign(readDesignPerso());
+      setTauxActif(Number(getTauxCDFActif() || 2300));
     };
     window.addEventListener("storage", onSync);
     window.addEventListener("wenze-update", onSync);
+    window.addEventListener("wenze-design-update", onSync);
+    window.addEventListener("wenze-tarifs-update", onSync);
 
     return () => {
       if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
       window.removeEventListener("storage", onSync);
       window.removeEventListener("wenze-update", onSync);
+      window.removeEventListener("wenze-design-update", onSync);
+      window.removeEventListener("wenze-tarifs-update", onSync);
     };
   }, [router, synchroniserConfig]);
 
@@ -216,7 +257,7 @@ export default function AuthPage() {
   const syncWenzeUser = async (
     supaUserId: string,
     userEmail: string,
-    roleFromProfile?: string,
+    roleOrTypeFromProfile?: string,
     waFromProfile?: string
   ) => {
     try {
@@ -228,11 +269,13 @@ export default function AuthPage() {
       const existing = existingRaw ? JSON.parse(existingRaw) : null;
 
       let profile: any = null;
-      if (supabase) {
+      if (supabase?.from) {
         try {
           const { data } = await supabase
             .from("profiles")
-            .select("id, whatsapp, phone_e164, email, role, user_type, created_at")
+            .select(
+              "id, whatsapp, phone_e164, email, role, user_type, type_compte, created_at"
+            )
             .eq("id", supaUserId)
             .maybeSingle();
           profile = data;
@@ -248,14 +291,23 @@ export default function AuthPage() {
           existing?.whatsapp ||
           ""
       );
-      const role = normaliserRole(
-        roleFromProfile ||
+
+      const typeCompteStandard: TypeCompteWenze = normalizeTypeCompte(
+        roleOrTypeFromProfile ||
+          profile?.type_compte ||
           profile?.user_type ||
           profile?.role ||
+          existing?.typeCompte ||
           existing?.role ||
-          "vendeur"
+          "detail"
       );
-      const roleStandard = role === "dg" ? "vendeur" : role;
+
+      const roleCompat =
+        typeCompteStandard === "acheteur"
+          ? "client"
+          : typeCompteStandard === "detail"
+          ? "vendeur"
+          : typeCompteStandard;
 
       const wenzeUser = {
         id: supaUserId,
@@ -264,8 +316,9 @@ export default function AuthPage() {
         telephone: wa,
         phone_e164: wa ? `+243${wa}` : existing?.phone_e164 || "",
         email: userEmail || profile?.email || existing?.email || "",
-        role: roleStandard,
-        user_type: roleStandard,
+        typeCompte: typeCompteStandard,
+        role: roleCompat,
+        user_type: roleCompat,
         createdAt: profile?.created_at || existing?.createdAt || now,
         updatedAt: now,
         isCache: false,
@@ -323,7 +376,8 @@ export default function AuthPage() {
     }
 
     setLoading(true);
-    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const t0 =
+      typeof performance !== "undefined" ? performance.now() : Date.now();
 
     try {
       const res = await fetch("/api/send-otp", {
@@ -337,7 +391,8 @@ export default function AuthPage() {
       });
       const payload = await res.json().catch(() => ({}));
 
-      const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+      const t1 =
+        typeof performance !== "undefined" ? performance.now() : Date.now();
       setLatenceMs(Math.max(1, Math.round(t1 - t0)));
 
       if (!res.ok || payload?.ok === false) {
@@ -348,14 +403,14 @@ export default function AuthPage() {
       setEtapeOtp("VERIFICATION");
       setCooldown(60);
       setInfoMsg("Code à 6 chiffres envoyé par Gmail (valide 5 minutes).");
-      tracerAuthJournal(
+      pousserNotificationAuth(
         "AUTH_OTP_ENVOYE",
         isLogin ? "connexion" : "inscription",
         waDigits,
         payload?.maskedEmail || emailPropre
       );
     } catch (e: any) {
-      tracerAuthJournal(
+      pousserNotificationAuth(
         "AUTH_ECHEC",
         isLogin ? "connexion" : "inscription",
         waDigits,
@@ -381,7 +436,8 @@ export default function AuthPage() {
     }
 
     setLoading(true);
-    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
+    const t0 =
+      typeof performance !== "undefined" ? performance.now() : Date.now();
 
     try {
       const res = await fetch("/api/verify-otp", {
@@ -395,7 +451,8 @@ export default function AuthPage() {
       });
       const payload = await res.json().catch(() => ({}));
 
-      const t1 = typeof performance !== "undefined" ? performance.now() : Date.now();
+      const t1 =
+        typeof performance !== "undefined" ? performance.now() : Date.now();
       setLatenceMs(Math.max(1, Math.round(t1 - t0)));
 
       if (!res.ok || payload?.ok === false) {
@@ -411,12 +468,14 @@ export default function AuthPage() {
         } catch {}
       }
 
-      const role = normaliserRole(
-        payload?.role || (isLogin ? "client" : "vendeur")
+      const roleNorm = normaliserRoleOuType(
+        payload?.role ||
+          payload?.typeCompte ||
+          (isLogin ? "acheteur" : "detail")
       );
-      setUserRole(role);
+      setUserRole(roleNorm);
 
-      if (role === "dg") {
+      if (roleNorm === "dg") {
         if (!showDgPin) {
           setShowDgPin(true);
           setLoading(false);
@@ -427,7 +486,7 @@ export default function AuthPage() {
             ? Boolean(verifierPinDG(dgPinInput.trim()))
             : false;
         if (!pinOk) {
-          tracerAuthJournal("AUTH_ECHEC", "dg", waDigits, "PIN DG invalide");
+          pousserNotificationAuth("AUTH_ECHEC", "dg", waDigits, "PIN DG invalide");
           setErreur("Code PIN Bureau DG invalide.");
           setLoading(false);
           return;
@@ -444,7 +503,7 @@ export default function AuthPage() {
             })
           );
         } catch {}
-        tracerAuthJournal("AUTH_CONNEXION_OK", "dg", waDigits);
+        pousserNotificationAuth("AUTH_CONNEXION_OK", "dg", waDigits);
         router.push("/dg-prive");
         return;
       }
@@ -456,13 +515,13 @@ export default function AuthPage() {
       const wenzeUser = await syncWenzeUser(
         supaUserId,
         resolvedEmail,
-        role,
+        roleNorm,
         waDigits
       );
 
-      tracerAuthJournal(
+      pousserNotificationAuth(
         payload?.isNewUser ? "AUTH_INSCRIPTION_OK" : "AUTH_CONNEXION_OK",
-        role,
+        roleNorm,
         cle9(wenzeUser?.ownerWhatsapp || waDigits)
       );
 
@@ -494,7 +553,7 @@ export default function AuthPage() {
         router.push("/");
       }, 800);
     } catch (e: any) {
-      tracerAuthJournal(
+      pousserNotificationAuth(
         "AUTH_ECHEC",
         isLogin ? "connexion" : "inscription",
         waDigits,
@@ -506,31 +565,39 @@ export default function AuthPage() {
     }
   };
 
-  const minCdfLabel =
-    Number(tauxActif) > 0 && Number(tauxActif) !== Number(TAUX_CDF)
-      ? `${(Math.round(Number(tauxActif) / 100) * 100).toLocaleString("fr-FR")} FC`
-      : toCDFString(1);
+  const bgCouleur = design.couleurFond || "#FFFBF0";
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "16px";
 
   return (
-    <div className="min-h-screen bg-gradient-to-br from-[#FFFBF0] to-white flex items-center justify-center p-4">
-      <div className="w-full max-w-md bg-white rounded-2xl shadow-xl border border-gray-200 p-6">
+    <div
+      style={{ background: bgCouleur }}
+      className="min-h-screen flex items-center justify-center p-4"
+    >
+      <div
+        style={{ borderRadius: rayonCarte }}
+        className="w-full max-w-md bg-white shadow-xl border border-gray-200 p-6"
+      >
         <div className="text-center mb-6">
           <h1 className="text-2xl font-black">
             {cfgPublique?.title || "WENZE WENZE"}
             <span className="text-[#FF6B00]">.</span>
           </h1>
           <p className="text-xs text-gray-500 mt-1">
-            RDC • 0 % commission • Taux {tauxActif.toLocaleString("fr-FR")} CDF/$
-            • Max {PLAFOND_ACTIVES} annonces actives
+            Kinshasa &amp; 26 provinces RDC • 0 % commission • Taux {tauxActif}{" "}
+            CDF/$ • Max {PLAFOND_ACTIVES} annonces actives
             {latenceMs !== null ? ` • ${latenceMs} ms` : ""}
           </p>
-          <div className="mt-2 text-[11px] bg-[#FFFBF0] border p-2.5 rounded-xl text-gray-700">
+          <div
+            style={{ background: bgCouleur }}
+            className="mt-2 text-[11px] border p-2.5 rounded-xl text-gray-700"
+          >
             Freemium :{" "}
             <b>
               {MAX_FREE_IMAGES} images max / {FREE_DAYS} jours
             </b>{" "}
             puis masquage (<b>is_visible = false</b>) • Tarif minimum{" "}
-            <b>{usd(1)}</b> ({minCdfLabel})
+            <b>{usd(1)}</b> ({toCDFString(1)})
           </div>
         </div>
 
@@ -618,12 +685,13 @@ export default function AuthPage() {
               type="button"
               onClick={() => void handleSendOtp()}
               disabled={loading || cooldown > 0}
-              className="w-full bg-black text-white rounded-xl py-3 text-sm font-bold disabled:opacity-50"
+              style={{ background: couleurBtn }}
+              className="w-full text-white rounded-xl py-3 text-sm font-bold disabled:opacity-50"
             >
               {loading
                 ? "Envoi du code..."
                 : cooldown > 0
-                ? `Patiente ${cooldown}s`
+                ? `Patientez ${cooldown}s`
                 : isLogin
                 ? "Recevoir mon code par Gmail"
                 : "Créer mon compte & recevoir le code"}
@@ -632,7 +700,9 @@ export default function AuthPage() {
         ) : (
           <div className="space-y-3">
             <div className="bg-gray-50 border rounded-xl p-3 text-center">
-              <p className="text-xs text-gray-600">Code à 6 chiffres envoyé sur :</p>
+              <p className="text-xs text-gray-600">
+                Code à 6 chiffres envoyé sur :
+              </p>
               <p className="text-sm font-black text-black mt-0.5">
                 {maskedEmail || email}
               </p>
@@ -695,7 +765,8 @@ export default function AuthPage() {
               type="button"
               onClick={() => void handleVerifyOtp()}
               disabled={loading}
-              className="w-full bg-black text-white rounded-xl py-3 text-sm font-bold disabled:opacity-50"
+              style={{ background: couleurBtn }}
+              className="w-full text-white rounded-xl py-3 text-sm font-bold disabled:opacity-50"
             >
               {loading
                 ? "Vérification..."
@@ -726,22 +797,30 @@ export default function AuthPage() {
 
         {userRole ? (
           <p className="text-[11px] text-center text-gray-600 mt-3">
-            Rôle : <b>{userRole}</b> • 0 % commission
+            Compte : <b>{userRole}</b> • 0 % commission
           </p>
         ) : null}
 
-        <div className="mt-4 text-center">
+        <div className="mt-4 text-center space-y-1">
           <Link
             href="/profil/identifiants"
-            className="text-[11px] font-bold underline text-gray-700"
+            className="block text-[11px] font-bold underline text-gray-700"
           >
             Numéro WhatsApp perdu ou lier un Gmail
+          </Link>
+          <Link
+            href="/inscription"
+            className="block text-[11px] font-bold underline text-[#6C3CE0]"
+          >
+            Inscription complète (Acheteur, Vente en détail, Grossiste,
+            Prestataire)
           </Link>
         </div>
 
         <div className="mt-4 text-[10px] text-gray-400 text-center leading-relaxed">
           Wenze Wenze • 0 % commission • Max {PLAFOND_ACTIVES} annonces actives
-          • Invitations réservées aux clients, boutiques et prestataires.
+          • Comptes : Acheteur, Vente en détail, Grossiste et autres,
+          Prestataire de service.
         </div>
       </div>
     </div>
