@@ -6,18 +6,26 @@ import { useMemo, useState, useEffect, useCallback } from "react";
 import {
   getCategorieById,
   normalizeCategorie,
+  normalizeTypeCompte,
   CATEGORIES_WENZE,
+  type TypeCompteWenze,
 } from "@/lib/categories";
 import { lireSession, cle9 } from "@/lib/connexion";
 import {
-  TAUX_CDF,
   FREEMIUM,
   MAX_ANNONCES_ACTIVES,
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
   toCDFString,
   usd,
   isCompteCache,
   checkFreemiumWenze,
 } from "@/lib/paiement";
+import {
+  supabase,
+  notifierFluxDG,
+  hydraterDepuisSupabase,
+} from "@/lib/supabase";
 
 export const dynamic = "force-dynamic";
 
@@ -59,64 +67,119 @@ function lireConfigPublique(): Record<string, any> {
   }
 }
 
+function readDesignPerso(): any {
+  try {
+    if (typeof window === "undefined") return {};
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "16px",
+    };
+  } catch {
+    return {};
+  }
+}
+
+function getOwnerKeyFromUser(userObj: any): string {
+  if (!userObj) return "";
+  const wa = String(
+    userObj.ownerWhatsapp ||
+      userObj.whatsapp ||
+      userObj.phone_e164 ||
+      userObj.telephone ||
+      ""
+  )
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+/, "");
+  const id = String(userObj.id || userObj.uid || userObj.email || "")
+    .trim()
+    .toLowerCase();
+  return wa || id || "";
+}
+
 function formatZoneAnnonce(a: any): string {
   const parts = [
     a?.commune || "",
     a?.quartier ? `Q/ ${a.quartier}` : "",
     a?.province && a.province !== a.commune ? a.province : "",
   ].filter(Boolean);
-  return parts.length > 0 ? parts.join(" • ") : "RDC";
+  return parts.length > 0
+    ? parts.join(" • ")
+    : "Kinshasa & 26 provinces";
 }
 
-function tracerAnnonceClicCategorie(
-  roleActuel: string,
-  acteurWa: string,
+function pousserNotificationClicCategorie(
+  userObj: any,
+  typeCompte: TypeCompteWenze,
   titreAnnonce: string,
   catTitre: string
 ) {
   try {
     if (typeof window === "undefined") return;
-    const jrnRaw = localStorage.getItem("wenze_journal");
-    const jrnParsed = jrnRaw ? JSON.parse(jrnRaw) : [];
-    const jrnArr = Array.isArray(jrnParsed) ? jrnParsed : [];
-    jrnArr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action: "ANNONCE_CATEGORIE_OUVERTE",
-      acteurWhatsapp: acteurWa,
-      detail: `${catTitre} • ${titreAnnonce}`,
-      createdAt: new Date().toISOString(),
-    });
-    localStorage.setItem("wenze_journal", JSON.stringify(jrnArr.slice(-500)));
-
-    const actRaw = localStorage.getItem("wenze_journal_activite");
-    const actParsed = actRaw ? JSON.parse(actRaw) : [];
-    const prevAct = Array.isArray(actParsed) ? actParsed : [];
+    const acteurWa = cle9(
+      userObj?.ownerWhatsapp || userObj?.whatsapp || userObj?.telephone || ""
+    );
+    const owner = getOwnerKeyFromUser(userObj);
     const msg = `Annonce ouverte (${catTitre}) : "${titreAnnonce}"`;
-    const last = prevAct[0];
-    if (
-      !last ||
-      last.message !== msg ||
-      Date.now() - Number(last.ts || 0) >= 4000
-    ) {
-      const entry = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        ts: Date.now(),
-        date: new Date().toLocaleString("fr-FR", {
-          day: "2-digit",
-          month: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        role: roleActuel || "client",
-        type: "categorie",
-        message: msg,
-      };
-      localStorage.setItem(
-        "wenze_journal_activite",
-        JSON.stringify([entry, ...prevAct].slice(0, 60))
-      );
-      window.dispatchEvent(new Event("wenze-update"));
+
+    if (owner) {
+      const key = `wenze_notifications_perso_${owner}`;
+      const raw = localStorage.getItem(key);
+      const parsed = raw ? JSON.parse(raw) : [];
+      const prev = Array.isArray(parsed) ? parsed : [];
+      const last = prev[0];
+      if (
+        !last ||
+        last.message !== msg ||
+        Date.now() - Number(last.ts || 0) >= 4000
+      ) {
+        const entry = {
+          id: `notif_catslug_${Date.now()}_${Math.random()
+            .toString(36)
+            .slice(2, 7)}`,
+          ownerKey: owner,
+          ts: Date.now(),
+          date: new Date().toLocaleString("fr-FR", {
+            day: "2-digit",
+            month: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          titre: "Catalogue WENZE",
+          role: typeCompte,
+          type: "categorie",
+          message: msg,
+          lu: false,
+        };
+        localStorage.setItem(key, JSON.stringify([entry, ...prev].slice(0, 60)));
+
+        if (supabase?.from) {
+          void supabase
+            .from("notifications_perso")
+            .insert({
+              owner_key: owner,
+              titre: "Catalogue WENZE",
+              message: msg,
+              lu: false,
+            })
+            .then(() => {});
+        }
+      }
     }
+
+    notifierFluxDG("publication", msg, {
+      whatsapp: acteurWa,
+      typeCompte,
+    });
+    window.dispatchEvent(new Event("wenze-notifications-update"));
   } catch {}
 }
 
@@ -138,6 +201,10 @@ export default function CategorieSlugPage() {
   const [search, setSearch] = useState("");
   const [user, setUser] = useState<any>(null);
   const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || 2300)
+  );
 
   const chargerAnnoncesCategorie = useCallback(() => {
     try {
@@ -152,8 +219,25 @@ export default function CategorieSlugPage() {
           currentUser = null;
         }
       }
-      setUser(currentUser);
+
+      const typeCompteUser: TypeCompteWenze = normalizeTypeCompte(
+        currentUser?.typeCompte ||
+          currentUser?.type_compte ||
+          currentUser?.role ||
+          (currentUser?.estGrossiste
+            ? "grossiste"
+            : currentUser?.estPrestataire
+            ? "prestataire"
+            : currentUser?.estVendeur
+            ? "detail"
+            : "acheteur")
+      );
+      setUser(
+        currentUser ? { ...currentUser, typeCompte: typeCompteUser } : null
+      );
       setCfgPublique(lireConfigPublique());
+      setDesign(readDesignPerso());
+      setTauxActif(Number(getTauxCDFActif() || 2300));
 
       const rawList = localStorage.getItem("wenze_annonces_list") || "[]";
       const parsedList = JSON.parse(rawList);
@@ -164,7 +248,9 @@ export default function CategorieSlugPage() {
       const allUsers = Array.isArray(allUsersParsed) ? allUsersParsed : [];
       const userMap = new Map<string, any>();
       for (const u of allUsers) {
-        const wa = cle9(u?.ownerWhatsapp || u?.whatsapp || u?.telephone || "");
+        const wa = cle9(
+          u?.ownerWhatsapp || u?.whatsapp || u?.telephone || ""
+        );
         if (wa) userMap.set(wa, u);
       }
 
@@ -194,7 +280,9 @@ export default function CategorieSlugPage() {
           return true;
         })
         .filter((a: any) => {
-          const wa = cle9(a?.ownerWhatsapp || a?.whatsapp || a?.userId || "");
+          const wa = cle9(
+            a?.ownerWhatsapp || a?.whatsapp || a?.userId || ""
+          );
           const u = userMap.get(wa) || {
             ownerWhatsapp: wa,
             whatsapp: wa,
@@ -209,7 +297,9 @@ export default function CategorieSlugPage() {
           return true;
         })
         .map((a: any) => {
-          const wa = cle9(a?.ownerWhatsapp || a?.whatsapp || a?.userId || "");
+          const wa = cle9(
+            a?.ownerWhatsapp || a?.whatsapp || a?.userId || ""
+          );
           const u = userMap.get(wa) || {
             ownerWhatsapp: wa,
             createdAt: a?.createdAt,
@@ -273,26 +363,46 @@ export default function CategorieSlugPage() {
 
   useEffect(() => {
     chargerAnnoncesCategorie();
+
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) await chargerConfigTarifsDepuisSupabase(supabase);
+        chargerAnnoncesCategorie();
+      } catch {}
+    })();
+
     if (typeof window === "undefined") return;
     const onSync = () => chargerAnnoncesCategorie();
     window.addEventListener("storage", onSync);
     window.addEventListener("wenze-update", onSync);
+    window.addEventListener("wenze-design-update", onSync);
+    window.addEventListener("wenze-tarifs-update", onSync);
     window.addEventListener("wenze_annonces_updated", onSync);
     window.addEventListener("wenze_abonnements_updated", onSync);
     return () => {
       window.removeEventListener("storage", onSync);
       window.removeEventListener("wenze-update", onSync);
+      window.removeEventListener("wenze-design-update", onSync);
+      window.removeEventListener("wenze-tarifs-update", onSync);
       window.removeEventListener("wenze_annonces_updated", onSync);
       window.removeEventListener("wenze_abonnements_updated", onSync);
     };
   }, [chargerAnnoncesCategorie]);
 
-  const monRole = String(user?.role || "client").toLowerCase();
+  const monTypeCompte: TypeCompteWenze = normalizeTypeCompte(
+    user?.typeCompte || user?.type_compte || user?.role || "acheteur"
+  );
+  const monRole = String(user?.role || "").toLowerCase();
   const jeSuisDG =
     user?.roleAdmin === "dg" ||
     monRole === "dg" ||
     Boolean(user?.dgSessionActive);
-  const waActuel = cle9(user?.ownerWhatsapp || user?.whatsapp || "");
+  const peutPublier =
+    monTypeCompte === "detail" ||
+    monTypeCompte === "grossiste" ||
+    monTypeCompte === "prestataire" ||
+    jeSuisDG;
 
   const filteredSearch = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -316,12 +426,19 @@ export default function CategorieSlugPage() {
     });
   }, [annonces, search]);
 
+  const bgCouleur = design.couleurFond || "#FFFBF0";
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "16px";
+
   return (
-    <div className="min-h-screen bg-[#FFFBF0] pb-24 max-w-[430px] mx-auto">
+    <div
+      style={{ background: bgCouleur }}
+      className="min-h-screen pb-24 max-w-[430px] mx-auto"
+    >
       <header className="sticky top-0 z-20 bg-white/95 backdrop-blur border-b p-4">
         <div className="flex items-center gap-2.5">
           <Link
-            href="/categorie"
+            href="/categories"
             className="w-9 h-9 rounded-full bg-gray-100 flex items-center justify-center font-black shrink-0"
           >
             ←
@@ -334,11 +451,14 @@ export default function CategorieSlugPage() {
               {cfgPublique?.titreCategorieSlug || cat?.titre || slug}
             </h1>
             <p className="text-[10px] text-gray-500 truncate">
-              {annonces.length}/{PLAFOND_ACTIVES} actives • RDC • 0 %
-              commission • Taux {TAUX_CDF} CDF/$
+              {annonces.length}/{PLAFOND_ACTIVES} actives • Kinshasa &amp; 26
+              provinces • 0 % commission • Taux {tauxActif} CDF/$
             </p>
           </div>
-          <span className="text-[10px] bg-black text-white px-2.5 py-1 rounded-full font-black shrink-0">
+          <span
+            style={{ background: couleurBtn }}
+            className="text-[10px] text-white px-2.5 py-1 rounded-full font-black shrink-0"
+          >
             {filteredSearch.length}
           </span>
         </div>
@@ -350,12 +470,15 @@ export default function CategorieSlugPage() {
             placeholder={`Rechercher dans ${cat?.titre || slug} (RDC)...`}
             className="flex-1 border rounded-xl px-4 py-2 text-sm bg-gray-50 focus:ring-2 focus:ring-black outline-none"
           />
-          <Link
-            href="/publier"
-            className="bg-black text-white px-4 py-2 rounded-xl text-xs font-black flex items-center shrink-0"
-          >
-            + Publier
-          </Link>
+          {peutPublier ? (
+            <Link
+              href="/publier"
+              style={{ background: couleurBtn }}
+              className="text-white px-4 py-2 rounded-xl text-xs font-black flex items-center shrink-0"
+            >
+              + Publier
+            </Link>
+          ) : null}
         </div>
 
         <div className="mt-2.5 text-[10px] text-white bg-black p-2.5 rounded-xl leading-relaxed">
@@ -388,7 +511,7 @@ export default function CategorieSlugPage() {
         {filteredSearch.map((a: any) => {
           const estGros = a?.typeAnnonce === "gros";
           const peutVoirGros =
-            estGros && (monRole === "grossiste" || jeSuisDG);
+            estGros && (monTypeCompte === "grossiste" || jeSuisDG);
           const montantUSD = peutVoirGros
             ? Number(
                 a?.prixGrosUSD ?? a?.prixGros ?? a?.prixUSD ?? a?.prix ?? 0
@@ -405,14 +528,15 @@ export default function CategorieSlugPage() {
               key={a.id || a.annonceId}
               href={`/produit/${encodeURIComponent(a.id || a.annonceId)}`}
               onClick={() =>
-                tracerAnnonceClicCategorie(
-                  monRole,
-                  waActuel,
+                pousserNotificationClicCategorie(
+                  user,
+                  monTypeCompte,
                   titreAffiche,
                   cat?.titre || slug
                 )
               }
-              className="bg-white rounded-2xl border overflow-hidden hover:shadow-md transition flex flex-col"
+              style={{ borderRadius: rayonCarte }}
+              className="bg-white border overflow-hidden hover:shadow-md transition flex flex-col"
             >
               <div className="aspect-square bg-gray-100 relative">
                 {a._safeImages?.[0] ? (
@@ -463,7 +587,10 @@ export default function CategorieSlugPage() {
       </div>
 
       {filteredSearch.length === 0 ? (
-        <div className="text-center py-10 p-4 bg-white mx-3 mt-3 rounded-2xl border border-dashed">
+        <div
+          style={{ borderRadius: rayonCarte }}
+          className="text-center py-10 p-4 bg-white mx-3 mt-3 border border-dashed"
+        >
           <div className="text-4xl mb-2">📭</div>
           <div className="text-sm font-black">
             Aucune annonce visible dans {cat?.titre || slug}
@@ -472,12 +599,15 @@ export default function CategorieSlugPage() {
             0 % commission • Freemium {MAX_FREE_IMAGES} images / {FREE_DAYS}{" "}
             jours puis is_visible = false • Max {PLAFOND_ACTIVES} actives.
           </div>
-          <Link
-            href="/publier"
-            className="inline-block mt-4 bg-black text-white px-6 py-2.5 rounded-xl text-xs font-black"
-          >
-            Publier une annonce
-          </Link>
+          {peutPublier ? (
+            <Link
+              href="/publier"
+              style={{ background: couleurBtn }}
+              className="inline-block mt-4 text-white px-6 py-2.5 rounded-xl text-xs font-black"
+            >
+              Publier une annonce
+            </Link>
+          ) : null}
         </div>
       ) : null}
     </div>
