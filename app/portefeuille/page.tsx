@@ -4,16 +4,23 @@ import { useEffect, useState, useMemo } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { lireSession, cle9 } from "@/lib/connexion";
+import { normalizeTypeCompte, type TypeCompteWenze } from "@/lib/categories";
 import {
-  TAUX_CDF,
   FREEMIUM,
   MAX_ANNONCES_ACTIVES,
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
   toCDFString,
   toCDF,
   usd,
   verifierAbonnement,
   PALIERS,
 } from "@/lib/paiement";
+import {
+  supabase,
+  notifierFluxDG,
+  hydraterDepuisSupabase,
+} from "@/lib/supabase";
 
 export const dynamic = "force-dynamic";
 
@@ -47,24 +54,106 @@ function lireConfigPublique(): Record<string, any> {
   }
 }
 
-function tracerPortefeuilleJournal(
-  action: "PORTEFEUILLE_OUVERT",
-  acteurWa: string,
+function readDesignPerso(): any {
+  try {
+    if (typeof window === "undefined") return {};
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "20px",
+    };
+  } catch {
+    return {};
+  }
+}
+
+function getOwnerKeyFromUser(userObj: any): string {
+  if (!userObj) return "";
+  const wa = String(
+    userObj.ownerWhatsapp ||
+      userObj.whatsapp ||
+      userObj.phone_e164 ||
+      userObj.telephone ||
+      ""
+  )
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+/, "");
+  const id = String(userObj.id || userObj.uid || userObj.email || "")
+    .trim()
+    .toLowerCase();
+  return wa || id || "";
+}
+
+function pousserNotificationPortefeuille(
+  userObj: any,
+  typeCompte: TypeCompteWenze,
   detail?: string
 ) {
   try {
     if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_journal");
-    const list = raw ? JSON.parse(raw) : [];
-    const arr = Array.isArray(list) ? list : [];
-    arr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action,
-      acteurWhatsapp: acteurWa,
-      detail: detail || "",
-      createdAt: new Date().toISOString(),
+    const acteurWa = cle9(
+      userObj?.ownerWhatsapp || userObj?.whatsapp || userObj?.telephone || ""
+    );
+    const owner = getOwnerKeyFromUser(userObj);
+    const msg = `Consultation du portefeuille${detail ? ` (${detail})` : ""}`;
+
+    if (owner) {
+      const key = `wenze_notifications_perso_${owner}`;
+      const raw = localStorage.getItem(key);
+      const prev = raw ? JSON.parse(raw) : [];
+      const arr = Array.isArray(prev) ? prev : [];
+      const last = arr[0];
+      if (
+        !last ||
+        last.message !== msg ||
+        Date.now() - Number(last.ts || 0) >= 4000
+      ) {
+        const entry = {
+          id: `notif_wallet_${Date.now()}_${Math.random()
+            .toString(36)
+            .slice(2, 7)}`,
+          ownerKey: owner,
+          ts: Date.now(),
+          date: new Date().toLocaleString("fr-FR", {
+            day: "2-digit",
+            month: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          titre: "Portefeuille WENZE",
+          role: typeCompte,
+          type: "compte",
+          message: msg,
+          lu: false,
+        };
+        localStorage.setItem(key, JSON.stringify([entry, ...arr].slice(0, 60)));
+
+        if (supabase?.from) {
+          void supabase
+            .from("notifications_perso")
+            .insert({
+              owner_key: owner,
+              titre: "Portefeuille WENZE",
+              message: msg,
+              lu: false,
+            })
+            .then(() => {});
+        }
+      }
+    }
+
+    notifierFluxDG("boutique", msg, {
+      whatsapp: acteurWa,
+      typeCompte,
     });
-    localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
   } catch {}
 }
 
@@ -75,6 +164,21 @@ export default function PortefeuillePage() {
   const [loading, setLoading] = useState(true);
   const [abInfo, setAbInfo] = useState<any>(null);
   const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || 2300)
+  );
+
+  useEffect(() => {
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) await chargerConfigTarifsDepuisSupabase(supabase);
+        setTauxActif(Number(getTauxCDFActif() || 2300));
+        setDesign(readDesignPerso());
+      } catch {}
+    })();
+  }, []);
 
   useEffect(() => {
     try {
@@ -88,9 +192,25 @@ export default function PortefeuillePage() {
         return;
       }
 
-      setUser(u);
+      const typeCompte: TypeCompteWenze = normalizeTypeCompte(
+        u.typeCompte ||
+          u.type_compte ||
+          u.role ||
+          (u.estGrossiste
+            ? "grossiste"
+            : u.estPrestataire
+            ? "prestataire"
+            : u.estVendeur
+            ? "detail"
+            : "acheteur")
+      );
+      const userNorm = { ...u, typeCompte };
+
+      setUser(userNorm);
       const cfg = lireConfigPublique();
       setCfgPublique(cfg);
+      setDesign(readDesignPerso());
+      setTauxActif(Number(getTauxCDFActif() || 2300));
 
       try {
         const ab = verifierAbonnement();
@@ -98,7 +218,7 @@ export default function PortefeuillePage() {
       } catch {}
 
       const wa = cle9(u.ownerWhatsapp || u.whatsapp || u.telephone || "");
-      tracerPortefeuilleJournal("PORTEFEUILLE_OUVERT", wa);
+      pousserNotificationPortefeuille(userNorm, typeCompte, wa);
 
       let list: Transaction[] = [];
       try {
@@ -123,7 +243,7 @@ export default function PortefeuillePage() {
                 t.titre ||
                 t.title ||
                 `${t.palierId ? `${t.palierId} ` : ""}${t.type || "vente"}`,
-              boutique: t.boutique || u.nomEtablissement || "Ma boutique",
+              boutique: t.boutique || u.nomEtablissement || "Mon espace",
               palierId: t.palierId,
             };
           });
@@ -141,20 +261,22 @@ export default function PortefeuillePage() {
             )
             .slice(0, PLAFOND_ACTIVES);
 
-          const ventes: Transaction[] = anns.slice(0, 5).map((a: any, i: number) => {
-            const prixVal = Number(a.prixUSD ?? a.prix ?? 0);
-            return {
-              id: `vente_${a.id}`,
-              type: "vente" as const,
-              montant: prixVal,
-              montantUSD: prixVal,
-              montantCDF: toCDF(prixVal),
-              date: new Date(Date.now() - i * 86400000 * 2).toISOString(),
-              statut: "paye" as const,
-              titre: a.titre || "Produit",
-              boutique: u.nomEtablissement || u.nom || "Ma boutique",
-            };
-          });
+          const ventes: Transaction[] = anns
+            .slice(0, 5)
+            .map((a: any, i: number) => {
+              const prixVal = Number(a.prixUSD ?? a.prix ?? 0);
+              return {
+                id: `vente_${a.id}`,
+                type: "vente" as const,
+                montant: prixVal,
+                montantUSD: prixVal,
+                montantCDF: toCDF(prixVal),
+                date: new Date(Date.now() - i * 86400000 * 2).toISOString(),
+                statut: "paye" as const,
+                titre: a.titre || "Produit",
+                boutique: u.nomEtablissement || u.nom || "Mon espace",
+              };
+            });
           list = [...ventes];
 
           try {
@@ -185,7 +307,7 @@ export default function PortefeuillePage() {
                   PLAFOND_ACTIVES,
                   Number(t.imagesMax || t.places || 4)
                 )} places / ${t.jours || 7}j`,
-                boutique: u.nomEtablissement || "Ma boutique",
+                boutique: u.nomEtablissement || "Mon espace",
               });
             }
           } catch {}
@@ -201,7 +323,7 @@ export default function PortefeuillePage() {
     } finally {
       setLoading(false);
     }
-  }, [router]);
+  }, [router, tauxActif]);
 
   const stats = useMemo(() => {
     const ventes = transactions.filter(
@@ -240,12 +362,19 @@ export default function PortefeuillePage() {
     });
   };
 
+  const bgCouleur = design.couleurFond || "#FFFBF0";
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "16px";
+
   if (loading) {
     return (
-      <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-6">
+      <div
+        style={{ background: bgCouleur }}
+        className="max-w-[430px] mx-auto min-h-screen p-6"
+      >
         <div className="h-24 bg-white border rounded-2xl animate-pulse" />
         <p className="text-[11px] text-gray-400 mt-3">
-          Chargement du portefeuille • Taux {TAUX_CDF} CDF/$ • 0 % commission
+          Chargement du portefeuille • Taux {tauxActif} CDF/$ • 0 % commission
         </p>
       </div>
     );
@@ -265,7 +394,10 @@ export default function PortefeuillePage() {
   );
 
   return (
-    <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] pb-24">
+    <div
+      style={{ background: bgCouleur }}
+      className="max-w-[430px] mx-auto min-h-screen pb-24"
+    >
       <header className="sticky top-0 bg-white/95 backdrop-blur z-20 p-4 border-b">
         <div className="flex items-center gap-3">
           <Link
@@ -279,8 +411,9 @@ export default function PortefeuillePage() {
               {cfgPublique?.titrePortefeuille || "Portefeuille Wenze Wenze"}
             </h1>
             <p className="text-[10px] text-gray-500 truncate">
-              {user?.nomEtablissement || user?.nom || "Boutique"} • Kinshasa •
-              0 % commission • Taux {TAUX_CDF} CDF/$
+              {user?.nomEtablissement || user?.nom || "Espace WENZE"} •
+              Kinshasa &amp; 26 provinces • 0 % commission • Taux {tauxActif}{" "}
+              CDF/$
             </p>
           </div>
           <span
@@ -306,7 +439,10 @@ export default function PortefeuillePage() {
       </header>
 
       <div className="p-4 space-y-4">
-        <div className="bg-black text-white rounded-3xl p-5 shadow-lg">
+        <div
+          style={{ borderRadius: rayonCarte }}
+          className="bg-black text-white p-5 shadow-lg"
+        >
           <div className="flex justify-between items-start gap-2">
             <div>
               <p className="text-[10px] opacity-70 uppercase tracking-wider">
@@ -316,7 +452,7 @@ export default function PortefeuillePage() {
                 {usd(stats.totalVentesUSD)}
               </p>
               <p className="text-[12px] opacity-80">
-                {stats.totalVentesCDF} • Taux {TAUX_CDF} CDF/$
+                {stats.totalVentesCDF} • Taux {tauxActif} CDF/$
               </p>
               <p className="text-[10px] opacity-60 mt-2">
                 {stats.countVentes} vente(s) • 0 % commission
@@ -351,7 +487,10 @@ export default function PortefeuillePage() {
         </div>
 
         {abInfo ? (
-          <div className="bg-white border rounded-2xl p-4">
+          <div
+            style={{ borderRadius: rayonCarte }}
+            className="bg-white border p-4"
+          >
             <p className="font-black text-[13px] flex items-center gap-2">
               Visibilité &amp; places actives
               {abInfo.isCache ? (
@@ -401,17 +540,21 @@ export default function PortefeuillePage() {
 
             <Link
               href="/abonnement"
-              className="mt-3 block bg-black text-white rounded-full py-2.5 text-center text-[11px] font-black"
+              style={{ background: couleurBtn }}
+              className="mt-3 block text-white rounded-full py-2.5 text-center text-[11px] font-black"
             >
               Gérer l&apos;abonnement • Max {PLAFOND_ACTIVES} actives
             </Link>
           </div>
         ) : null}
 
-        <div className="bg-white border rounded-2xl overflow-hidden">
+        <div
+          style={{ borderRadius: rayonCarte }}
+          className="bg-white border overflow-hidden"
+        >
           <div className="p-4 flex justify-between items-center border-b">
             <p className="font-black text-[13px]">
-              Historique • 0 % commission • Taux {TAUX_CDF} CDF/$
+              Historique • 0 % commission • Taux {tauxActif} CDF/$
             </p>
             <span className="text-[10px] bg-gray-100 px-2 py-1 rounded-full">
               {transactions.length}
@@ -427,7 +570,8 @@ export default function PortefeuillePage() {
               </p>
               <Link
                 href="/publier"
-                className="mt-3 inline-block bg-black text-white px-5 py-2 rounded-full text-[11px] font-black"
+                style={{ background: couleurBtn }}
+                className="mt-3 inline-block text-white px-5 py-2 rounded-full text-[11px] font-black"
               >
                 Publier une annonce
               </Link>
@@ -499,7 +643,10 @@ export default function PortefeuillePage() {
           )}
         </div>
 
-        <div className="bg-white border rounded-2xl p-4">
+        <div
+          style={{ borderRadius: rayonCarte }}
+          className="bg-white border p-4"
+        >
           <p className="font-black text-[12px]">Modèle économique Wenze Wenze</p>
           <p className="text-[11px] text-gray-600 mt-2 leading-relaxed">
             <b>0 % de commission</b> sur les ventes • Offre freemium limitée à{" "}
@@ -507,9 +654,9 @@ export default function PortefeuillePage() {
               {MAX_FREE_IMAGES} images max pendant {FREE_DAYS} jours
             </b>{" "}
             avant masquage (<b>is_visible = false</b>) • Plafond de{" "}
-            <b>{PLAFOND_ACTIVES} annonces actives</b> maximum • Invitations
-            réservées aux clients, boutiques et prestataires • Taux {TAUX_CDF}{" "}
-            CDF/$.
+            <b>{PLAFOND_ACTIVES} annonces actives</b> maximum • Comptes :
+            Acheteur, Vente en détail, Grossiste et autres, Prestataire de
+            service • Taux {tauxActif} CDF/$.
           </p>
         </div>
       </div>
@@ -541,7 +688,7 @@ export default function PortefeuillePage() {
           className="font-black text-black flex flex-col items-center gap-0.5"
         >
           <span className="text-[18px]">💼</span>Portefeuille
-         </Link>
+        </Link>
         <Link
           href="/profil"
           className="flex flex-col items-center gap-0.5 text-gray-500"
