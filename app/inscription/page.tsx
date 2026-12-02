@@ -3,20 +3,27 @@
 import React, { useState, useEffect, Suspense } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
-import { supabase } from "@/lib/supabase";
+import {
+  supabase,
+  notifierFluxDG,
+  hydraterDepuisSupabase,
+} from "@/lib/supabase";
 import { cle9 } from "@/lib/connexion";
 import {
-  TAUX_CDF,
+  normalizeTypeCompte,
+  type TypeCompteWenze,
+} from "@/lib/categories";
+import {
   FREEMIUM,
   MAX_ANNONCES_ACTIVES,
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
   toCDFString,
   usd,
-} from "@/lib/paiement-base";
+} from "@/lib/paiement";
 import { enregistrerBoutiqueEtNotifierDG } from "@/lib/boutiques-dg";
 
 export const dynamic = "force-dynamic";
-
-type TypeComptePublic = "client" | "vendeur" | "grossiste" | "prestataire";
 
 const PAYS_LISTE = [
   "République Démocratique du Congo (RDC)",
@@ -89,10 +96,10 @@ const COMMUNES_KINSHASA_24 = [
 ];
 
 const ACTIVITES_PAR_TYPE: Record<
-  Exclude<TypeComptePublic, "client">,
+  Exclude<TypeCompteWenze, "acheteur">,
   string[]
 > = {
-  vendeur: [
+  detail: [
     "Habillement & Mode",
     "Alimentation générale",
     "Téléphones & Électronique",
@@ -121,76 +128,100 @@ const ACTIVITES_PAR_TYPE: Record<
   ],
 };
 
-function lireTauxActifLocal(): number {
+function readDesignPerso(): any {
   try {
-    if (typeof window === "undefined") return Number(TAUX_CDF) || 2300;
-    const raw = localStorage.getItem("wenze_config_publique");
-    if (!raw) return Number(TAUX_CDF) || 2300;
-    const cfg = JSON.parse(raw);
-    const t = Number(cfg?.taux_cdf);
-    return Number.isFinite(t) && t > 0 ? t : Number(TAUX_CDF) || 2300;
+    if (typeof window === "undefined") return {};
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "24px",
+    };
   } catch {
-    return Number(TAUX_CDF) || 2300;
+    return {};
   }
 }
 
-function journaliserInscription(
+function getOwnerKeyFromWa(wa: string): string {
+  const clean = cle9(wa);
+  return clean || String(wa || "").trim().toLowerCase();
+}
+
+function pousserNotificationInscription(
   action:
     | "INSCRIPTION_OTP_ENVOYE"
     | "INSCRIPTION_OTP_VALIDE"
     | "INSCRIPTION_TERMINEE",
   wa: string,
-  roleActuel?: string,
+  typeCompte: TypeCompteWenze,
   detail?: string
 ) {
   try {
     if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_journal");
-    const list = raw ? JSON.parse(raw) : [];
-    const arr = Array.isArray(list) ? list : [];
-    arr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action,
-      acteurWhatsapp: cle9(wa),
-      detail: detail || "",
-      createdAt: new Date().toISOString(),
-    });
-    localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
-
-    const actRaw = localStorage.getItem("wenze_journal_activite");
-    const actParsed = actRaw ? JSON.parse(actRaw) : [];
-    const prevAct = Array.isArray(actParsed) ? actParsed : [];
+    const owner = getOwnerKeyFromWa(wa);
     const msg =
       action === "INSCRIPTION_OTP_ENVOYE"
         ? `Code OTP envoyé pour inscription (+243${cle9(wa).slice(-9)})`
         : action === "INSCRIPTION_OTP_VALIDE"
         ? `Numéro validé par OTP (+243${cle9(wa).slice(-9)})`
-        : `Compte créé (${roleActuel || "client"}) • ${detail || ""}`.trim();
-    const last = prevAct[0];
-    if (
-      !last ||
-      last.message !== msg ||
-      Date.now() - Number(last.ts || 0) >= 4000
-    ) {
-      const entry = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        ts: Date.now(),
-        date: new Date().toLocaleString("fr-FR", {
-          day: "2-digit",
-          month: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        role: roleActuel || "client",
-        type: "inscription",
-        message: msg,
-      };
-      localStorage.setItem(
-        "wenze_journal_activite",
-        JSON.stringify([entry, ...prevAct].slice(0, 60))
-      );
-      window.dispatchEvent(new Event("wenze-update"));
+        : `Compte créé (${typeCompte}) • ${detail || ""}`.trim();
+
+    if (owner) {
+      const key = `wenze_notifications_perso_${owner}`;
+      const raw = localStorage.getItem(key);
+      const parsed = raw ? JSON.parse(raw) : [];
+      const prev = Array.isArray(parsed) ? parsed : [];
+      const last = prev[0];
+      if (
+        !last ||
+        last.message !== msg ||
+        Date.now() - Number(last.ts || 0) >= 4000
+      ) {
+        const entry = {
+          id: `notif_ins_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          ownerKey: owner,
+          ts: Date.now(),
+          date: new Date().toLocaleString("fr-FR", {
+            day: "2-digit",
+            month: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          titre: "Compte WENZE WENZE",
+          role: typeCompte,
+          type: "compte",
+          message: msg,
+          lu: false,
+        };
+        localStorage.setItem(key, JSON.stringify([entry, ...prev].slice(0, 60)));
+
+        if (supabase?.from) {
+          void supabase
+            .from("notifications_perso")
+            .insert({
+              owner_key: owner,
+              titre: "Compte WENZE WENZE",
+              message: msg,
+              lu: false,
+            })
+            .then(() => {});
+        }
+      }
     }
+
+    notifierFluxDG("compte", msg, {
+      whatsapp: cle9(wa),
+      typeCompte,
+    });
+    window.dispatchEvent(new Event("wenze-notifications-update"));
+    window.dispatchEvent(new Event("wenze-update"));
   } catch {}
 }
 
@@ -198,55 +229,71 @@ function InscriptionContent() {
   const router = useRouter();
   const sp = useSearchParams();
 
-  // Étape 1 : toutes les coordonnées d'abord • Étape 2 : authentification finale
+  const initialTypeParam = sp.get("type") || sp.get("role") || "acheteur";
+
   const [etape, setEtape] = useState<"coordonnees" | "authentification">(
     "coordonnees"
   );
 
-  // Coordonnées & activité
-  const [typeCompte, setTypeCompte] = useState<TypeComptePublic>("client");
+  const [typeCompte, setTypeCompte] = useState<TypeCompteWenze>(() =>
+    normalizeTypeCompte(initialTypeParam)
+  );
   const [nomPrenom, setNomPrenom] = useState("");
   const [nomProfilPublic, setNomProfilPublic] = useState("");
-  const [activite, setActivite] = useState("");
+  const [activite, setActivite] = useState(() => {
+    const t = normalizeTypeCompte(initialTypeParam);
+    return t !== "acheteur" ? ACTIVITES_PAR_TYPE[t][0] || "" : "";
+  });
 
-  // Localisation détaillée
   const [pays, setPays] = useState("République Démocratique du Congo (RDC)");
   const [province, setProvince] = useState("Kinshasa");
   const [communeKin, setCommuneKin] = useState("Gombe");
   const [communeOuVillage, setCommuneOuVillage] = useState("");
   const [quartier, setQuartier] = useState("");
 
-  // Identifiants & parrainage
   const [telephone, setTelephone] = useState(sp.get("tel") || "");
   const [gmail, setGmail] = useState(sp.get("email") || "");
   const [codeAmbassadeur, setCodeAmbassadeur] = useState(
-    sp.get("amb") || sp.get("invite") || ""
+    sp.get("amb") || sp.get("invite") || sp.get("code") || ""
   );
 
-  // Authentification OTP finale (envoyé par Gmail)
   const [otpEnvoye, setOtpEnvoye] = useState(false);
   const [otp, setOtp] = useState("");
   const [maskedEmail, setMaskedEmail] = useState("");
   const [cooldown, setCooldown] = useState(0);
   const [bienvenueVisible, setBienvenueVisible] = useState(false);
-  const [tauxActif, setTauxActif] = useState<number>(() => lireTauxActifLocal());
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || 2300)
+  );
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
 
   const [toast, setToast] = useState("");
   const [erreur, setErreur] = useState("");
   const [chargement, setChargement] = useState(false);
 
   useEffect(() => {
-    setTauxActif(lireTauxActifLocal());
-    if (!supabase) return;
-    void supabase
-      .from("config_publique")
-      .select("taux_cdf")
-      .eq("id", 1)
-      .maybeSingle()
-      .then(({ data }) => {
-        const t = Number(data?.taux_cdf);
-        if (Number.isFinite(t) && t > 0) setTauxActif(t);
-      });
+    const syncConfig = () => {
+      setTauxActif(Number(getTauxCDFActif() || 2300));
+      setDesign(readDesignPerso());
+    };
+    syncConfig();
+
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) await chargerConfigTarifsDepuisSupabase(supabase);
+        syncConfig();
+      } catch {}
+    })();
+
+    window.addEventListener("wenze-design-update", syncConfig);
+    window.addEventListener("wenze-tarifs-update", syncConfig);
+    window.addEventListener("storage", syncConfig);
+    return () => {
+      window.removeEventListener("wenze-design-update", syncConfig);
+      window.removeEventListener("wenze-tarifs-update", syncConfig);
+      window.removeEventListener("storage", syncConfig);
+    };
   }, []);
 
   useEffect(() => {
@@ -269,10 +316,10 @@ function InscriptionContent() {
     setTimeout(() => setToast(""), 4000);
   };
 
-  const choisirTypeCompte = (nouveauType: TypeComptePublic) => {
+  const choisirTypeCompte = (nouveauType: TypeCompteWenze) => {
     setTypeCompte(nouveauType);
     setErreur("");
-    if (nouveauType !== "client") {
+    if (nouveauType !== "acheteur") {
       const liste = ACTIVITES_PAR_TYPE[nouveauType];
       setActivite(liste[0] || "");
     } else {
@@ -285,23 +332,23 @@ function InscriptionContent() {
     setErreur("");
 
     if (!nomPrenom.trim()) {
-      setErreur("Indique ton nom et prénom.");
+      setErreur("Indiquez votre nom et prénom.");
       return;
     }
 
-    if (typeCompte !== "client" && !nomProfilPublic.trim()) {
+    if (typeCompte !== "acheteur" && !nomProfilPublic.trim()) {
       setErreur(
-        typeCompte === "vendeur"
-          ? "Indique le nom de ta boutique."
+        typeCompte === "detail"
+          ? "Indiquez le nom de votre espace / boutique de vente en détail."
           : typeCompte === "grossiste"
-          ? "Indique le nom de ton établissement grossiste."
-          : "Indique le nom de ton service / enseigne."
+          ? "Indiquez le nom de votre établissement grossiste."
+          : "Indiquez le nom de votre service / enseigne."
       );
       return;
     }
 
-    if (typeCompte !== "client" && !activite.trim()) {
-      setErreur("Choisis ton domaine d'activité.");
+    if (typeCompte !== "acheteur" && !activite.trim()) {
+      setErreur("Choisissez votre domaine d'activité.");
       return;
     }
 
@@ -309,21 +356,21 @@ function InscriptionContent() {
     if (!communeFinale) {
       setErreur(
         estKinshasa
-          ? "Sélectionne ta commune à Kinshasa."
-          : "Indique ta commune, ville, territoire ou village."
+          ? "Sélectionnez votre commune à Kinshasa."
+          : "Indiquez votre commune, ville, territoire ou village."
       );
       return;
     }
 
     if (!quartier.trim()) {
-      setErreur("Indique ton quartier.");
+      setErreur("Indiquez votre quartier.");
       return;
     }
 
     const telClean = cle9(telephone);
     if (telClean.length !== 9) {
       setErreur(
-        "Saisis un numéro WhatsApp RDC valide (ex. : +243810000000 ou 0810000000)."
+        "Saisissez un numéro WhatsApp RDC valide (ex. : +243810000000 ou 0810000000)."
       );
       return;
     }
@@ -331,7 +378,7 @@ function InscriptionContent() {
     const emailPropre = gmail.trim().toLowerCase();
     if (!emailPropre || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(emailPropre)) {
       setErreur(
-        "Indique une adresse Gmail valide pour recevoir ton code de vérification à 6 chiffres."
+        "Indiquez une adresse Gmail valide pour recevoir votre code de vérification à 6 chiffres."
       );
       return;
     }
@@ -375,7 +422,11 @@ function InscriptionContent() {
       setOtpEnvoye(true);
       setCooldown(60);
       setMaskedEmail(payload?.maskedEmail || emailPropre);
-      journaliserInscription("INSCRIPTION_OTP_ENVOYE", telClean, typeCompte);
+      pousserNotificationInscription(
+        "INSCRIPTION_OTP_ENVOYE",
+        telClean,
+        typeCompte
+      );
       showToast(
         `Code à 6 chiffres envoyé sur ${payload?.maskedEmail || emailPropre}.`
       );
@@ -400,7 +451,7 @@ function InscriptionContent() {
       return;
     }
     if (codeClean.length !== 6) {
-      setErreur("Saisis le code à 6 chiffres reçu par Gmail.");
+      setErreur("Saisissez le code à 6 chiffres reçu par Gmail.");
       return;
     }
 
@@ -412,7 +463,7 @@ function InscriptionContent() {
         body: JSON.stringify({
           phone: `+243${telClean}`,
           code: codeClean,
-          role: typeCompte === "client" ? "customer" : "vendor",
+          role: typeCompte === "acheteur" ? "customer" : "vendor",
         }),
       });
       const verifyPayload = await verifyRes.json().catch(() => ({}));
@@ -429,23 +480,37 @@ function InscriptionContent() {
         } catch {}
       }
 
-      journaliserInscription("INSCRIPTION_OTP_VALIDE", telClean, typeCompte);
+      pousserNotificationInscription(
+        "INSCRIPTION_OTP_VALIDE",
+        telClean,
+        typeCompte
+      );
 
       const nowIso = new Date().toISOString();
       const nomAfficheProfil =
-        typeCompte === "client" ? nomPrenom.trim() : nomProfilPublic.trim();
+        typeCompte === "acheteur"
+          ? nomPrenom.trim()
+          : nomProfilPublic.trim();
       const codeAmbPropre = codeAmbassadeur.trim().toUpperCase();
       const provinceFinale = estRDC ? province : pays;
       const communeFinale = estKinshasa ? communeKin : communeOuVillage.trim();
 
+      const roleCompat =
+        typeCompte === "acheteur"
+          ? "client"
+          : typeCompte === "detail"
+          ? "vendeur"
+          : typeCompte;
+
       const nouveauMembre = {
         id: verifyPayload?.userId || `usr_${telClean}_${Date.now()}`,
-        role: typeCompte,
+        typeCompte,
+        role: roleCompat,
         nom: nomPrenom.trim(),
         nomPrenom: nomPrenom.trim(),
         nomEtablissement:
-          typeCompte !== "client" ? nomProfilPublic.trim() : undefined,
-        activite: typeCompte !== "client" ? activite.trim() : undefined,
+          typeCompte !== "acheteur" ? nomProfilPublic.trim() : undefined,
+        activite: typeCompte !== "acheteur" ? activite.trim() : undefined,
         telephone: telClean,
         whatsapp: telClean,
         ownerWhatsapp: telClean,
@@ -478,7 +543,7 @@ function InscriptionContent() {
         localStorage.setItem("wenze_all_users", JSON.stringify(nextUsers));
       }
 
-      if (typeCompte !== "client") {
+      if (typeCompte !== "acheteur") {
         await enregistrerBoutiqueEtNotifierDG({
           id: `B-${telClean}`,
           nom: nomAfficheProfil,
@@ -487,7 +552,8 @@ function InscriptionContent() {
           telephone: telClean,
           whatsapp: telClean,
           ownerWhatsapp: telClean,
-          role: typeCompte,
+          typeCompte,
+          role: roleCompat,
           activite: activite.trim(),
           pays,
           province: provinceFinale,
@@ -500,11 +566,7 @@ function InscriptionContent() {
         });
       }
 
-      if (typeof window !== "undefined") {
-        window.dispatchEvent(new Event("wenze-update"));
-      }
-
-      journaliserInscription(
+      pousserNotificationInscription(
         "INSCRIPTION_TERMINEE",
         telClean,
         typeCompte,
@@ -517,25 +579,36 @@ function InscriptionContent() {
       }, 1100);
     } catch (err: any) {
       setErreur(
-        err?.message || "Erreur lors de la validation et de la création du compte."
+        err?.message ||
+          "Erreur lors de la validation et de la création du compte."
       );
     } finally {
       setChargement(false);
     }
   };
 
+  const bgCouleur = design.couleurFond || "#FFFBF0";
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "24px";
+
   if (bienvenueVisible) {
     return (
-      <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-4 flex items-center justify-center">
-        <div className="w-full rounded-3xl bg-black p-6 text-center text-white space-y-3 shadow-xl">
+      <div
+        style={{ background: bgCouleur }}
+        className="max-w-[430px] mx-auto min-h-screen p-4 flex items-center justify-center"
+      >
+        <div
+          style={{ borderRadius: rayonCarte }}
+          className="w-full bg-black p-6 text-center text-white space-y-3 shadow-xl"
+        >
           <span className="inline-block rounded-full bg-orange-500/20 px-3 py-1 text-[10px] font-black uppercase tracking-wider text-orange-300">
             Compte activé
           </span>
           <h1 className="text-xl font-black leading-snug">
-            Bienvenue chez Wenze Wenze Business
+            Bienvenue chez Wenze Wenze
           </h1>
           <p className="text-xs text-white/75">
-            Redirection directe vers le menu d&apos;accueil...
+            Redirection directe vers l&apos;accueil...
           </p>
           <button
             type="button"
@@ -549,13 +622,11 @@ function InscriptionContent() {
     );
   }
 
-  const minCdfLabel =
-    tauxActif > 0 && tauxActif !== Number(TAUX_CDF)
-      ? `${(Math.round(tauxActif / 100) * 100).toLocaleString("fr-FR")} FC`
-      : toCDFString(1);
-
   return (
-    <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-4 pb-24">
+    <div
+      style={{ background: bgCouleur }}
+      className="max-w-[430px] mx-auto min-h-screen p-4 pb-24"
+    >
       {toast && (
         <div className="bg-black text-white p-3 rounded-xl text-[12px] font-bold text-center fixed top-4 left-4 right-4 z-50 max-w-[400px] mx-auto shadow-lg">
           {toast}
@@ -567,19 +638,21 @@ function InscriptionContent() {
           ← Retour connexion
         </Link>
         <span className="text-[11px] font-semibold text-gray-600">
-          {usd(1)} = {minCdfLabel} • Taux {tauxActif.toLocaleString("fr-FR")}
+          {usd(1)} = {toCDFString(1)} • Taux {tauxActif.toLocaleString("fr-FR")}
         </span>
       </div>
 
-      {/* INDICATEUR DES 2 ÉTAPES : COORDONNÉES D'ABORD, AUTHENTIFICATION EN DERNIER */}
-      <div className="rounded-3xl bg-black p-5 text-white">
+      <div
+        style={{ borderRadius: rayonCarte }}
+        className="bg-black p-5 text-white"
+      >
         <span className="text-[10px] font-black uppercase tracking-wider text-orange-300">
-          Inscription Wenze Wenze Business • Étape{" "}
+          Inscription Wenze Wenze • Étape{" "}
           {etape === "coordonnees" ? "1/2" : "2/2 (Dernière étape)"}
         </span>
         <h1 className="mt-1 text-xl font-black">
           {etape === "coordonnees"
-            ? "Tes coordonnées & localisation"
+            ? "Coordonnées & localisation"
             : "Authentification finale"}
         </h1>
         <p className="mt-1 text-[11px] text-white/75">
@@ -588,55 +661,54 @@ function InscriptionContent() {
         </p>
       </div>
 
-      {/* ÉTAPE 1/2 : TOUTES LES COORDONNÉES D'ABORD */}
       {etape === "coordonnees" && (
         <form
           onSubmit={handlePasserAuthentification}
-          className="mt-4 rounded-3xl border border-gray-200 bg-white p-5 space-y-4"
+          style={{ borderRadius: rayonCarte }}
+          className="mt-4 border border-gray-200 bg-white p-5 space-y-4"
         >
-          {/* TYPE DE COMPTE */}
           <div>
             <p className="text-[11px] font-bold uppercase text-gray-600">
-              Précise ton activité *
+              Choisissez votre sorte de compte *
             </p>
             <div className="mt-2 grid grid-cols-2 gap-2">
               <button
                 type="button"
-                onClick={() => choisirTypeCompte("client")}
+                onClick={() => choisirTypeCompte("acheteur")}
                 className={`rounded-2xl border p-3 text-left transition ${
-                  typeCompte === "client"
+                  typeCompte === "acheteur"
                     ? "border-black bg-black text-white"
                     : "border-gray-200 bg-[#FAFAFA] text-black"
                 }`}
               >
-                <div className="text-xs font-black">🛍️ Compte Client</div>
+                <div className="text-xs font-black">🛍️ Acheteur</div>
                 <div
                   className={`text-[10px] ${
-                    typeCompte === "client" ? "text-white/75" : "text-gray-500"
+                    typeCompte === "acheteur"
+                      ? "text-white/75"
+                      : "text-gray-500"
                   }`}
                 >
-                  Acheter sur Wenze
+                  Acheter sur Wenze Wenze
                 </div>
               </button>
 
               <button
                 type="button"
-                onClick={() => choisirTypeCompte("vendeur")}
+                onClick={() => choisirTypeCompte("detail")}
                 className={`rounded-2xl border p-3 text-left transition ${
-                  typeCompte === "vendeur"
+                  typeCompte === "detail"
                     ? "border-black bg-black text-white"
                     : "border-gray-200 bg-[#FAFAFA] text-black"
                 }`}
               >
-                <div className="text-xs font-black">🏪 Boutique</div>
+                <div className="text-xs font-black">🏪 Vente en détail</div>
                 <div
                   className={`text-[10px] ${
-                    typeCompte === "vendeur"
-                      ? "text-white/75"
-                      : "text-gray-500"
+                    typeCompte === "detail" ? "text-white/75" : "text-gray-500"
                   }`}
                 >
-                  Vendre mes produits
+                  Vendre au détail
                 </div>
               </button>
 
@@ -649,7 +721,9 @@ function InscriptionContent() {
                     : "border-gray-200 bg-[#FAFAFA] text-black"
                 }`}
               >
-                <div className="text-xs font-black">📦 Grossiste</div>
+                <div className="text-xs font-black">
+                  📦 Grossiste et autres
+                </div>
                 <div
                   className={`text-[10px] ${
                     typeCompte === "grossiste"
@@ -657,7 +731,7 @@ function InscriptionContent() {
                       : "text-gray-500"
                   }`}
                 >
-                  Vente & prix gros
+                  Gros &amp; établissements
                 </div>
               </button>
 
@@ -670,7 +744,9 @@ function InscriptionContent() {
                     : "border-gray-200 bg-[#FAFAFA] text-black"
                 }`}
               >
-                <div className="text-xs font-black">🛠️ Prestataire</div>
+                <div className="text-xs font-black">
+                  🛠️ Prestataire de service
+                </div>
                 <div
                   className={`text-[10px] ${
                     typeCompte === "prestataire"
@@ -684,37 +760,35 @@ function InscriptionContent() {
             </div>
           </div>
 
-          {/* NOM & PRÉNOM */}
           <div>
             <label
               htmlFor="nom-prenom"
               className="block text-[11px] font-bold uppercase text-gray-600"
             >
-              Nom et prénom {typeCompte !== "client" ? "personnel" : ""} *
+              Nom et prénom {typeCompte !== "acheteur" ? "personnel" : ""} *
             </label>
             <input
               id="nom-prenom"
               type="text"
               value={nomPrenom}
               onChange={(e) => setNomPrenom(e.target.value)}
-              placeholder="Ex: Kelvin Kongolo"
+              placeholder="Ex : Kelvin Kongolo"
               className="mt-1.5 w-full rounded-2xl border border-gray-200 bg-[#FAFAFA] px-3.5 py-2.5 text-sm text-black outline-none focus:border-black"
             />
           </div>
 
-          {/* CHAMPS SPÉCIFIQUES BOUTIQUE / GROSSISTE / PRESTATAIRE */}
-          {typeCompte !== "client" && (
+          {typeCompte !== "acheteur" && (
             <>
               <div>
                 <label
                   htmlFor="nom-profil-public"
                   className="block text-[11px] font-bold uppercase text-gray-600"
                 >
-                  {typeCompte === "vendeur"
-                    ? "Nom de la boutique (affiché sur ton profil) *"
+                  {typeCompte === "detail"
+                    ? "Nom de votre espace / boutique de détail *"
                     : typeCompte === "grossiste"
-                    ? "Nom de l'établissement grossiste (affiché sur ton profil) *"
-                    : "Nom du service / enseigne (affiché sur ton profil) *"}
+                    ? "Nom de votre établissement grossiste *"
+                    : "Nom de votre service / enseigne *"}
                 </label>
                 <input
                   id="nom-profil-public"
@@ -722,11 +796,11 @@ function InscriptionContent() {
                   value={nomProfilPublic}
                   onChange={(e) => setNomProfilPublic(e.target.value)}
                   placeholder={
-                    typeCompte === "vendeur"
-                      ? "Ex: Boutique Bilamba Gombe"
+                    typeCompte === "detail"
+                      ? "Ex : Espace Bilamba Gombe"
                       : typeCompte === "grossiste"
-                      ? "Ex: Dépôt Central Kinshasa"
-                      : "Ex: Salon Éclat Lemba"
+                      ? "Ex : Dépôt Central Kinshasa"
+                      : "Ex : Service Éclat Lemba"
                   }
                   className="mt-1.5 w-full rounded-2xl border border-gray-200 bg-[#FAFAFA] px-3.5 py-2.5 text-sm text-black outline-none focus:border-black"
                 />
@@ -755,13 +829,14 @@ function InscriptionContent() {
             </>
           )}
 
-          {/* BLOC LOCALISATION PRÉCISE */}
-          <div className="rounded-2xl border border-gray-200 bg-[#FFFBF0] p-3.5 space-y-3">
+          <div
+            style={{ background: bgCouleur }}
+            className="rounded-2xl border border-gray-200 p-3.5 space-y-3"
+          >
             <p className="text-[11px] font-black uppercase text-black">
               📍 Localisation précise
             </p>
 
-            {/* 1. PAYS */}
             <div>
               <label
                 htmlFor="pays-select"
@@ -786,7 +861,6 @@ function InscriptionContent() {
               </select>
             </div>
 
-            {/* 2. PROVINCE (26 PROVINCES RDC) */}
             {estRDC && (
               <div>
                 <label
@@ -813,7 +887,6 @@ function InscriptionContent() {
               </div>
             )}
 
-            {/* 3. COMMUNE (24 COMMUNES DE KINSHASA) OU VILLAGE/VILLE */}
             {estKinshasa ? (
               <div>
                 <label
@@ -848,13 +921,12 @@ function InscriptionContent() {
                   type="text"
                   value={communeOuVillage}
                   onChange={(e) => setCommuneOuVillage(e.target.value)}
-                  placeholder="Ex: Matadi, Lubumbashi, Mbanza-Ngungu, village..."
+                  placeholder="Ex : Matadi, Lubumbashi, Mbanza-Ngungu, village..."
                   className="mt-1 w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-sm text-black outline-none focus:border-black"
                 />
               </div>
             )}
 
-            {/* 4. QUARTIER */}
             <div>
               <label
                 htmlFor="quartier-input"
@@ -867,13 +939,12 @@ function InscriptionContent() {
                 type="text"
                 value={quartier}
                 onChange={(e) => setQuartier(e.target.value)}
-                placeholder="Ex: Quartier Salongo, Matonge, GB, Binza..."
+                placeholder="Ex : Quartier Salongo, Matonge, GB, Binza..."
                 className="mt-1 w-full rounded-xl border border-gray-200 bg-white px-3 py-2.5 text-sm text-black outline-none focus:border-black"
               />
             </div>
           </div>
 
-          {/* NUMÉRO WHATSAPP RDC */}
           <div>
             <label
               htmlFor="reg-tel"
@@ -886,12 +957,11 @@ function InscriptionContent() {
               type="tel"
               value={telephone}
               onChange={(e) => setTelephone(e.target.value)}
-              placeholder="Ex: +243810000000 ou 0810000000"
+              placeholder="Ex : +243810000000 ou 0810000000"
               className="mt-1.5 w-full rounded-2xl border border-gray-200 bg-[#FAFAFA] px-3.5 py-2.5 text-sm text-black outline-none focus:border-black"
             />
           </div>
 
-          {/* GMAIL POUR RÉCEPTION DU CODE OTP */}
           <div>
             <label
               htmlFor="gmail-opt"
@@ -909,20 +979,19 @@ function InscriptionContent() {
             />
           </div>
 
-          {/* CODE AMBASSADEUR FACULTATIF */}
           <div>
             <label
               htmlFor="code-amb-opt"
               className="block text-[11px] font-bold uppercase text-gray-600"
             >
-              Code d&apos;ambassadeur (facultatif)
+              Code d&apos;invitation (facultatif)
             </label>
             <input
               id="code-amb-opt"
               type="text"
               value={codeAmbassadeur}
               onChange={(e) => setCodeAmbassadeur(e.target.value.toUpperCase())}
-              placeholder="Ex: AMB-KIN-01"
+              placeholder="Ex : INV-KIN-01"
               className="mt-1.5 w-full rounded-2xl border border-gray-200 bg-[#FAFAFA] px-3.5 py-2.5 text-sm text-black outline-none focus:border-black"
             />
           </div>
@@ -935,20 +1004,24 @@ function InscriptionContent() {
 
           <button
             type="submit"
-            className="w-full rounded-full bg-black py-3.5 text-[13px] font-black text-white"
+            style={{ background: couleurBtn }}
+            className="w-full rounded-full py-3.5 text-[13px] font-black text-white"
           >
             Continuer vers l&apos;authentification →
           </button>
         </form>
       )}
 
-      {/* ÉTAPE 2/2 (DERNIÈRE POSITION) : AUTHENTIFICATION WHATSAPP + OTP GMAIL */}
       {etape === "authentification" && (
         <form
-          onSubmit={handleValiderEtTerminer}
-          className="mt-4 rounded-3xl border border-gray-200 bg-white p-5 space-y-4"
+          onSubmit={(e) => void handleValiderEtTerminer(e)}
+          style={{ borderRadius: rayonCarte }}
+          className="mt-4 border border-gray-200 bg-white p-5 space-y-4"
         >
-          <div className="rounded-2xl bg-[#FFFBF0] border border-gray-200 p-3 text-xs text-gray-700 space-y-1">
+          <div
+            style={{ background: bgCouleur }}
+            className="rounded-2xl border border-gray-200 p-3 text-xs text-gray-700 space-y-1"
+          >
             <div>
               <b>Profil :</b> {nomPrenom.trim()} ({typeCompte})
             </div>
@@ -959,16 +1032,17 @@ function InscriptionContent() {
           </div>
 
           <p className="text-xs text-gray-600">
-            Dernière étape : envoie ton code à 6 chiffres sur{" "}
-            <b>{maskedEmail || gmail.trim().toLowerCase()}</b> pour valider ton
-            numéro WhatsApp et finaliser l&apos;inscription.
+            Dernière étape : envoyez votre code à 6 chiffres sur{" "}
+            <b>{maskedEmail || gmail.trim().toLowerCase()}</b> pour valider
+            votre numéro WhatsApp et finaliser l&apos;inscription.
           </p>
 
           <button
             type="button"
             onClick={() => void handleEnvoyerOtp()}
             disabled={chargement || cooldown > 0}
-            className="w-full rounded-full bg-black py-3 text-[12px] font-black text-white disabled:opacity-50"
+            style={{ background: couleurBtn }}
+            className="w-full rounded-full py-3 text-[12px] font-black text-white disabled:opacity-50"
           >
             {chargement && !otpEnvoye
               ? "Envoi du code..."
@@ -1011,7 +1085,8 @@ function InscriptionContent() {
             disabled={
               chargement || !otpEnvoye || otp.replace(/\D/g, "").length !== 6
             }
-            className="w-full rounded-full bg-black py-3.5 text-[13px] font-black text-white disabled:opacity-50"
+            style={{ background: couleurBtn }}
+            className="w-full rounded-full py-3.5 text-[13px] font-black text-white disabled:opacity-50"
           >
             {chargement
               ? "Validation & création..."
