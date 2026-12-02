@@ -1,9 +1,9 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { CATEGORIES_WENZE } from "@/lib/categories";
+import { CATEGORIES_WENZE, normalizeTypeCompte } from "@/lib/categories";
 import { toCDFString } from "@/lib/paiement";
-import { appendJournalActivite, getTauxCdfActif } from "./helpers";
+import { appendNotificationPerso, getTauxCdfActif } from "./helpers";
 
 const INPUT =
   "w-full border rounded-xl p-3.5 text-[13px] outline-none focus:ring-2 focus:ring-black";
@@ -13,6 +13,27 @@ function sanitizeDecimal(raw: string): string {
   const parts = cleaned.split(".");
   if (parts.length <= 2) return cleaned;
   return `${parts[0]}.${parts.slice(1).join("")}`;
+}
+
+function readDesignPerso(): any {
+  try {
+    if (typeof window === "undefined") return {};
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "16px",
+    };
+  } catch {
+    return {};
+  }
 }
 
 export default function ProductForm({
@@ -33,22 +54,30 @@ export default function ProductForm({
   estGros?: boolean;
 }) {
   const [tauxActif, setTauxActif] = useState<number>(() => getTauxCdfActif());
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
 
   useEffect(() => {
-    const syncTaux = () => setTauxActif(getTauxCdfActif());
-    window.addEventListener("wenze-tarifs-update", syncTaux);
-    window.addEventListener("storage", syncTaux);
+    const syncAll = () => {
+      setTauxActif(getTauxCdfActif());
+      setDesign(readDesignPerso());
+    };
+    syncAll();
+    window.addEventListener("wenze-tarifs-update", syncAll);
+    window.addEventListener("wenze-design-update", syncAll);
+    window.addEventListener("storage", syncAll);
     return () => {
-      window.removeEventListener("wenze-tarifs-update", syncTaux);
-      window.removeEventListener("storage", syncTaux);
+      window.removeEventListener("wenze-tarifs-update", syncAll);
+      window.removeEventListener("wenze-design-update", syncAll);
+      window.removeEventListener("storage", syncAll);
     };
   }, []);
 
-  const estGrossiste = role === "grossiste";
+  const typeCompte = normalizeTypeCompte(role || form?.typeCompte || "detail");
+  const estGrossiste = typeCompte === "grossiste";
   const modeGros = Boolean(estGros ?? form?.typeAnnonce === "gros");
 
   const categoriesVisibles = CATEGORIES_WENZE.filter((c: any) => {
-    if (c.id === "client") return false;
+    if (c.id === "client" || c.id === "acheteur") return false;
     if (
       estGrossiste &&
       (c.id === "services" || c.id === "commerces-services")
@@ -63,10 +92,17 @@ export default function ProductForm({
       ? `${Math.round(prixNum * tauxActif).toLocaleString("fr-FR")} FC`
       : toCDFString(0);
 
+  const bgFond = design.couleurFond || "#FFFBF0";
+  const couleurBtn = design.couleurBouton || "#111111";
+  const rayonCarte = design.rayonCarte || "16px";
+
   return (
     <div
-      className="border rounded-2xl p-4 space-y-3 shadow-sm"
-      style={{ background: "var(--wenze-surface, #FFFFFF)" }}
+      className="border p-4 space-y-3 shadow-sm"
+      style={{
+        background: "var(--wenze-surface, #FFFFFF)",
+        borderRadius: rayonCarte,
+      }}
     >
       <div className="flex items-center justify-between gap-2">
         <p className="font-black text-[13px]">
@@ -79,9 +115,9 @@ export default function ProductForm({
 
       {estGrossiste && modeGros ? (
         <p className="text-[11px] text-orange-700 bg-orange-50 border border-orange-200 rounded-xl p-2.5">
-          Tu publies en gros. Ton <b>prix détail</b> ci-dessous est visible par
-          tout le monde. Ton <b>prix gros</b> (en bas) est visible seulement par
-          les Grossistes + DG.
+          Vous publiez en gros. Votre <b>prix détail</b> ci-dessous est visible
+          par tout le monde. Votre <b>prix gros</b> (en bas) est réservé aux
+          comptes Grossiste et autres ainsi qu&apos;au DG.
         </p>
       ) : null}
 
@@ -170,10 +206,10 @@ export default function ProductForm({
                     categorieId: c.id,
                     activiteId: c.activites?.[0]?.id || "",
                   }));
-                  appendJournalActivite(
+                  appendNotificationPerso(
                     "annonce",
                     `Catégorie sélectionnée : ${c.titreCourt || c.titre}`,
-                    role
+                    typeCompte
                   );
                 }}
                 className={
@@ -182,11 +218,7 @@ export default function ProductForm({
                     ? "text-white border-black"
                     : "bg-white border-gray-200")
                 }
-                style={
-                  selected
-                    ? { background: "var(--wenze-btn, #111111)" }
-                    : undefined
-                }
+                style={selected ? { background: couleurBtn } : undefined}
               >
                 {c.icon} {c.titreCourt || c.titre}
               </button>
@@ -206,11 +238,14 @@ export default function ProductForm({
                   key={a.id}
                   type="button"
                   onClick={() => setField("activiteId", a.id)}
+                  style={
+                    selected
+                      ? { background: couleurBtn, borderColor: couleurBtn }
+                      : { background: bgFond }
+                  }
                   className={
                     "text-[10px] px-2.5 py-1.5 rounded-full font-bold border " +
-                    (selected
-                      ? "bg-[#6C3CE0] text-white border-[#6C3CE0]"
-                      : "bg-[#FFFBF0]")
+                    (selected ? "text-white" : "")
                   }
                 >
                   {a.label || a.titre}
@@ -252,9 +287,12 @@ export default function ProductForm({
       </div>
 
       {estGrossiste && modeGros ? (
-        <p className="text-[10px] text-gray-500 bg-[#FFFBF0] rounded-xl p-2.5">
-          👇 N&apos;oublie pas de remplir ton <b>Prix gros</b> juste en bas,
-          sinon ton produit sera vendu seulement au détail.
+        <p
+          style={{ background: bgFond }}
+          className="text-[10px] text-gray-500 rounded-xl p-2.5"
+        >
+          👇 N&apos;oubliez pas de remplir votre <b>Prix gros</b> juste en bas,
+          sinon votre produit sera vendu seulement au détail.
         </p>
       ) : null}
     </div>
