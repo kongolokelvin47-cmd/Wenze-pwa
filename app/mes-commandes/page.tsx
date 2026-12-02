@@ -3,17 +3,28 @@
 import { useEffect, useState, useMemo, useCallback } from "react";
 import Link from "next/link";
 import { lireSession, cle9 } from "@/lib/connexion";
-import { getCategorieById, normalizeCategorie } from "@/lib/categories";
 import {
-  TAUX_CDF,
+  getCategorieById,
+  normalizeCategorie,
+  normalizeTypeCompte,
+  type TypeCompteWenze,
+} from "@/lib/categories";
+import {
   FREEMIUM,
   MAX_ANNONCES_ACTIVES,
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
   toCDFString,
   toCDF,
   usd,
   isCompteCache,
   checkFreemiumWenze,
 } from "@/lib/paiement";
+import {
+  supabase,
+  notifierFluxDG,
+  hydraterDepuisSupabase,
+} from "@/lib/supabase";
 
 export const dynamic = "force-dynamic";
 
@@ -121,6 +132,27 @@ function lireConfigPublique(): Record<string, any> {
   }
 }
 
+function readDesignPerso(): any {
+  try {
+    if (typeof window === "undefined") return {};
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "20px",
+    };
+  } catch {
+    return {};
+  }
+}
+
 function safeParseList(key: string): any[] {
   try {
     if (typeof window === "undefined") return [];
@@ -132,53 +164,87 @@ function safeParseList(key: string): any[] {
   }
 }
 
-function tracerCommandeJournal(
-  action: "COMMANDE_CONTACT_WA",
-  acteurWa: string,
-  roleActuel: string,
+function getOwnerKeyFromUser(userObj: any): string {
+  if (!userObj) return "";
+  const wa = String(
+    userObj.ownerWhatsapp ||
+      userObj.whatsapp ||
+      userObj.phone_e164 ||
+      userObj.telephone ||
+      ""
+  )
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+/, "");
+  const id = String(userObj.id || userObj.uid || userObj.email || "")
+    .trim()
+    .toLowerCase();
+  return wa || id || "";
+}
+
+function pousserNotificationCommande(
+  userObj: any,
+  typeCompte: TypeCompteWenze,
   detail?: string,
   messageHumain?: string
 ) {
   try {
     if (typeof window === "undefined") return;
-    const arr = safeParseList("wenze_journal");
-    arr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action,
-      acteurWhatsapp: acteurWa,
-      detail: detail || "",
-      createdAt: new Date().toISOString(),
-    });
-    localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
-
-    const prevAct = safeParseList("wenze_journal_activite");
+    const acteurWa = cle9(
+      userObj?.ownerWhatsapp || userObj?.whatsapp || userObj?.telephone || ""
+    );
     const msg =
       messageHumain || `Contact WhatsApp commande ${detail || ""}`.trim();
-    const last = prevAct[0];
-    if (
-      !last ||
-      last.message !== msg ||
-      Date.now() - Number(last.ts || 0) >= 4000
-    ) {
-      const entry = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        ts: Date.now(),
-        date: new Date().toLocaleString("fr-FR", {
-          day: "2-digit",
-          month: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        role: roleActuel || "client",
-        type: "contact",
-        message: msg,
-      };
-      localStorage.setItem(
-        "wenze_journal_activite",
-        JSON.stringify([entry, ...prevAct].slice(0, 60))
-      );
-      window.dispatchEvent(new Event("wenze-update"));
+    const owner = getOwnerKeyFromUser(userObj);
+
+    if (owner) {
+      const key = `wenze_notifications_perso_${owner}`;
+      const prev = safeParseList(key);
+      const last = prev[0];
+      if (
+        !last ||
+        last.message !== msg ||
+        Date.now() - Number(last.ts || 0) >= 4000
+      ) {
+        const entry = {
+          id: `notif_cmd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          ownerKey: owner,
+          ts: Date.now(),
+          date: new Date().toLocaleString("fr-FR", {
+            day: "2-digit",
+            month: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          titre: "Commandes WENZE",
+          role: typeCompte,
+          type: "contact",
+          message: msg,
+          lu: false,
+        };
+        localStorage.setItem(key, JSON.stringify([entry, ...prev].slice(0, 60)));
+
+        if (supabase?.from) {
+          void supabase
+            .from("notifications_perso")
+            .insert({
+              owner_key: owner,
+              titre: "Commandes WENZE",
+              message: msg,
+              lu: false,
+            })
+            .then(() => {});
+        }
+      }
     }
+
+    notifierFluxDG("boutique", msg, {
+      whatsapp: acteurWa,
+      typeCompte,
+      detail: detail || "",
+    });
+
+    window.dispatchEvent(new Event("wenze-notifications-update"));
+    window.dispatchEvent(new Event("wenze-update"));
   } catch {}
 }
 
@@ -201,18 +267,33 @@ export default function MesCommandesPage() {
   const [sens, setSens] = useState<"achat" | "vente" | "tout">("achat");
   const [moi, setMoi] = useState<any>(null);
   const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || 2300)
+  );
   const [syncTick, setSyncTick] = useState(0);
 
-  const monRole = String(moi?.role || "client").toLowerCase();
+  const monTypeCompte: TypeCompteWenze = normalizeTypeCompte(
+    moi?.typeCompte ||
+      moi?.type_compte ||
+      moi?.role ||
+      (moi?.estGrossiste
+        ? "grossiste"
+        : moi?.estPrestataire
+        ? "prestataire"
+        : moi?.estVendeur
+        ? "detail"
+        : "acheteur")
+  );
   const jeSuisDG =
     moi?.roleAdmin === "dg" ||
-    monRole === "dg" ||
+    String(moi?.role || "").toLowerCase() === "dg" ||
     Boolean(moi?.dgSessionActive);
-  const jePeuxVoirGros = monRole === "grossiste" || jeSuisDG;
+  const jePeuxVoirGros = monTypeCompte === "grossiste" || jeSuisDG;
   const jePeuxVendre =
-    monRole === "vendeur" ||
-    monRole === "grossiste" ||
-    monRole === "prestataire" ||
+    monTypeCompte === "detail" ||
+    monTypeCompte === "grossiste" ||
+    monTypeCompte === "prestataire" ||
     jeSuisDG;
 
   const totalUSDOrder = useCallback(
@@ -238,9 +319,20 @@ export default function MesCommandesPage() {
   );
 
   useEffect(() => {
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) await chargerConfigTarifsDepuisSupabase(supabase);
+      } catch {}
+    })();
+  }, []);
+
+  useEffect(() => {
     try {
       if (typeof window === "undefined") return;
       setCfgPublique(lireConfigPublique());
+      setDesign(readDesignPerso());
+      setTauxActif(Number(getTauxCDFActif() || 2300));
 
       const session: any = lireSession();
       const moiRawStr = localStorage.getItem("wenze_user");
@@ -383,14 +475,19 @@ export default function MesCommandesPage() {
       setLoading(false);
     }
   }, [syncTick]);
-            useEffect(() => {
+
+  useEffect(() => {
     if (typeof window === "undefined") return;
     const onSync = () => setSyncTick((t) => t + 1);
     window.addEventListener("storage", onSync);
     window.addEventListener("wenze-update", onSync);
+    window.addEventListener("wenze-design-update", onSync);
+    window.addEventListener("wenze-tarifs-update", onSync);
     return () => {
       window.removeEventListener("storage", onSync);
       window.removeEventListener("wenze-update", onSync);
+      window.removeEventListener("wenze-design-update", onSync);
+      window.removeEventListener("wenze-tarifs-update", onSync);
     };
   }, []);
 
@@ -447,19 +544,29 @@ export default function MesCommandesPage() {
   const nbAchats = orders.filter((o) => o._sens === "achat").length;
   const nbVentes = orders.filter((o) => o._sens === "vente").length;
 
+  const bgCouleur = design.couleurFond || "#FFFBF0";
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "16px";
+
   if (loading) {
     return (
-      <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-6">
+      <div
+        style={{ background: bgCouleur }}
+        className="max-w-[430px] mx-auto min-h-screen p-6"
+      >
         <div className="h-24 bg-white border rounded-2xl animate-pulse" />
         <p className="text-[11px] text-gray-400 mt-3">
-          Chargement des commandes • 0 % commission • Taux {TAUX_CDF} CDF/$
+          Chargement des commandes • 0 % commission • Taux {tauxActif} CDF/$
         </p>
       </div>
     );
   }
 
   return (
-    <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] pb-24">
+    <div
+      style={{ background: bgCouleur }}
+      className="max-w-[430px] mx-auto min-h-screen pb-24"
+    >
       <header className="sticky top-0 bg-white/95 backdrop-blur z-20 p-4 border-b">
         <div className="flex items-center gap-3">
           <Link
@@ -474,10 +581,13 @@ export default function MesCommandesPage() {
             </h1>
             <p className="text-[10px] text-gray-500 truncate">
               {orders.length}/{PLAFOND_ACTIVES} max • 0 % commission • Taux{" "}
-              {TAUX_CDF} CDF/$
+              {tauxActif} CDF/$
             </p>
           </div>
-          <span className="text-[10px] bg-black text-white px-2.5 py-1 rounded-full font-bold shrink-0">
+          <span
+            style={{ background: couleurBtn }}
+            className="text-[10px] text-white px-2.5 py-1 rounded-full font-bold shrink-0"
+          >
             {filtered.length}
           </span>
         </div>
@@ -487,9 +597,14 @@ export default function MesCommandesPage() {
             <button
               type="button"
               onClick={() => setSens("achat")}
+              style={
+                sens === "achat"
+                  ? { background: couleurBtn, borderColor: couleurBtn }
+                  : undefined
+              }
               className={`flex-1 py-2 rounded-full font-black text-[11px] border-2 ${
                 sens === "achat"
-                  ? "bg-black text-white border-black"
+                  ? "text-white"
                   : "bg-white border-gray-200"
               }`}
             >
@@ -498,9 +613,14 @@ export default function MesCommandesPage() {
             <button
               type="button"
               onClick={() => setSens("vente")}
+              style={
+                sens === "vente"
+                  ? { background: couleurBtn, borderColor: couleurBtn }
+                  : undefined
+              }
               className={`flex-1 py-2 rounded-full font-black text-[11px] border-2 ${
                 sens === "vente"
-                  ? "bg-black text-white border-black"
+                  ? "text-white"
                   : "bg-white border-gray-200"
               }`}
             >
@@ -509,9 +629,14 @@ export default function MesCommandesPage() {
             <button
               type="button"
               onClick={() => setSens("tout")}
+              style={
+                sens === "tout"
+                  ? { background: couleurBtn, borderColor: couleurBtn }
+                  : undefined
+              }
               className={`px-3.5 py-2 rounded-full font-black text-[11px] border-2 ${
                 sens === "tout"
-                  ? "bg-black text-white border-black"
+                  ? "text-white"
                   : "bg-white border-gray-200"
               }`}
             >
@@ -541,9 +666,14 @@ export default function MesCommandesPage() {
               key={c.id}
               type="button"
               onClick={() => setFilterStatus(c.id as any)}
+              style={
+                filterStatus === c.id
+                  ? { background: couleurBtn, borderColor: couleurBtn }
+                  : undefined
+              }
               className={`whitespace-nowrap py-2 px-4 rounded-full font-black text-[11px] border-2 ${
                 filterStatus === c.id
-                  ? "bg-black text-white border-black"
+                  ? "text-white"
                   : "bg-white border-gray-200"
               }`}
             >
@@ -561,14 +691,17 @@ export default function MesCommandesPage() {
             puis <b>is_visible = false</b> • Tarif min : <b>{usd(1)}</b>
           </span>
           <span className="bg-white text-black px-2 py-0.5 rounded-full font-black shrink-0">
-            {TAUX_CDF}
+            {tauxActif}
           </span>
         </div>
       </header>
 
       <div className="p-3 space-y-3">
         {filtered.length === 0 ? (
-          <div className="mt-6 bg-white border-2 border-dashed rounded-2xl p-8 text-center">
+          <div
+            style={{ borderRadius: rayonCarte }}
+            className="mt-6 bg-white border-2 border-dashed p-8 text-center"
+          >
             <p className="text-4xl">📦</p>
             <p className="font-black mt-2 text-[13px]">
               {search || filterStatus !== "all"
@@ -578,12 +711,13 @@ export default function MesCommandesPage() {
                 : "Aucune commande pour le moment"}
             </p>
             <p className="text-[11px] text-gray-500 mt-1">
-              0 % commission • Taux {TAUX_CDF} CDF/$ • Contact direct
+              0 % commission • Taux {tauxActif} CDF/$ • Contact direct
               WhatsApp
             </p>
             <Link
               href="/"
-              className="mt-4 inline-block bg-black text-white px-6 py-3 rounded-full font-black text-[12px]"
+              style={{ background: couleurBtn }}
+              className="mt-4 inline-block text-white px-6 py-3 rounded-full font-black text-[12px]"
             >
               Retour à l&apos;accueil
             </Link>
@@ -605,7 +739,8 @@ export default function MesCommandesPage() {
             return (
               <div
                 key={o.id}
-                className={`bg-white rounded-2xl border overflow-hidden ${
+                style={{ borderRadius: rayonCarte }}
+                className={`bg-white border overflow-hidden ${
                   o._vendeurCache
                     ? "opacity-75 border-dashed"
                     : "shadow-sm hover:shadow-md"
@@ -692,10 +827,9 @@ export default function MesCommandesPage() {
                       target="_blank"
                       rel="noopener noreferrer"
                       onClick={() =>
-                        tracerCommandeJournal(
-                          "COMMANDE_CONTACT_WA",
-                          cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
-                          monRole,
+                        pousserNotificationCommande(
+                          moi,
+                          monTypeCompte,
                           `#${o.id}`,
                           `Contact WhatsApp commande #${o.id} (${o.titre || "Article"})`
                         )
