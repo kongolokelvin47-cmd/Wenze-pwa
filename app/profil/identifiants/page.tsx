@@ -7,61 +7,111 @@ import {
   supabase,
   syncCompteVersSupabase,
   notifierFluxDG,
+  hydraterDepuisSupabase,
 } from "@/lib/supabase";
 import { lireSession, cle9 } from "@/lib/connexion";
+import {
+  normalizeTypeCompte,
+  getTypeCompteMeta,
+  type TypeCompteWenze,
+} from "@/lib/categories";
+import { getTauxCDFActif, chargerConfigTarifsDepuisSupabase } from "@/lib/paiement";
 
 export const dynamic = "force-dynamic";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
-function tracerIdentiteJournal(
+function getOwnerKey(userObj: any): string {
+  if (!userObj) return "";
+  const wa = String(
+    userObj?.ownerWhatsapp ||
+      userObj?.whatsapp ||
+      userObj?.phone_e164 ||
+      userObj?.telephone ||
+      ""
+  )
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+/, "");
+  const id = String(userObj?.id || userObj?.uid || userObj?.email || "")
+    .trim()
+    .toLowerCase();
+  return wa || id || "";
+}
+
+function readDesignPerso(): any {
+  try {
+    if (typeof window === "undefined") return {};
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      couleur: theme?.main || pub?.couleur || cfg?.couleur || "#6C3CE0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "20px",
+    };
+  } catch {
+    return {};
+  }
+}
+
+function pousserNotificationIdentite(
   message: string,
-  role: string,
+  typeCompte: TypeCompteWenze,
   wa: string,
   userObj?: any
 ) {
   try {
     if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_journal");
-    const list = raw ? JSON.parse(raw) : [];
-    const arr = Array.isArray(list) ? list : [];
-    arr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action: "IDENTITE_MISE_A_JOUR",
-      role,
-      acteurWhatsapp: wa,
-      detail: message,
-      createdAt: new Date().toISOString(),
-    });
-    localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
+    const owner = getOwnerKey(userObj || { whatsapp: wa });
+    if (owner) {
+      const key = `wenze_notifications_perso_${owner}`;
+      const rawPerso = localStorage.getItem(key);
+      const listPerso = rawPerso ? JSON.parse(rawPerso) : [];
+      const arrPerso = Array.isArray(listPerso) ? listPerso : [];
+      arrPerso.unshift({
+        id: `notif_id_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        ownerKey: owner,
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        titre: "Sécurité & Identifiants WENZE",
+        role: typeCompte,
+        type: "compte",
+        message,
+        lu: false,
+      });
+      localStorage.setItem(key, JSON.stringify(arrPerso.slice(0, 60)));
 
-    const actRaw = localStorage.getItem("wenze_journal_activite");
-    const actList = actRaw ? JSON.parse(actRaw) : [];
-    const prev = Array.isArray(actList) ? actList : [];
-    prev.unshift({
-      id: "act_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      ts: Date.now(),
-      date: new Date().toLocaleString("fr-FR", {
-        day: "2-digit",
-        month: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
-      role: role || "client",
-      type: "identite",
-      message,
-    });
-    localStorage.setItem(
-      "wenze_journal_activite",
-      JSON.stringify(prev.slice(0, 60))
-    );
+      if (supabase?.from) {
+        void supabase
+          .from("notifications_perso")
+          .insert({
+            owner_key: owner,
+            titre: "Sécurité & Identifiants WENZE",
+            message,
+            lu: false,
+          })
+          .then(() => {});
+      }
+    }
 
     notifierFluxDG("compte", message, {
       whatsapp: wa,
-      role: role || "client",
+      typeCompte,
       email: userObj?.email || "",
     });
 
+    window.dispatchEvent(new Event("wenze-notifications-update"));
     window.dispatchEvent(new Event("wenze-update"));
   } catch {}
 }
@@ -78,16 +128,43 @@ export default function IdentifiantsProfilPage() {
   const [loading, setLoading] = useState(false);
   const [erreur, setErreur] = useState("");
   const [succes, setSucces] = useState("");
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || 2300)
+  );
 
   useEffect(() => {
+    const syncDesign = () => {
+      setDesign(readDesignPerso());
+      setTauxActif(Number(getTauxCDFActif() || 2300));
+    };
+    syncDesign();
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) await chargerConfigTarifsDepuisSupabase(supabase);
+        syncDesign();
+      } catch {}
+    })();
+
+    window.addEventListener("wenze-design-update", syncDesign);
+    window.addEventListener("wenze-tarifs-update", syncDesign);
+    window.addEventListener("storage", syncDesign);
+
     const s: any = lireSession();
     if (s) {
       setSession(s);
-      setPhoneInput(cle9(s.ownerWhatsapp || s.whatsapp || ""));
+      setPhoneInput(cle9(s.ownerWhatsapp || s.whatsapp || s.telephone || ""));
       setEmailInput(s.email || "");
     } else {
       setMode("recover_phone");
     }
+
+    return () => {
+      window.removeEventListener("wenze-design-update", syncDesign);
+      window.removeEventListener("wenze-tarifs-update", syncDesign);
+      window.removeEventListener("storage", syncDesign);
+    };
   }, []);
 
   useEffect(() => {
@@ -107,7 +184,9 @@ export default function IdentifiantsProfilPage() {
     if (nextMode === "recover_phone") {
       setPhoneInput("");
     } else if (session) {
-      setPhoneInput(cle9(session.ownerWhatsapp || session.whatsapp || ""));
+      setPhoneInput(
+        cle9(session.ownerWhatsapp || session.whatsapp || session.telephone || "")
+      );
     }
   };
 
@@ -145,7 +224,9 @@ export default function IdentifiantsProfilPage() {
 
       setCodeSent(true);
       setCooldown(60);
-      setSucces(`Code à 6 chiffres envoyé sur ${emailClean} (expire dans 5 min).`);
+      setSucces(
+        `Code à 6 chiffres envoyé sur ${emailClean} (expire dans 5 min).`
+      );
     } catch (e: any) {
       setErreur(e?.message || "Erreur lors de l'envoi.");
     } finally {
@@ -194,6 +275,12 @@ export default function IdentifiantsProfilPage() {
         } catch {}
       }
 
+      const typeCompteActuel: TypeCompteWenze = normalizeTypeCompte(
+        session?.typeCompte ||
+          session?.type_compte ||
+          (payload?.profile?.role === "vendor" ? "detail" : session?.role)
+      );
+
       const now = new Date().toISOString();
       const updatedUser = {
         ...(session || {}),
@@ -203,14 +290,15 @@ export default function IdentifiantsProfilPage() {
         telephone: waDigits,
         phone_e164: `+243${waDigits}`,
         email: emailClean,
+        typeCompte: typeCompteActuel,
+        type_compte: typeCompteActuel,
         role:
-          payload?.profile?.role === "vendor"
+          typeCompteActuel === "acheteur"
+            ? "client"
+            : typeCompteActuel === "detail"
             ? "vendeur"
-            : session?.role || "client",
-        user_type:
-          payload?.profile?.role === "vendor"
-            ? "vendeur"
-            : session?.user_type || "client",
+            : typeCompteActuel,
+        user_type: typeCompteActuel,
         whatsapp_verified: true,
         updatedAt: now,
       };
@@ -239,11 +327,11 @@ export default function IdentifiantsProfilPage() {
       setSession(updatedUser);
       void syncCompteVersSupabase(updatedUser);
 
-      tracerIdentiteJournal(
+      pousserNotificationIdentite(
         mode === "link_email"
           ? `Gmail lié (${emailClean}) au WhatsApp +243${waDigits}`
           : `Compte récupéré via ${emailClean} • nouveau WhatsApp +243${waDigits}`,
-        updatedUser.role,
+        typeCompteActuel,
         waDigits,
         updatedUser
       );
@@ -253,7 +341,11 @@ export default function IdentifiantsProfilPage() {
       setCodeOtp("");
 
       if (mode === "recover_phone") {
-        setTimeout(() => router.push("/"), 900);
+        setTimeout(
+          () =>
+            router.push(typeCompteActuel === "acheteur" ? "/acheteur" : "/profil"),
+          900
+        );
       }
     } catch (e: any) {
       setErreur(e?.message || "Erreur lors de la validation.");
@@ -262,10 +354,21 @@ export default function IdentifiantsProfilPage() {
     }
   };
 
+  const bgCouleur = design.couleurFond || "#FFFBF0";
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "16px";
+  const metaCompte = session
+    ? getTypeCompteMeta(
+        normalizeTypeCompte(
+          session?.typeCompte || session?.type_compte || session?.role
+        )
+      )
+    : null;
+
   return (
     <div
       className="max-w-[430px] mx-auto min-h-screen pb-16"
-      style={{ background: "var(--wenze-bg, #FFFBF0)" }}
+      style={{ background: bgCouleur }}
     >
       <header className="sticky top-0 bg-white/95 backdrop-blur z-20 p-4 border-b flex items-center gap-3">
         <Link
@@ -274,14 +377,19 @@ export default function IdentifiantsProfilPage() {
         >
           ←
         </Link>
-        <div>
-          <h1 className="font-black text-[15px]">
-            Sécurité & Identifiants Wenze
+        <div className="flex-1 min-w-0">
+          <h1 className="font-black text-[15px] truncate">
+            Sécurité &amp; Identifiants Wenze
           </h1>
           <p className="text-[10px] text-gray-500">
-            Lier un Gmail ou récupérer un numéro WhatsApp perdu
+            Gmail &amp; WhatsApp • Taux {tauxActif} CDF/$
           </p>
         </div>
+        {metaCompte ? (
+          <span className="text-[9px] font-black bg-gray-100 px-2.5 py-1 rounded-full shrink-0">
+            {metaCompte.icon} {metaCompte.label}
+          </span>
+        ) : null}
       </header>
 
       <div className="p-4 space-y-4">
@@ -289,8 +397,9 @@ export default function IdentifiantsProfilPage() {
           <button
             type="button"
             onClick={() => basculerMode("link_email")}
+            style={mode === "link_email" ? { background: couleurBtn } : undefined}
             className={`flex-1 py-2 rounded-full text-xs font-black ${
-              mode === "link_email" ? "bg-black text-white" : "text-gray-600"
+              mode === "link_email" ? "text-white" : "text-gray-600"
             }`}
           >
             Lier / Changer Gmail
@@ -298,15 +407,21 @@ export default function IdentifiantsProfilPage() {
           <button
             type="button"
             onClick={() => basculerMode("recover_phone")}
+            style={
+              mode === "recover_phone" ? { background: couleurBtn } : undefined
+            }
             className={`flex-1 py-2 rounded-full text-xs font-black ${
-              mode === "recover_phone" ? "bg-black text-white" : "text-gray-600"
+              mode === "recover_phone" ? "text-white" : "text-gray-600"
             }`}
           >
             Numéro perdu
           </button>
         </div>
 
-        <div className="bg-white border rounded-2xl p-4 space-y-3">
+        <div
+          style={{ borderRadius: rayonCarte }}
+          className="bg-white border p-4 space-y-3"
+        >
           <p className="text-xs text-gray-600 leading-relaxed">
             {mode === "link_email"
               ? "Associe ou modifie ton adresse Gmail sur ton numéro WhatsApp actuel pour recevoir tes codes OTP."
@@ -388,7 +503,8 @@ export default function IdentifiantsProfilPage() {
               type="button"
               onClick={() => void demanderCode()}
               disabled={loading || cooldown > 0}
-              className="w-full bg-black text-white rounded-xl py-3.5 text-sm font-black disabled:opacity-50"
+              style={{ background: couleurBtn }}
+              className="w-full text-white rounded-xl py-3.5 text-sm font-black disabled:opacity-50"
             >
               {loading
                 ? "Envoi..."
@@ -402,7 +518,8 @@ export default function IdentifiantsProfilPage() {
                 type="button"
                 onClick={() => void confirmerChangement()}
                 disabled={loading}
-                className="w-full bg-black text-white rounded-xl py-3.5 text-sm font-black disabled:opacity-50"
+                style={{ background: couleurBtn }}
+                className="w-full text-white rounded-xl py-3.5 text-sm font-black disabled:opacity-50"
               >
                 {loading ? "Validation..." : "Confirmer le code à 6 chiffres"}
               </button>
