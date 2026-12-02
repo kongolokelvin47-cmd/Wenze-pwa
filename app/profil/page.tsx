@@ -14,6 +14,8 @@ import { compresserImage } from "@/lib/images";
 import {
   toCDFString,
   usd,
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
   verifierAbonnement,
   libererPlace,
   MAX_ANNONCES_ACTIVES,
@@ -24,27 +26,29 @@ import {
   syncCompteVersSupabase,
   syncPublicationVersSupabase,
   notifierFluxDG,
+  hydraterDepuisSupabase,
 } from "@/lib/supabase";
+import {
+  normalizeTypeCompte,
+  getTypeCompteMeta,
+  type TypeCompteWenze,
+} from "@/lib/categories";
 import { EditForm, CartesEtat, InvitationsCard } from "./profil-parts";
 
 export const dynamic = "force-dynamic";
 
 const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
 
-const BADGE_ROLE: Record<string, string> = {
-  client: "👤 CLIENT",
-  vendeur: "🛍️ BOUTIQUE",
-  grossiste: "🏭 GROSSISTE",
-  prestataire: "🔧 PRESTATAIRE",
-};
-
-interface EntreeJournal {
+interface EntreeNotificationPerso {
   id: string;
+  ownerKey?: string;
   ts?: number;
   date: string;
+  titre?: string;
   role: string;
   type: "navigation" | "panier" | "annonce" | "contact" | "compte";
   message: string;
+  lu?: boolean;
 }
 
 function lireListe(cle: string): any[] {
@@ -64,6 +68,50 @@ function ecrireListe(cle: string, val: any[]): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+function getOwnerKey(userObj: any): string {
+  if (!userObj) return "";
+  const wa = String(
+    userObj?.ownerWhatsapp ||
+      userObj?.whatsapp ||
+      userObj?.phone_e164 ||
+      userObj?.telephone ||
+      ""
+  )
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+/, "");
+  const id = String(userObj?.id || userObj?.uid || userObj?.email || "")
+    .trim()
+    .toLowerCase();
+  return wa || id || "";
+}
+
+function notifPersoStorageKey(userObj: any): string {
+  const owner = getOwnerKey(userObj);
+  return owner ? `wenze_notifications_perso_${owner}` : "";
+}
+
+function readDesignPerso(): any {
+  try {
+    if (typeof window === "undefined") return {};
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      couleur: theme?.main || pub?.couleur || cfg?.couleur || "#6C3CE0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "24px",
+    };
+  } catch {
+    return {};
   }
 }
 
@@ -93,10 +141,14 @@ export default function ProfilPage() {
   const [demandes, setDemandes] = useState<any[]>([]);
   const [mesServices, setMesServices] = useState<any[]>([]);
   const [panierCount, setPanierCount] = useState(0);
-  const [journal, setJournal] = useState<EntreeJournal[]>([]);
-  const [filtreJournal, setFiltreJournal] = useState<string>("tous");
+  const [notifsPerso, setNotifsPerso] = useState<EntreeNotificationPerso[]>([]);
+  const [filtreNotif, setFiltreNotif] = useState<string>("tous");
   const [edition, setEdition] = useState(false);
   const [toast, setToast] = useState("");
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || 2300)
+  );
 
   useEffect(() => {
     return () => {
@@ -110,15 +162,30 @@ export default function ProfilPage() {
     toastTimerRef.current = setTimeout(() => setToast(""), 3000);
   }, []);
 
-  const enregistrerJournal = useCallback(
+  const pousserNotificationPerso = useCallback(
     (
-      type: EntreeJournal["type"],
+      type: EntreeNotificationPerso["type"],
       message: string,
-      roleActuel?: string
+      roleActuel?: string,
+      userOverride?: any
     ) => {
-      const prev = lireListe("wenze_journal_activite") as EntreeJournal[];
-      const entry: EntreeJournal = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      const targetUser = userOverride || compte || lireSession();
+      const key = notifPersoStorageKey(targetUser);
+      const owner = getOwnerKey(targetUser);
+      if (!key || !owner) return;
+
+      const prev = lireListe(key) as EntreeNotificationPerso[];
+      const titreMap: Record<EntreeNotificationPerso["type"], string> = {
+        navigation: "Navigation WENZE",
+        panier: "Panier WENZE",
+        annonce: "Annonce & Catalogue",
+        contact: "Contact WENZE",
+        compte: "Mise à jour compte",
+      };
+
+      const entry: EntreeNotificationPerso = {
+        id: `notif_${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        ownerKey: owner,
         ts: Date.now(),
         date: new Date().toLocaleString("fr-FR", {
           day: "2-digit",
@@ -126,55 +193,82 @@ export default function ProfilPage() {
           hour: "2-digit",
           minute: "2-digit",
         }),
-        role: roleActuel || String(compte?.role || "client"),
+        titre: titreMap[type],
+        role: roleActuel || String(targetUser?.typeCompte || targetUser?.role || "acheteur"),
         type,
         message,
+        lu: false,
       };
+
       const next = [entry, ...prev].slice(0, 60);
-      ecrireListe("wenze_journal_activite", next);
-      setJournal(next);
+      ecrireListe(key, next);
+      setNotifsPerso(next);
+
+      if (supabase?.from) {
+        void supabase
+          .from("notifications_perso")
+          .insert({
+            owner_key: owner,
+            titre: entry.titre,
+            message,
+            lu: false,
+          })
+          .then(() => {});
+      }
+      window.dispatchEvent(new Event("wenze-notifications-update"));
     },
-    [compte?.role]
+    [compte]
   );
 
-  const chargerTout = useCallback(
-    (sessionCourante?: any) => {
-      const s: any = sessionCourante || lireSession();
-      if (!s) return null;
-      setCompte(s);
-      try {
-        setAb(verifierAbonnement());
-      } catch {}
+  const chargerTout = useCallback((sessionCourante?: any) => {
+    setDesign(readDesignPerso());
+    setTauxActif(Number(getTauxCDFActif() || 2300));
+    const s: any = sessionCourante || lireSession();
+    if (!s) return null;
+    setCompte(s);
+    try {
+      setAb(verifierAbonnement());
+    } catch {}
 
-      const k = cle9(s.ownerWhatsapp || s.whatsapp);
-      setAnnonces(
-        lireListe("wenze_annonces_list")
-          .filter(
-            (a: any) => cle9(a.ownerWhatsapp || a.whatsapp || a.userId) === k
-          )
-          .sort((a: any, b: any) => temps(b) - temps(a))
+    const k = cle9(s.ownerWhatsapp || s.whatsapp || s.telephone);
+    setAnnonces(
+      lireListe("wenze_annonces_list")
+        .filter(
+          (a: any) =>
+            k && cle9(a.ownerWhatsapp || a.whatsapp || a.userId) === k
+        )
+        .sort((a: any, b: any) => temps(b) - temps(a))
+    );
+    setDemandes(
+      lireListe("wenze_demandes_list")
+        .filter(
+          (d: any) =>
+            k && cle9(d.prestataireWa || d.prestataireWhatsapp) === k
+        )
+        .sort((a: any, b: any) => temps(b) - temps(a))
+    );
+    setMesServices(
+      lireListe("wenze_services_list")
+        .filter(
+          (sv: any) =>
+            k && cle9(sv.ownerWhatsapp || sv.whatsapp || sv.userId) === k
+        )
+        .sort((a: any, b: any) => temps(b) - temps(a))
+    );
+    setPanierCount(lireListe("wenze_panier").length);
+
+    const key = notifPersoStorageKey(s);
+    const owner = getOwnerKey(s);
+    if (key && owner) {
+      const items = (lireListe(key) as EntreeNotificationPerso[]).filter(
+        (item) => !item.ownerKey || item.ownerKey === owner
       );
-      setDemandes(
-        lireListe("wenze_demandes_list")
-          .filter(
-            (d: any) => cle9(d.prestataireWa || d.prestataireWhatsapp) === k
-          )
-          .sort((a: any, b: any) => temps(b) - temps(a))
-      );
-      setMesServices(
-        lireListe("wenze_services_list")
-          .filter(
-            (sv: any) =>
-              cle9(sv.ownerWhatsapp || sv.whatsapp || sv.userId) === k
-          )
-          .sort((a: any, b: any) => temps(b) - temps(a))
-      );
-      setPanierCount(lireListe("wenze_panier").length);
-      setJournal(lireListe("wenze_journal_activite") as EntreeJournal[]);
-      return s;
-    },
-    []
-  );
+      setNotifsPerso(items);
+    } else {
+      setNotifsPerso([]);
+    }
+    return s;
+  }, []);
 
   useEffect(() => {
     const s = chargerTout();
@@ -183,20 +277,33 @@ export default function ProfilPage() {
       return;
     }
 
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) {
+          await chargerConfigTarifsDepuisSupabase(supabase);
+        }
+        chargerTout();
+      } catch {}
+    })();
+
     const sync = () => {
       chargerTout();
     };
     window.addEventListener("storage", sync);
     window.addEventListener("wenze-update", sync);
+    window.addEventListener("wenze-design-update", sync);
     window.addEventListener("wenze-tarifs-update", sync);
+    window.addEventListener("wenze-notifications-update", sync);
     return () => {
       window.removeEventListener("storage", sync);
       window.removeEventListener("wenze-update", sync);
+      window.removeEventListener("wenze-design-update", sync);
       window.removeEventListener("wenze-tarifs-update", sync);
+      window.removeEventListener("wenze-notifications-update", sync);
     };
   }, [chargerTout, router]);
 
-  // Synchronisation Supabase temps réel (annonces, boutiques/clients, paiements)
   useEffect(() => {
     if (!supabase || !compte) return;
     const ch = supabase
@@ -233,10 +340,11 @@ export default function ProfilPage() {
       if (r?.ok) {
         setCompte(r.compte);
         void syncCompteVersSupabase(r.compte);
-        enregistrerJournal(
+        pousserNotificationPerso(
           "compte",
           "Photo de profil mise à jour",
-          r.compte?.role
+          r.compte?.typeCompte || r.compte?.role,
+          r.compte
         );
         afficher("Photo mise à jour");
       } else {
@@ -285,7 +393,7 @@ export default function ProfilPage() {
       try {
         setAb(verifierAbonnement());
       } catch {}
-      enregistrerJournal(
+      pousserNotificationPerso(
         "annonce",
         `Annonce supprimée : "${cible?.titre || `#${id}`}"`
       );
@@ -312,7 +420,7 @@ export default function ProfilPage() {
         `Service supprimé : "${cible?.titre || cible?.activite || `#${id}`}"`,
         { serviceId: id }
       );
-      enregistrerJournal(
+      pousserNotificationPerso(
         "annonce",
         `Service supprimé : "${cible?.titre || cible?.activite || `#${id}`}"`
       );
@@ -323,10 +431,12 @@ export default function ProfilPage() {
     }
   };
 
-  const viderJournal = () => {
-    ecrireListe("wenze_journal_activite", []);
-    setJournal([]);
-    afficher("Journal d'activité effacé");
+  const viderNotifsPerso = () => {
+    const key = notifPersoStorageKey(compte);
+    if (!key) return;
+    ecrireListe(key, []);
+    setNotifsPerso([]);
+    afficher("Notifications personnelles effacées");
   };
 
   const sortir = () => {
@@ -342,26 +452,35 @@ export default function ProfilPage() {
     const recommandeesCount = annonces.filter(
       (a: any) => a.recommandeParDG === true
     ).length;
-    const evenementsJournal = journal.length;
+    const evenementsNotifs = notifsPerso.length;
 
     return {
       valeurCatalogueUsd,
       recommandeesCount,
-      evenementsJournal,
+      evenementsNotifs,
       servicesCount: mesServices.length,
       demandesCount: demandes.length,
       panierCount,
     };
-  }, [annonces, mesServices.length, demandes.length, panierCount, journal.length]);
+  }, [
+    annonces,
+    mesServices.length,
+    demandes.length,
+    panierCount,
+    notifsPerso.length,
+  ]);
 
-  const journalFiltre = useMemo(() => {
-    if (filtreJournal === "tous") return journal;
-    return journal.filter((e) => e.type === filtreJournal);
-  }, [journal, filtreJournal]);
+  const notifsFiltrees = useMemo(() => {
+    if (filtreNotif === "tous") return notifsPerso;
+    return notifsPerso.filter((e) => e.type === filtreNotif);
+  }, [notifsPerso, filtreNotif]);
 
   if (!compte) {
     return (
-      <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-6">
+      <div
+        className="max-w-[430px] mx-auto min-h-screen p-6"
+        style={{ background: design.couleurFond || "#FFFBF0" }}
+      >
         <div className="h-28 bg-white border rounded-2xl animate-pulse" />
       </div>
     );
@@ -379,24 +498,29 @@ export default function ProfilPage() {
   const libres =
     ab && ab.placesRestantes !== undefined ? ab.placesRestantes : null;
 
-  const role = String(compte.role || "client").toLowerCase();
-  const estClient = role === "client";
-  const estVendeur = role === "vendeur";
-  const estGrossiste = role === "grossiste";
-  const estPrestataire = role === "prestataire";
-  const estVendeurOuGrossiste = estVendeur || estGrossiste;
-  const estDG =
-    compte.roleAdmin === "dg" ||
-    role === "dg" ||
-    role === "ambassadeur" ||
-    role === "superviseur";
+  const typeCompte: TypeCompteWenze = normalizeTypeCompte(
+    compte.typeCompte || compte.type_compte || compte.role
+  );
+  const metaCompte = getTypeCompteMeta(typeCompte);
+  const roleBrut = String(compte.role || "").toLowerCase();
+
+  const estAcheteur = typeCompte === "acheteur";
+  const estDetail = typeCompte === "detail";
+  const estGrossiste = typeCompte === "grossiste";
+  const estPrestataire = typeCompte === "prestataire";
+  const estVendeurOuGrossiste = estDetail || estGrossiste;
+  const estDG = compte.roleAdmin === "dg" || roleBrut === "dg";
   const peutInviter =
-    !estDG && ["client", "vendeur", "grossiste", "prestataire"].includes(role);
+    !estDG && ["acheteur", "detail", "grossiste", "prestataire"].includes(typeCompte);
+
+  const bgCouleur = design.couleurFond || "#FFFBF0";
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "24px";
 
   return (
     <div
       className="max-w-[430px] mx-auto min-h-screen pb-24"
-      style={{ background: "var(--wenze-bg, #FFFBF0)" }}
+      style={{ background: bgCouleur }}
     >
       <header className="sticky top-0 bg-white/95 backdrop-blur z-20 p-4 border-b flex items-center gap-3">
         <Link
@@ -407,7 +531,9 @@ export default function ProfilPage() {
         </Link>
         <div className="flex-1 min-w-0">
           <h1 className="font-black text-[16px] truncate">Mon profil</h1>
-          <p className="text-[9px] text-gray-500">0 % commission sur vos ventes</p>
+          <p className="text-[9px] text-gray-500">
+            0 % commission • Taux {tauxActif} CDF/$
+          </p>
         </div>
         {estDG ? (
           <span className="text-[10px] px-3 py-1 rounded-full font-bold bg-red-600 text-white">
@@ -432,7 +558,10 @@ export default function ProfilPage() {
         ) : null}
 
         {/* ===== CARTE PROFIL ===== */}
-        <div className="bg-white border-2 border-black rounded-[24px] p-5">
+        <div
+          style={{ borderRadius: rayonCarte }}
+          className="bg-white border-2 border-black p-5"
+        >
           <div className="flex gap-4 items-center">
             <div className="relative shrink-0">
               <div className="w-20 h-20 bg-black text-white rounded-[20px] flex items-center justify-center font-black text-[28px] overflow-hidden">
@@ -468,13 +597,14 @@ export default function ProfilPage() {
                 {nomAffiche}
               </h2>
               <p className="text-[11px] text-gray-500 truncate">
-                {formaterWa(compte.ownerWhatsapp || compte.whatsapp)}
+                {compte.email ||
+                  formaterWa(compte.ownerWhatsapp || compte.whatsapp)}
               </p>
               <div className="flex flex-wrap gap-1.5 mt-2">
                 <span
                   className={
                     "text-[9px] font-black px-2 py-0.5 rounded-full border " +
-                    (estClient
+                    (estAcheteur
                       ? "bg-blue-50 text-blue-700"
                       : estGrossiste
                       ? "bg-orange-100 text-orange-800"
@@ -483,7 +613,7 @@ export default function ProfilPage() {
                       : "bg-[#FFFBF0]")
                   }
                 >
-                  {BADGE_ROLE[role] || "Compte"}
+                  {metaCompte.icon} {metaCompte.label.toUpperCase()}
                 </span>
                 <span
                   className={
@@ -514,25 +644,28 @@ export default function ProfilPage() {
           </p>
 
           <div className="grid grid-cols-3 gap-2 mt-4 text-center">
-            {estClient ? (
+            {estAcheteur ? (
               <>
                 <Link
                   href="/mes-commandes"
-                  className="bg-[#FFFBF0] rounded-xl py-2.5 block"
+                  style={{ background: bgCouleur }}
+                  className="rounded-xl py-2.5 block"
                 >
                   <p className="font-black text-[16px]">🛒</p>
                   <p className="text-[9px] text-gray-500">Mes achats</p>
                 </Link>
                 <Link
                   href="/favoris"
-                  className="bg-[#FFFBF0] rounded-xl py-2.5 block"
+                  style={{ background: bgCouleur }}
+                  className="rounded-xl py-2.5 block"
                 >
                   <p className="font-black text-[16px]">❤️</p>
                   <p className="text-[9px] text-gray-500">Favoris</p>
                 </Link>
                 <Link
                   href="/portefeuille"
-                  className="bg-[#FFFBF0] rounded-xl py-2.5 block"
+                  style={{ background: bgCouleur }}
+                  className="rounded-xl py-2.5 block"
                 >
                   <p className="font-black text-[16px]">💼</p>
                   <p className="text-[9px] text-gray-500">Portefeuille</p>
@@ -540,17 +673,24 @@ export default function ProfilPage() {
               </>
             ) : estPrestataire ? (
               <>
-                <div className="bg-[#FFFBF0] rounded-xl py-2.5">
+                <div
+                  style={{ background: bgCouleur }}
+                  className="rounded-xl py-2.5"
+                >
                   <p className="font-black text-[16px]">{demandes.length}</p>
                   <p className="text-[9px] text-gray-500">Demandes</p>
                 </div>
-                <div className="bg-[#FFFBF0] rounded-xl py-2.5">
+                <div
+                  style={{ background: bgCouleur }}
+                  className="rounded-xl py-2.5"
+                >
                   <p className="font-black text-[16px]">{mesServices.length}</p>
                   <p className="text-[9px] text-gray-500">Services</p>
                 </div>
                 <Link
                   href="/portefeuille"
-                  className="bg-[#FFFBF0] rounded-xl py-2.5 block"
+                  style={{ background: bgCouleur }}
+                  className="rounded-xl py-2.5 block"
                 >
                   <p className="font-black text-[16px]">💼</p>
                   <p className="text-[9px] text-gray-500">Portefeuille</p>
@@ -558,14 +698,20 @@ export default function ProfilPage() {
               </>
             ) : (
               <>
-                <div className="bg-[#FFFBF0] rounded-xl py-2.5">
+                <div
+                  style={{ background: bgCouleur }}
+                  className="rounded-xl py-2.5"
+                >
                   <p className="font-black text-[16px]">{annonces.length}</p>
                   <p className="text-[9px] text-gray-500">
                     {estGrossiste ? "Produits gros" : "Annonces"} /{" "}
                     {PLAFOND_ACTIVES}
                   </p>
                 </div>
-                <div className="bg-[#FFFBF0] rounded-xl py-2.5">
+                <div
+                  style={{ background: bgCouleur }}
+                  className="rounded-xl py-2.5"
+                >
                   <p className="font-black text-[16px]">
                     {libres !== null ? libres : "–"}
                   </p>
@@ -573,7 +719,8 @@ export default function ProfilPage() {
                 </div>
                 <Link
                   href="/portefeuille"
-                  className="bg-[#FFFBF0] rounded-xl py-2.5 block"
+                  style={{ background: bgCouleur }}
+                  className="rounded-xl py-2.5 block"
                 >
                   <p className="font-black text-[16px]">💼</p>
                   <p className="text-[9px] text-gray-500">Portefeuille</p>
@@ -582,31 +729,35 @@ export default function ProfilPage() {
             )}
           </div>
 
-          {estClient ? (
+          {estAcheteur ? (
             <Link
-              href="/ouvrir-boutique"
-              className="mt-4 block w-full bg-black text-white rounded-full py-2.5 text-[12px] font-black text-center"
+              href="/acheteur"
+              style={{ background: couleurBtn }}
+              className="mt-4 block w-full text-white rounded-full py-2.5 text-[12px] font-black text-center"
             >
-              🛍️ Ouvrir ma boutique
+              🛍️ Ouvrir mon espace professionnel
             </Link>
           ) : estPrestataire ? (
             <Link
               href="/publier-service"
-              className="mt-4 block w-full bg-black text-white rounded-full py-2.5 text-[12px] font-black text-center"
+              style={{ background: couleurBtn }}
+              className="mt-4 block w-full text-white rounded-full py-2.5 text-[12px] font-black text-center"
             >
               + Ajouter un service
             </Link>
           ) : estGrossiste ? (
             <Link
               href="/publier?gros=1"
-              className="mt-4 block w-full bg-black text-white rounded-full py-2.5 text-[12px] font-black text-center"
+              style={{ background: couleurBtn }}
+              className="mt-4 block w-full text-white rounded-full py-2.5 text-[12px] font-black text-center"
             >
               + Publier un produit gros
             </Link>
-          ) : estVendeur ? (
+          ) : estDetail ? (
             <Link
               href="/publier"
-              className="mt-4 block w-full bg-black text-white rounded-full py-2.5 text-[12px] font-black text-center"
+              style={{ background: couleurBtn }}
+              className="mt-4 block w-full text-white rounded-full py-2.5 text-[12px] font-black text-center"
             >
               + Publier une annonce
             </Link>
@@ -628,10 +779,11 @@ export default function ProfilPage() {
                 setCompte(c);
                 setEdition(false);
                 void syncCompteVersSupabase(c);
-                enregistrerJournal(
+                pousserNotificationPerso(
                   "compte",
                   "Informations du profil enregistrées",
-                  c?.role
+                  c?.typeCompte || c?.role,
+                  c
                 );
                 window.dispatchEvent(new Event("wenze-update"));
                 afficher("Profil enregistré");
@@ -647,21 +799,24 @@ export default function ProfilPage() {
               📊 Statistiques d&apos;activité
             </p>
             <span className="text-[10px] font-bold text-gray-500">
-              {statsActivite.evenementsJournal} trace(s)
+              {statsActivite.evenementsNotifs} notif(s)
             </span>
           </div>
 
           <div className="grid grid-cols-2 gap-2">
-            <div className="bg-[#FFFBF0] border rounded-xl p-3">
+            <div
+              style={{ background: bgCouleur }}
+              className="border rounded-xl p-3"
+            >
               <p className="text-[9px] font-bold text-gray-500">
-                {estClient
+                {estAcheteur
                   ? "Articles au panier"
                   : estPrestataire
                   ? "Services & demandes"
                   : "Annonces recommandées"}
               </p>
               <p className="font-black text-[16px] mt-0.5">
-                {estClient
+                {estAcheteur
                   ? statsActivite.panierCount
                   : estPrestataire
                   ? `${statsActivite.servicesCount} / ${statsActivite.demandesCount}`
@@ -669,7 +824,10 @@ export default function ProfilPage() {
               </p>
             </div>
 
-            <div className="bg-[#FFFBF0] border rounded-xl p-3">
+            <div
+              style={{ background: bgCouleur }}
+              className="border rounded-xl p-3"
+            >
               <p className="text-[9px] font-bold text-gray-500">
                 Valeur catalogue
               </p>
@@ -704,7 +862,9 @@ export default function ProfilPage() {
 
         {estGrossiste ? (
           <div className="bg-orange-50 border border-orange-200 rounded-2xl p-4">
-            <p className="font-black text-[13px]">🏭 Mon espace Grossiste</p>
+            <p className="font-black text-[13px]">
+              🏭 Mon espace Grossiste et autres
+            </p>
             <p className="text-[11px] text-gray-600 mt-1">
               Minimum de commande :{" "}
               <b>{compte.minimumCommande || 10} pièces</b>
@@ -737,7 +897,8 @@ export default function ProfilPage() {
             <p className="text-[11px] text-gray-600">
               À partir de :{" "}
               <b>
-                {mesServices[0]?.prixADiscuter || !mesServices[0]?.prixPrestation
+                {mesServices[0]?.prixADiscuter ||
+                !mesServices[0]?.prixPrestation
                   ? "💬 Prix à discuter"
                   : `${usd(Number(mesServices[0]?.prixPrestation))} / ${toCDFString(Number(mesServices[0]?.prixPrestation))}`}
               </b>
@@ -745,26 +906,30 @@ export default function ProfilPage() {
           </div>
         ) : null}
 
-        {estClient ? (
+        {estAcheteur ? (
           <div className="bg-blue-50 border border-blue-200 rounded-2xl p-4">
             <p className="font-black text-[13px]">
-              👀 Recommandé pour toi à {compte.commune || "Kinshasa"}
+              👀 Vente en détail &amp; Prestataires à{" "}
+              {compte.commune || "Kinshasa"}
             </p>
             <p className="text-[11px] text-gray-600 mt-1">
-              Tu vois seulement les boutiques vérifiées et recommandées par
-              Wenze. Pour voir tout, ouvre ta boutique.
+              Votre compte acheteur n&apos;apparaît pas dans les recherches
+              publiques. Vous pouvez ouvrir un espace professionnel à tout
+              moment.
             </p>
             <Link
-              href="/recommandes"
+              href="/boutiques"
               className="block text-center bg-blue-600 text-white py-2.5 rounded-full text-[11px] font-black mt-3"
             >
-              Voir les recommandations
+              Explorer les boutiques &amp; prestataires
             </Link>
           </div>
         ) : null}
 
         {estVendeurOuGrossiste ? <CartesEtat compte={compte} ab={ab} /> : null}
-        {peutInviter ? <InvitationsCard compte={compte} onToast={afficher} /> : null}
+        {peutInviter ? (
+          <InvitationsCard compte={compte} onToast={afficher} />
+        ) : null}
 
         {estVendeurOuGrossiste ? (
           <div className="bg-white border rounded-2xl overflow-hidden">
@@ -798,7 +963,10 @@ export default function ProfilPage() {
                   const gUsd = Number(a.prixGrosUSD || a.prixGros || 0);
                   return (
                     <div key={a.id} className="p-3 flex gap-3 items-center">
-                      <div className="w-14 h-14 bg-[#FFFBF0] rounded-xl overflow-hidden flex items-center justify-center shrink-0 border">
+                      <div
+                        style={{ background: bgCouleur }}
+                        className="w-14 h-14 rounded-xl overflow-hidden flex items-center justify-center shrink-0 border"
+                      >
                         {a.photo ? (
                           <img
                             src={a.photo}
@@ -825,11 +993,7 @@ export default function ProfilPage() {
                           <p className="text-[9px] font-black text-yellow-600">
                             ⭐ RECOMMANDÉ
                           </p>
-                        ) : (
-                          <p className="text-[9px] text-gray-400">
-                            ☆ Non recommandé - invisible pour les Clients
-                          </p>
-                        )}
+                        ) : null}
                         {estGrossiste && gUsd > 0 ? (
                           <p className="text-[10px] font-bold text-orange-600">
                             Gros : {usd(gUsd)} / {toCDFString(gUsd)} /{" "}
@@ -930,7 +1094,7 @@ export default function ProfilPage() {
                     Aucune demande pour le moment
                   </p>
                   <p className="text-[10px] text-gray-500 mt-1">
-                    Quand un Client te demandera, ça apparaîtra ici.
+                    Quand un acheteur te demandera, ça apparaîtra ici.
                   </p>
                 </div>
               ) : (
@@ -954,16 +1118,16 @@ export default function ProfilPage() {
           </>
         ) : null}
 
-        {/* ===== JOURNAL D'ACTIVITÉ ===== */}
+        {/* ===== NOTIFICATIONS PERSONNELLES UNIQUEMENT ===== */}
         <div className="bg-white border rounded-2xl p-4 space-y-2.5">
           <div className="flex items-center justify-between">
             <p className="font-black text-[13px]">
-              📓 Journal d&apos;activité ({journalFiltre.length})
+              🔔 Mes notifications personnelles ({notifsFiltrees.length})
             </p>
-            {journal.length > 0 ? (
+            {notifsPerso.length > 0 ? (
               <button
                 type="button"
-                onClick={viderJournal}
+                onClick={viderNotifsPerso}
                 className="text-[10px] font-black text-red-600 underline"
               >
                 Effacer
@@ -985,12 +1149,13 @@ export default function ProfilPage() {
               <button
                 key={cle}
                 type="button"
-                onClick={() => setFiltreJournal(cle)}
+                onClick={() => setFiltreNotif(cle)}
                 className={`shrink-0 rounded-full px-2.5 py-1 text-[10px] font-black border ${
-                  filtreJournal === cle
+                  filtreNotif === cle
                     ? "bg-black text-white border-black"
-                    : "bg-[#FFFBF0] text-gray-700 border-gray-200"
+                    : "text-gray-700 border-gray-200"
                 }`}
+                style={filtreNotif === cle ? undefined : { background: bgCouleur }}
               >
                 {libelle}
               </button>
@@ -998,22 +1163,23 @@ export default function ProfilPage() {
           </div>
 
           <div className="space-y-1.5 max-h-60 overflow-y-auto">
-            {journalFiltre.length === 0 ? (
+            {notifsFiltrees.length === 0 ? (
               <p className="text-[11px] text-gray-500 py-4 text-center">
-                Aucune activité enregistrée pour ce filtre.
+                Aucune notification personnelle pour ce filtre.
               </p>
             ) : (
-              journalFiltre.map((item) => (
+              notifsFiltrees.map((item) => (
                 <div
                   key={item.id}
-                  className="rounded-xl bg-[#FFFBF0] border border-gray-100 px-3 py-2 flex items-start justify-between gap-2"
+                  style={{ background: bgCouleur }}
+                  className="rounded-xl border border-gray-100 px-3 py-2 flex items-start justify-between gap-2"
                 >
                   <div className="min-w-0">
                     <p className="text-[11px] font-bold text-gray-900 leading-snug">
                       {item.message}
                     </p>
                     <p className="text-[9px] text-gray-500 mt-0.5">
-                      {item.date} • Rôle : {item.role}
+                      {item.date} • Type : {metaCompte.label}
                     </p>
                   </div>
                   <span className="shrink-0 text-[9px] font-black uppercase bg-white border px-2 py-0.5 rounded-full text-gray-700">
