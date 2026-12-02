@@ -2,18 +2,29 @@
 
 import Link from "next/link";
 import { useState, useMemo, useEffect, useCallback } from "react";
-import { CATEGORIES_WENZE, normalizeCategorie } from "@/lib/categories";
+import {
+  CATEGORIES_WENZE,
+  normalizeCategorie,
+  normalizeTypeCompte,
+  type TypeCompteWenze,
+} from "@/lib/categories";
 import { lireSession, cle9 } from "@/lib/connexion";
 import {
   PALIERS,
-  TAUX_CDF,
   FREEMIUM,
   MAX_ANNONCES_ACTIVES,
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
   toCDFString,
   usd,
   isCompteCache,
   checkFreemiumWenze,
 } from "@/lib/paiement";
+import {
+  supabase,
+  notifierFluxDG,
+  hydraterDepuisSupabase,
+} from "@/lib/supabase";
 
 export const dynamic = "force-dynamic";
 
@@ -55,54 +66,105 @@ function lireConfigPublique(): Record<string, any> {
   }
 }
 
-function tracerCategorieActivite(
-  roleActuel: string,
-  acteurWa: string,
+function readDesignPerso(): any {
+  try {
+    if (typeof window === "undefined") return {};
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "16px",
+    };
+  } catch {
+    return {};
+  }
+}
+
+function getOwnerKeyFromUser(userObj: any): string {
+  if (!userObj) return "";
+  const wa = String(
+    userObj.ownerWhatsapp ||
+      userObj.whatsapp ||
+      userObj.phone_e164 ||
+      userObj.telephone ||
+      ""
+  )
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+/, "");
+  const id = String(userObj.id || userObj.uid || userObj.email || "")
+    .trim()
+    .toLowerCase();
+  return wa || id || "";
+}
+
+function pousserNotificationCategorie(
+  userObj: any,
+  typeCompte: TypeCompteWenze,
   categorieTitre: string
 ) {
   try {
     if (typeof window === "undefined") return;
-    const jrnRaw = localStorage.getItem("wenze_journal");
-    const jrnParsed = jrnRaw ? JSON.parse(jrnRaw) : [];
-    const jrnArr = Array.isArray(jrnParsed) ? jrnParsed : [];
-    jrnArr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action: "CATEGORIE_OUVERTE",
-      acteurWhatsapp: acteurWa,
-      detail: categorieTitre,
-      createdAt: new Date().toISOString(),
-    });
-    localStorage.setItem("wenze_journal", JSON.stringify(jrnArr.slice(-500)));
-
-    const actRaw = localStorage.getItem("wenze_journal_activite");
-    const actParsed = actRaw ? JSON.parse(actRaw) : [];
-    const prevAct = Array.isArray(actParsed) ? actParsed : [];
+    const acteurWa = cle9(
+      userObj?.ownerWhatsapp || userObj?.whatsapp || userObj?.telephone || ""
+    );
+    const owner = getOwnerKeyFromUser(userObj);
     const msg = `Catégorie explorée : ${categorieTitre}`;
-    const last = prevAct[0];
-    if (
-      !last ||
-      last.message !== msg ||
-      Date.now() - Number(last.ts || 0) >= 4000
-    ) {
-      const entry = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        ts: Date.now(),
-        date: new Date().toLocaleString("fr-FR", {
-          day: "2-digit",
-          month: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        role: roleActuel || "client",
-        type: "categorie",
-        message: msg,
-      };
-      localStorage.setItem(
-        "wenze_journal_activite",
-        JSON.stringify([entry, ...prevAct].slice(0, 60))
-      );
-      window.dispatchEvent(new Event("wenze-update"));
+
+    if (owner) {
+      const key = `wenze_notifications_perso_${owner}`;
+      const raw = localStorage.getItem(key);
+      const parsed = raw ? JSON.parse(raw) : [];
+      const prev = Array.isArray(parsed) ? parsed : [];
+      const last = prev[0];
+      if (
+        !last ||
+        last.message !== msg ||
+        Date.now() - Number(last.ts || 0) >= 4000
+      ) {
+        const entry = {
+          id: `notif_cat_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          ownerKey: owner,
+          ts: Date.now(),
+          date: new Date().toLocaleString("fr-FR", {
+            day: "2-digit",
+            month: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          titre: "Catalogue WENZE",
+          role: typeCompte,
+          type: "categorie",
+          message: msg,
+          lu: false,
+        };
+        localStorage.setItem(key, JSON.stringify([entry, ...prev].slice(0, 60)));
+
+        if (supabase?.from) {
+          void supabase
+            .from("notifications_perso")
+            .insert({
+              owner_key: owner,
+              titre: "Catalogue WENZE",
+              message: msg,
+              lu: false,
+            })
+            .then(() => {});
+        }
+      }
     }
+
+    notifierFluxDG("publication", msg, {
+      whatsapp: acteurWa,
+      typeCompte,
+    });
+    window.dispatchEvent(new Event("wenze-notifications-update"));
   } catch {}
 }
 
@@ -112,11 +174,17 @@ export default function CategoriesPage() {
   const [countsPayes, setCountsPayes] = useState<Record<string, number>>({});
   const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
   const [moi, setMoi] = useState<any>(null);
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || 2300)
+  );
 
   const chargerCategories = useCallback(() => {
     try {
       if (typeof window === "undefined") return;
       setCfgPublique(lireConfigPublique());
+      setDesign(readDesignPerso());
+      setTauxActif(Number(getTauxCDFActif() || 2300));
 
       const session: any = lireSession();
       let currentUser = session;
@@ -128,7 +196,22 @@ export default function CategoriesPage() {
           currentUser = null;
         }
       }
-      setMoi(currentUser);
+
+      const typeCompteUser: TypeCompteWenze = normalizeTypeCompte(
+        currentUser?.typeCompte ||
+          currentUser?.type_compte ||
+          currentUser?.role ||
+          (currentUser?.estGrossiste
+            ? "grossiste"
+            : currentUser?.estPrestataire
+            ? "prestataire"
+            : currentUser?.estVendeur
+            ? "detail"
+            : "acheteur")
+      );
+      setMoi(
+        currentUser ? { ...currentUser, typeCompte: typeCompteUser } : null
+      );
 
       const rawList = localStorage.getItem("wenze_annonces_list") || "[]";
       const parsedList = JSON.parse(rawList);
@@ -140,16 +223,22 @@ export default function CategoriesPage() {
       const allUsersParsed = JSON.parse(allUsersRaw);
       const allUsers = Array.isArray(allUsersParsed) ? allUsersParsed : [];
       const userMap = new Map<string, any>();
-      for (const u of allUsers) {
-        const wa = cle9(u?.ownerWhatsapp || u?.whatsapp || u?.telephone || "");
-        if (wa) userMap.set(wa, u);
+      if (Array.isArray(allUsers)) {
+        for (const u of allUsers) {
+          const wa = cle9(
+            u?.ownerWhatsapp || u?.whatsapp || u?.telephone || ""
+          );
+          if (wa) userMap.set(wa, u);
+        }
       }
 
       const c: Record<string, number> = {};
       const cPaye: Record<string, number> = {};
 
       for (const a of list) {
-        const wa = cle9(a?.ownerWhatsapp || a?.whatsapp || a?.userId || "");
+        const wa = cle9(
+          a?.ownerWhatsapp || a?.whatsapp || a?.userId || ""
+        );
         const u = userMap.get(wa) || {
           ownerWhatsapp: wa,
           whatsapp: wa,
@@ -197,15 +286,28 @@ export default function CategoriesPage() {
 
   useEffect(() => {
     chargerCategories();
+
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) await chargerConfigTarifsDepuisSupabase(supabase);
+        chargerCategories();
+      } catch {}
+    })();
+
     if (typeof window === "undefined") return;
     const onSync = () => chargerCategories();
     window.addEventListener("storage", onSync);
     window.addEventListener("wenze-update", onSync);
+    window.addEventListener("wenze-design-update", onSync);
+    window.addEventListener("wenze-tarifs-update", onSync);
     window.addEventListener("wenze_annonces_updated", onSync);
     window.addEventListener("wenze_abonnements_updated", onSync);
     return () => {
       window.removeEventListener("storage", onSync);
       window.removeEventListener("wenze-update", onSync);
+      window.removeEventListener("wenze-design-update", onSync);
+      window.removeEventListener("wenze-tarifs-update", onSync);
       window.removeEventListener("wenze_annonces_updated", onSync);
       window.removeEventListener("wenze_abonnements_updated", onSync);
     };
@@ -240,13 +342,22 @@ export default function CategoriesPage() {
     return g;
   }, [filtered]);
 
-  const roleActuel = String(moi?.role || "client").toLowerCase();
-  const waActuel = cle9(moi?.ownerWhatsapp || moi?.whatsapp || "");
+  const typeCompteActuel: TypeCompteWenze = normalizeTypeCompte(
+    moi?.typeCompte || moi?.type_compte || moi?.role || "acheteur"
+  );
   const zoneLabel =
-    [moi?.commune, moi?.province].filter(Boolean).join(" • ") || "RDC";
+    [moi?.commune, moi?.province].filter(Boolean).join(" • ") ||
+    "Kinshasa & 26 provinces";
+
+  const bgCouleur = design.couleurFond || "#FFFBF0";
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "16px";
 
   return (
-    <div className="min-h-screen bg-[#FFFBF0] pb-24 max-w-[430px] mx-auto">
+    <div
+      style={{ background: bgCouleur }}
+      className="min-h-screen pb-24 max-w-[430px] mx-auto"
+    >
       <header className="sticky top-0 z-20 bg-white/95 backdrop-blur border-b p-4">
         <div className="flex items-center gap-2.5 mb-3">
           <Link
@@ -260,11 +371,14 @@ export default function CategoriesPage() {
               {cfgPublique?.titreCategories || `Catégories • ${zoneLabel}`}
             </h1>
             <p className="text-[10px] text-gray-500 truncate">
-              {zoneLabel} • 0 % commission • Taux {TAUX_CDF} CDF/$ • Max{" "}
+              {zoneLabel} • 0 % commission • Taux {tauxActif} CDF/$ • Max{" "}
               {PLAFOND_ACTIVES} actives
             </p>
           </div>
-          <span className="text-[10px] bg-black text-white px-2.5 py-1 rounded-full font-black shrink-0">
+          <span
+            style={{ background: couleurBtn }}
+            className="text-[10px] text-white px-2.5 py-1 rounded-full font-black shrink-0"
+          >
             {usd(1)} = {toCDFString(1)}
           </span>
         </div>
@@ -305,13 +419,14 @@ export default function CategoriesPage() {
                     key={cat.id}
                     href={`/categorie/${encodeURIComponent(cat.id)}`}
                     onClick={() =>
-                      tracerCategorieActivite(
-                        roleActuel,
-                        waActuel,
+                      pousserNotificationCategorie(
+                        moi,
+                        typeCompteActuel,
                         cat.titre || cat.id
                       )
                     }
-                    className="bg-white rounded-2xl border p-3 hover:shadow-md transition flex flex-col justify-between"
+                    style={{ borderRadius: rayonCarte }}
+                    className="bg-white border p-3 hover:shadow-md transition flex flex-col justify-between"
                   >
                     <div>
                       <div className="flex items-start justify-between gap-1">
@@ -342,7 +457,7 @@ export default function CategoriesPage() {
                         ) : null}
                       </div>
                       <div className="text-[9px] text-gray-400 mt-1">
-                        Dès {usd(1)} ({toCDFString(1)}) • Taux {TAUX_CDF}
+                        Dès {usd(1)} ({toCDFString(1)}) • Taux {tauxActif}
                       </div>
                     </div>
                   </Link>
@@ -353,12 +468,18 @@ export default function CategoriesPage() {
         ))}
 
         {filtered.length === 0 ? (
-          <div className="text-center py-10 text-sm text-gray-500 bg-white rounded-2xl border p-4">
+          <div
+            style={{ borderRadius: rayonCarte }}
+            className="text-center py-10 text-sm text-gray-500 bg-white border p-4"
+          >
             Aucune catégorie trouvée pour &laquo; {search} &raquo;.
           </div>
         ) : null}
 
-        <div className="bg-white rounded-2xl border p-4">
+        <div
+          style={{ borderRadius: rayonCarte }}
+          className="bg-white border p-4"
+        >
           <h3 className="font-black text-sm mb-2">
             Formules de visibilité • 0 % commission
           </h3>
@@ -383,7 +504,7 @@ export default function CategoriesPage() {
           <div className="text-[10px] text-gray-500 mt-2.5 leading-relaxed">
             Freemium : {MAX_FREE_IMAGES} images max / {FREE_DAYS} jours puis{" "}
             <b>is_visible = false</b> • Max {PLAFOND_ACTIVES} annonces actives •
-            Taux {TAUX_CDF} CDF/$.
+            Taux {tauxActif} CDF/$.
           </div>
         </div>
       </div>
