@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import Link from "next/link";
 import { COMMUNES_KINSHASA } from "@/lib/zones";
 import { majCompte } from "@/lib/connexion";
@@ -10,8 +10,14 @@ import {
   MAX_ANNONCES_ACTIVES,
   toCDFString,
   usd,
+  getTauxCDFActif,
 } from "@/lib/paiement";
-import { syncCompteVersSupabase, notifierFluxDG } from "@/lib/supabase";
+import {
+  supabase,
+  syncCompteVersSupabase,
+  notifierFluxDG,
+} from "@/lib/supabase";
+import { normalizeTypeCompte, type TypeCompteWenze } from "@/lib/categories";
 
 const CHAMP =
   "w-full mt-1 border rounded-xl px-4 py-3 text-[13px] outline-none focus:ring-2 focus:ring-black bg-white";
@@ -20,19 +26,30 @@ const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
 const MAX_FREE_IMAGES = Math.min(3, Number(FREEMIUM?.maxImages || 3));
 const FREE_DAYS = Number(FREEMIUM?.dureeJours || 30);
 
-const ROLES_INVITATION_AUTORISES = ["client", "vendeur", "prestataire"] as const;
+const ROLES_INVITATION_AUTORISES = [
+  "acheteur",
+  "detail",
+  "prestataire",
+] as const;
 type RoleInvitation = (typeof ROLES_INVITATION_AUTORISES)[number];
 
-function getRole(compte: any): string {
-  if (compte?.role) return String(compte.role).toLowerCase();
-  if (compte?.estVendeur) return "vendeur";
-  if (compte?.estPrestataire) return "prestataire";
-  if (compte?.estGrossiste) return "grossiste";
-  return "client";
+function getTypeCompte(compte: any): TypeCompteWenze {
+  return normalizeTypeCompte(
+    compte?.typeCompte ||
+      compte?.type_compte ||
+      compte?.role ||
+      (compte?.estGrossiste
+        ? "grossiste"
+        : compte?.estPrestataire
+        ? "prestataire"
+        : compte?.estVendeur
+        ? "detail"
+        : "acheteur")
+  );
 }
 
 function estCompteInterneOuAdmin(compte: any): boolean {
-  const role = getRole(compte);
+  const role = String(compte?.role || "").toLowerCase();
   const roleAdmin = String(compte?.roleAdmin || "").toLowerCase();
   return (
     roleAdmin === "dg" ||
@@ -40,64 +57,108 @@ function estCompteInterneOuAdmin(compte: any): boolean {
     roleAdmin === "superviseur" ||
     role === "dg" ||
     role === "ambassadeur" ||
-    role === "superviseur"
+    role === "superviseur" ||
+    Boolean(compte?.dgSessionActive)
   );
 }
 
-function tracerModificationProfil(
+function getOwnerKey(compte: any): string {
+  if (!compte) return "";
+  const wa = String(
+    compte?.ownerWhatsapp ||
+      compte?.whatsapp ||
+      compte?.phone_e164 ||
+      compte?.telephone ||
+      ""
+  )
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+/, "");
+  const id = String(compte?.id || compte?.uid || compte?.email || "")
+    .trim()
+    .toLowerCase();
+  return wa || id || "";
+}
+
+function readDesignPerso(): any {
+  try {
+    if (typeof window === "undefined") return {};
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      couleur: theme?.main || pub?.couleur || cfg?.couleur || "#6C3CE0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "24px",
+    };
+  } catch {
+    return {};
+  }
+}
+
+function tracerNotificationPerso(
   compte: any,
   champs: Record<string, any>,
   resumeHumain?: string
 ) {
   try {
     if (typeof window === "undefined") return;
-    const roleActuel = getRole(compte);
+    const typeActuel = getTypeCompte(compte);
+    const owner = getOwnerKey(compte);
     const messageFinal =
       resumeHumain || `Mise à jour profil (${Object.keys(champs).join(", ")})`;
 
-    const raw = localStorage.getItem("wenze_journal");
-    const list = raw ? JSON.parse(raw) : [];
-    const arr = Array.isArray(list) ? list : [];
-    arr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action: "PROFIL_MODIFIE",
-      acteurWhatsapp: compte?.ownerWhatsapp || compte?.whatsapp || "",
-      role: roleActuel,
-      champsModifies: Object.keys(champs),
-      createdAt: new Date().toISOString(),
-    });
-    localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
+    if (owner) {
+      const key = `wenze_notifications_perso_${owner}`;
+      const rawPerso = localStorage.getItem(key);
+      const listPerso = rawPerso ? JSON.parse(rawPerso) : [];
+      const arrPerso = Array.isArray(listPerso) ? listPerso : [];
+      arrPerso.unshift({
+        id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+        ownerKey: owner,
+        ts: Date.now(),
+        date: new Date().toLocaleString("fr-FR", {
+          day: "2-digit",
+          month: "2-digit",
+          hour: "2-digit",
+          minute: "2-digit",
+        }),
+        titre: "Mise à jour compte WENZE",
+        role: typeActuel,
+        type: "compte",
+        message: messageFinal,
+        lu: false,
+      });
+      localStorage.setItem(key, JSON.stringify(arrPerso.slice(0, 60)));
 
-    const rawAct = localStorage.getItem("wenze_journal_activite");
-    const listAct = rawAct ? JSON.parse(rawAct) : [];
-    const arrAct = Array.isArray(listAct) ? listAct : [];
-    arrAct.unshift({
-      id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      ts: Date.now(),
-      date: new Date().toLocaleString("fr-FR", {
-        day: "2-digit",
-        month: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
-      role: roleActuel,
-      type: "compte",
-      message: messageFinal,
-    });
-    localStorage.setItem(
-      "wenze_journal_activite",
-      JSON.stringify(arrAct.slice(0, 60))
-    );
+      if (supabase?.from) {
+        void supabase
+          .from("notifications_perso")
+          .insert({
+            owner_key: owner,
+            titre: "Mise à jour compte WENZE",
+            message: messageFinal,
+            lu: false,
+          })
+          .then(() => {});
+      }
+    }
 
     notifierFluxDG(
-      roleActuel === "client" ? "compte" : "boutique",
+      typeActuel === "acheteur" ? "compte" : "boutique",
       messageFinal,
       {
         whatsapp: compte?.ownerWhatsapp || compte?.whatsapp || "",
-        role: roleActuel,
+        typeCompte: typeActuel,
       }
     );
 
+    window.dispatchEvent(new Event("wenze-notifications-update"));
     window.dispatchEvent(new Event("wenze-update"));
   } catch {}
 }
@@ -112,12 +173,12 @@ export function EditForm({
   onSaved: (c: any) => void;
   onCancel: () => void;
 }) {
-  const role = getRole(compte);
-  const estClient = role === "client";
-  const estVendeur = role === "vendeur";
-  const estGrossiste = role === "grossiste";
-  const estPrestataire = role === "prestataire";
-  const estVendeurOuGrossiste = estVendeur || estGrossiste;
+  const typeCompte = getTypeCompte(compte);
+  const estAcheteur = typeCompte === "acheteur";
+  const estDetail = typeCompte === "detail";
+  const estGrossiste = typeCompte === "grossiste";
+  const estPrestataire = typeCompte === "prestataire";
+  const estVendeurOuGrossiste = estDetail || estGrossiste;
 
   const [nom, setNom] = useState<string>(compte.nom || "");
   const [boutique, setBoutique] = useState<string>(
@@ -140,7 +201,21 @@ export function EditForm({
   const [uniteGros, setUniteGros] = useState<string>(
     compte.uniteGros || "Carton"
   );
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || 2300)
+  );
   const [erreur, setErreur] = useState("");
+
+  useEffect(() => {
+    const syncTaux = () => setTauxActif(Number(getTauxCDFActif() || 2300));
+    syncTaux();
+    window.addEventListener("wenze-tarifs-update", syncTaux);
+    window.addEventListener("storage", syncTaux);
+    return () => {
+      window.removeEventListener("wenze-tarifs-update", syncTaux);
+      window.removeEventListener("storage", syncTaux);
+    };
+  }, []);
 
   const enregistrer = () => {
     setErreur("");
@@ -149,7 +224,7 @@ export function EditForm({
       return setErreur("Indiquez le nom de votre boutique");
     }
     if (estPrestataire && !activite) {
-      return setErreur("Choisissez votre métier");
+      return setErreur("Choisissez votre service");
     }
     if (email.trim() && !/^\S+@\S+\.\S+$/.test(email.trim())) {
       return setErreur("Adresse e-mail invalide");
@@ -160,14 +235,21 @@ export function EditForm({
       name: nom.trim(),
       commune,
       email: email.trim(),
-      role,
+      typeCompte,
+      type_compte: typeCompte,
+      role:
+        typeCompte === "acheteur"
+          ? "client"
+          : typeCompte === "detail"
+          ? "vendeur"
+          : typeCompte,
     };
 
     if (estVendeurOuGrossiste) {
       champs.nomBoutique = boutique.trim();
       champs.nomEtablissement = boutique.trim();
       champs.boutiqueName = boutique.trim();
-    } else if (estClient) {
+    } else if (estAcheteur) {
       champs.nomEtablissement = nom.trim();
     }
 
@@ -191,7 +273,7 @@ export function EditForm({
       return setErreur(r?.erreur || "Enregistrement impossible");
     }
     void syncCompteVersSupabase(r.compte);
-    tracerModificationProfil(
+    tracerNotificationPerso(
       r.compte,
       champs,
       `Profil mis à jour (${nom.trim()} • ${commune})`
@@ -232,7 +314,7 @@ export function EditForm({
         <>
           <div>
             <label className="text-[11px] font-bold" htmlFor="e-metier">
-              Ton métier
+              Votre service
             </label>
             <select
               id="e-metier"
@@ -267,7 +349,7 @@ export function EditForm({
           </div>
           <div>
             <label className="text-[11px] font-bold" htmlFor="e-prix">
-              À partir de (USD) - facultatif
+              À partir de (USD) - facultatif (Taux : {tauxActif} CDF/$)
             </label>
             <input
               id="e-prix"
@@ -361,8 +443,8 @@ export function EditForm({
       </div>
 
       <p className="text-[10px] text-gray-400">
-        Le numéro WhatsApp est votre identifiant : il ne peut pas être modifié.
-        Les modifications sont tracées dans le journal (0 % commission).
+        0 % commission • Les mises à jour sont enregistrées dans vos
+        notifications personnelles.
       </p>
 
       {erreur ? (
@@ -388,9 +470,10 @@ export function EditForm({
         </button>
       </div>
 
-      {estClient ? (
+      {estAcheteur ? (
         <p className="text-[10px] text-gray-500 text-center">
-          Tu es Client. Pour vendre, ouvre une boutique.
+          Compte Acheteur. Pour vendre ou proposer un service, ouvrez votre
+          espace professionnel.
         </p>
       ) : null}
     </div>
@@ -399,18 +482,36 @@ export function EditForm({
 
 /* ---------- Cartes d'état du compte ---------- */
 export function CartesEtat({ compte, ab }: { compte: any; ab: any }) {
-  const role = getRole(compte);
-  const estClient = role === "client";
-  const estPrestataire = role === "prestataire";
-  const estGrossiste = role === "grossiste";
-  const estVendeurOuGrossiste = role === "vendeur" || estGrossiste;
+  const typeCompte = getTypeCompte(compte);
+  const estAcheteur = typeCompte === "acheteur";
+  const estPrestataire = typeCompte === "prestataire";
+  const estGrossiste = typeCompte === "grossiste";
+  const estVendeurOuGrossiste = typeCompte === "detail" || estGrossiste;
   const niveau = compte.niveau || 1;
   const minUsd = Number(PAIEMENT_MINIMUM_USD || 1);
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
+
+  useEffect(() => {
+    const sync = () => setDesign(readDesignPerso());
+    sync();
+    window.addEventListener("wenze-design-update", sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener("wenze-design-update", sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "16px";
 
   return (
     <>
-      {estClient ? (
-        <div className="bg-black text-white rounded-2xl p-4">
+      {estAcheteur ? (
+        <div
+          style={{ borderRadius: rayonCarte }}
+          className="bg-black text-white p-4"
+        >
           <p className="font-black text-[14px]">🏪 Envie de vendre ?</p>
           <p className="text-[11px] text-white/80 mt-1">
             Ouvrez votre boutique en 1 minute (0 % commission, max{" "}
@@ -429,8 +530,13 @@ export function CartesEtat({ compte, ab }: { compte: any; ab: any }) {
       ) : null}
 
       {estPrestataire ? (
-        <div className="bg-purple-50 border border-purple-200 rounded-2xl p-4">
-          <p className="font-black text-[13px]">🔧 Ton statut Prestataire</p>
+        <div
+          style={{ borderRadius: rayonCarte }}
+          className="bg-purple-50 border border-purple-200 p-4"
+        >
+          <p className="font-black text-[13px]">
+            🔧 Statut Prestataire de service
+          </p>
           <p className="text-[11px] text-gray-600 mt-1">
             Service : <b>{compte.activiteId || compte.metier || "—"}</b> •
             Zone : <b>{compte.zone || compte.commune || "Kinshasa"}</b>
@@ -451,7 +557,10 @@ export function CartesEtat({ compte, ab }: { compte: any; ab: any }) {
       ) : null}
 
       {estVendeurOuGrossiste ? (
-        <div className="bg-white border-2 border-black rounded-2xl p-4">
+        <div
+          style={{ borderRadius: rayonCarte }}
+          className="bg-white border-2 border-black p-4"
+        >
           <div className="flex justify-between items-start gap-3">
             <div className="min-w-0">
               <p className="font-black text-[13px]">
@@ -470,7 +579,8 @@ export function CartesEtat({ compte, ab }: { compte: any; ab: any }) {
           <div className="mt-3 grid grid-cols-2 gap-2">
             <Link
               href="/abonnement"
-              className="bg-black text-white rounded-full py-2.5 text-center text-[11px] font-black"
+              style={{ background: couleurBtn }}
+              className="text-white rounded-full py-2.5 text-center text-[11px] font-black"
             >
               Abonnements
             </Link>
@@ -485,7 +595,10 @@ export function CartesEtat({ compte, ab }: { compte: any; ab: any }) {
       ) : null}
 
       {estVendeurOuGrossiste && niveau < 2 && !compte.whatsappVerifie ? (
-        <div className="bg-white border-2 border-dashed rounded-2xl p-4">
+        <div
+          style={{ borderRadius: rayonCarte }}
+          className="bg-white border-2 border-dashed p-4"
+        >
           <p className="font-black text-[12px]">
             ✔️ Vérifier mon numéro WhatsApp
           </p>
@@ -499,7 +612,7 @@ export function CartesEtat({ compte, ab }: { compte: any; ab: any }) {
   );
 }
 
-/* ---------- Invitations réseau (Client, Boutique/Vendeur, Prestataire uniquement) ---------- */
+/* ---------- Invitations réseau (Acheteur, Vente en détail, Prestataire de service) ---------- */
 const ETATS: Record<string, string> = {
   invité: "En attente",
   inscrit: "Inscrit(e)",
@@ -508,9 +621,9 @@ const ETATS: Record<string, string> = {
 };
 
 const LABEL_TYPE: Record<RoleInvitation, string> = {
-  client: "Client",
-  vendeur: "Boutique",
-  prestataire: "Prestataire",
+  acheteur: "Acheteur",
+  detail: "Vente en détail",
+  prestataire: "Prestataire de service",
 };
 
 function lireInvitationsLocales(waDigits: string): any[] {
@@ -544,16 +657,28 @@ export function InvitationsCard({
   compte: any;
   onToast: (m: string) => void;
 }) {
-  const role = getRole(compte);
+  const typeCompte = getTypeCompte(compte);
   const estAutorise =
     !estCompteInterneOuAdmin(compte) &&
-    (ROLES_INVITATION_AUTORISES as readonly string[]).includes(role);
+    (ROLES_INVITATION_AUTORISES as readonly string[]).includes(typeCompte);
 
   const [nom, setNom] = useState("");
   const [numero, setNumero] = useState("");
-  const [type, setType] = useState<RoleInvitation>("client");
+  const [type, setType] = useState<RoleInvitation>("acheteur");
   const [erreur, setErreur] = useState("");
   const [tick, setTick] = useState(0);
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
+
+  useEffect(() => {
+    const sync = () => setDesign(readDesignPerso());
+    sync();
+    window.addEventListener("wenze-design-update", sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener("wenze-design-update", sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
 
   if (!estAutorise) return null;
 
@@ -564,6 +689,8 @@ export function InvitationsCard({
   const libres = Math.max(0, total - toutes.length);
   const liste = toutes.slice(-5).reverse();
   const code = compte.codeInvitation || compte.monCode || "";
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "16px";
 
   const envoyer = () => {
     setErreur("");
@@ -578,7 +705,7 @@ export function InvitationsCard({
       return setErreur("Plus de places d'invitation disponibles");
     }
     if (!ROLES_INVITATION_AUTORISES.includes(type)) {
-      return setErreur("Rôle non autorisé pour l'invitation");
+      return setErreur("Type de compte non autorisé pour l'invitation");
     }
 
     try {
@@ -597,7 +724,7 @@ export function InvitationsCard({
       };
       arr.push(inv);
       localStorage.setItem("wenze_invitations_list", JSON.stringify(arr));
-      tracerModificationProfil(
+      tracerNotificationPerso(
         compte,
         { invitationCreee: type },
         `Invitation envoyée à ${nom.trim()} (${LABEL_TYPE[type]})`
@@ -626,7 +753,8 @@ export function InvitationsCard({
 
   return (
     <div
-      className="bg-white border-2 border-dashed rounded-2xl p-4"
+      style={{ borderRadius: rayonCarte }}
+      className="bg-white border-2 border-dashed p-4"
       data-tick={tick}
     >
       <div className="flex justify-between items-center">
@@ -636,14 +764,15 @@ export function InvitationsCard({
         </span>
       </div>
       <p className="text-[10px] text-gray-600 mt-1">
-        Réservé aux clients, boutiques et prestataires. La place est réservée
-        48 h.
+        Réservé aux acheteurs, ventes en détail et prestataires de service. La
+        place est réservée 48 h.
       </p>
       {code ? (
         <button
           type="button"
           onClick={copier}
-          className="mt-2 text-[10px] bg-[#FFFBF0] border rounded-full px-3 py-1 font-bold"
+          style={{ background: design.couleurFond || "#FFFBF0" }}
+          className="mt-2 text-[10px] border rounded-full px-3 py-1 font-bold"
         >
           Mon code : {code} · copier
         </button>
@@ -655,11 +784,14 @@ export function InvitationsCard({
             key={t}
             type="button"
             onClick={() => setType(t)}
+            style={
+              type === t
+                ? { background: couleurBtn, borderColor: couleurBtn }
+                : undefined
+            }
             className={
               "px-3 py-2 rounded-full text-[11px] font-black border-2 " +
-              (type === t
-                ? "bg-black text-white border-black"
-                : "bg-white")
+              (type === t ? "text-white" : "bg-white")
             }
           >
             {LABEL_TYPE[t]}
@@ -704,7 +836,8 @@ export function InvitationsCard({
               className="p-2.5 flex justify-between gap-2 text-[10px]"
             >
               <span className="truncate">
-                {inv.inviteNom} • {LABEL_TYPE[inv.type as RoleInvitation] || inv.type}
+                {inv.inviteNom} •{" "}
+                {LABEL_TYPE[inv.type as RoleInvitation] || inv.type}
               </span>
               <span className="font-bold shrink-0">
                 {(ETATS[inv.status] || inv.status) + reste(inv)}
