@@ -2,13 +2,18 @@
 
 import { useState, useEffect } from "react";
 import { useRouter, usePathname } from "next/navigation";
-import { toCDFString } from "@/lib/paiement";
+import { getTauxCDFActif, toCDFString, usd } from "@/lib/paiement";
+import { normalizeTypeCompte } from "@/lib/categories";
 
 export const APP_NAME = "WENZE";
-export const fmtUSD = (n: any) => `${Number(n || 0).toLocaleString("fr-FR")} $`;
+export const fmtUSD = (n: any) =>
+  `${Number(n || 0).toLocaleString("fr-FR")} $`;
 
 export function waLink(wa: any, msg: string = "") {
-  const clean = (wa || "").toString().replace(/[^0-9]/g, "").replace(/^0+/, "");
+  const clean = (wa || "")
+    .toString()
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+/, "");
   if (!clean) return "";
   const full = clean.startsWith("243") ? clean : "243" + clean.slice(-9);
   return `https://wa.me/${full}?text=${encodeURIComponent(msg)}`;
@@ -17,10 +22,34 @@ export function waLink(wa: any, msg: string = "") {
 function readDesign(): any {
   try {
     if (typeof window === "undefined") return {};
-    const raw = localStorage.getItem("wenze_design_pub");
-    if (raw) return JSON.parse(raw);
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      logo: cfg?.logo || pub?.logo || theme?.logo || "",
+      couleur: theme?.main || pub?.couleur || cfg?.couleur || "#6C3CE0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "20px",
+      ...pub,
+    };
   } catch {}
   return {};
+}
+
+function readCurrentUser(): any {
+  try {
+    if (typeof window === "undefined") return null;
+    const raw = localStorage.getItem("wenze_user");
+    return raw ? JSON.parse(raw) : null;
+  } catch {
+    return null;
+  }
 }
 
 // ================= HEADER =================
@@ -37,31 +66,52 @@ export function HomeHeader({
   onToggleFiltre,
   filtreOuvert,
 }: any) {
-  const [couleur, setCouleur] = useState("#FF6B00");
+  const [design, setDesign] = useState<any>(() => readDesign());
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || 2300)
+  );
 
   useEffect(() => {
-    const syncColor = () => {
-      const d = readDesign();
-      if (d.couleur) setCouleur(d.couleur);
+    const syncDesign = () => {
+      setDesign(readDesign());
+      setTauxActif(Number(getTauxCDFActif() || 2300));
     };
-    syncColor();
-    window.addEventListener("storage", syncColor);
-    window.addEventListener("wenze-update", syncColor);
+    syncDesign();
+    window.addEventListener("storage", syncDesign);
+    window.addEventListener("wenze-update", syncDesign);
+    window.addEventListener("wenze-design-update", syncDesign);
+    window.addEventListener("wenze-tarifs-update", syncDesign);
     return () => {
-      window.removeEventListener("storage", syncColor);
-      window.removeEventListener("wenze-update", syncColor);
+      window.removeEventListener("storage", syncDesign);
+      window.removeEventListener("wenze-update", syncDesign);
+      window.removeEventListener("wenze-design-update", syncDesign);
+      window.removeEventListener("wenze-tarifs-update", syncDesign);
     };
   }, []);
 
+  const couleurAccent = design.couleur || "#6C3CE0";
+  const couleurBtn = design.couleurBouton || "#000000";
+  const couleurFond = design.couleurFond || "#FFFBF0";
+
   return (
-    <div className="sticky top-0 z-30 bg-[#FFFBF0]/95 backdrop-blur pb-2 pt-2">
+    <div
+      style={{ background: couleurFond }}
+      className="sticky top-0 z-30 backdrop-blur pb-2 pt-2"
+    >
       <div className="px-4 flex gap-2 items-center">
+        {design.logo ? (
+          <img
+            src={design.logo}
+            alt={APP_NAME}
+            className="w-8 h-8 rounded-full object-cover border shrink-0"
+          />
+        ) : null}
         <div className="flex-1 flex items-center bg-white border rounded-full px-3 py-2">
           <span className="text-[14px]">🔍</span>
           <input
             value={search}
             onChange={(e) => onSearch(e.target.value)}
-            placeholder="Rechercher produit, commune, avenue..."
+            placeholder="Rechercher produit, quartier, commune..."
             className="flex-1 outline-none text-[12px] font-bold px-2 bg-transparent"
           />
           {search && (
@@ -79,7 +129,8 @@ export function HomeHeader({
             type="button"
             aria-expanded={Boolean(filtreOuvert)}
             onClick={onToggleFiltre}
-            className="shrink-0 bg-black text-white px-3.5 py-2 rounded-full font-black text-[11px]"
+            style={{ background: couleurBtn }}
+            className="shrink-0 text-white px-3.5 py-2 rounded-full font-black text-[11px]"
           >
             Filtre
           </button>
@@ -89,6 +140,9 @@ export function HomeHeader({
       <div className="px-4 mt-2 flex gap-2 items-center flex-wrap">
         <span className="text-[10px] font-black bg-white border px-2 py-1 rounded-full">
           {totalCount} annonces
+        </span>
+        <span className="text-[10px] font-black bg-white border px-2 py-1 rounded-full">
+          {usd(1)} = {toCDFString(1)} ({tauxActif})
         </span>
         {payantCount > 0 && (
           <span className="text-[10px] font-black bg-green-100 px-2 py-1 rounded-full">
@@ -103,7 +157,7 @@ export function HomeHeader({
         {ab?.palierId && (
           <span
             className="text-[10px] font-black px-2 py-1 rounded-full"
-            style={{ background: couleur, color: "#fff" }}
+            style={{ background: couleurAccent, color: "#fff" }}
           >
             {ab.palierId}
           </span>
@@ -114,10 +168,13 @@ export function HomeHeader({
         <button
           type="button"
           onClick={() => onSelectCat("all")}
+          style={
+            selectedCat === "all" ? { background: couleurBtn, borderColor: couleurBtn } : undefined
+          }
           className={`shrink-0 px-3.5 py-1.5 rounded-full font-black text-[11px] border-2 ${
             selectedCat === "all"
-              ? "bg-black text-white border-black"
-              : "bg-white border-gray-200"
+              ? "text-white"
+              : "bg-white border-gray-200 text-gray-900"
           }`}
         >
           🏠 Tout ({totalCount})
@@ -127,10 +184,15 @@ export function HomeHeader({
             type="button"
             key={t.id}
             onClick={() => onSelectCat(t.id)}
+            style={
+              selectedCat === t.id
+                ? { background: couleurBtn, borderColor: couleurBtn }
+                : undefined
+            }
             className={`shrink-0 px-3.5 py-1.5 rounded-full font-black text-[11px] border-2 ${
               selectedCat === t.id
-                ? "bg-black text-white border-black"
-                : "bg-white border-gray-200"
+                ? "text-white"
+                : "bg-white border-gray-200 text-gray-900"
             }`}
           >
             {t.label} ({t.count})
@@ -146,31 +208,85 @@ export function AnnonceCard(props: any) {
   const item = props.a || props.annonce;
   if (!item) return null;
 
+  const [design, setDesign] = useState<any>(() => readDesign());
+  const [moi, setMoi] = useState<any>(() => readCurrentUser());
+
+  useEffect(() => {
+    const sync = () => {
+      setDesign(readDesign());
+      setMoi(readCurrentUser());
+    };
+    sync();
+    window.addEventListener("storage", sync);
+    window.addEventListener("wenze-update", sync);
+    window.addEventListener("wenze-design-update", sync);
+    return () => {
+      window.removeEventListener("storage", sync);
+      window.removeEventListener("wenze-update", sync);
+      window.removeEventListener("wenze-design-update", sync);
+    };
+  }, []);
+
   const handleMedia = props.onMedia || props.onImage;
   const handleOpen = props.onOpen;
   const handleCart = props.onCart || props.onAddPanier;
   const handleContact = props.onContact || props.onContacter;
   const handleToggleRecommande = props.onToggleRecommande;
-  const jeSuisDG = Boolean(props.jeSuisDG);
 
-  const estGros = item.typeAnnonce === "gros";
+  const monType = normalizeTypeCompte(
+    moi?.typeCompte || moi?.type_compte || moi?.role
+  );
+  const monRole = String(moi?.role || "client").toLowerCase();
+  const jeSuisDG =
+    Boolean(props.jeSuisDG) ||
+    moi?.roleAdmin === "dg" ||
+    monRole === "dg" ||
+    Boolean(moi?.dgSessionActive);
+  const jeSuisGrossiste =
+    Boolean(props.jeSuisGrossiste) ||
+    monRole === "grossiste" ||
+    monType === "grossiste" ||
+    jeSuisDG;
+  const estAcheteurSimple = !jeSuisDG && !jeSuisGrossiste;
+
+  const estGros =
+    item.typeAnnonce === "gros" ||
+    String(item.typeOffre || "").toLowerCase() === "gros";
+  const afficherTarifGros = estGros && !estAcheteurSimple;
+
   const estFlash = Boolean(
-    item.venteFlash || item.flashSale || item.isFlash || Number(item.remise || 0) > 0
+    item.venteFlash ||
+      item.flashSale ||
+      item.isFlash ||
+      Number(item.remise || 0) > 0
   );
   const grosUsd = Number(item.prixGros || item.prix || 0);
-  const prixAffiche = estGros
-    ? `${fmtUSD(grosUsd)} • ${toCDFString(grosUsd)} / ${item.uniteGros || "Carton"}`
-    : `${fmtUSD(item.prix)} • ${item.prixCDF || toCDFString(Number(item.prix || 0))}`;
+  const detailUsd = Number(item.prix || 0);
+  const prixAffiche = afficherTarifGros
+    ? `${usd(grosUsd)} • ${toCDFString(grosUsd)} / ${
+        item.uniteGros || "Carton"
+      }`
+    : `${usd(detailUsd)} • ${
+        item.prixCDF || toCDFString(detailUsd)
+      }`;
 
   const lieuAffiche =
-    item.commune || item.quartier || item.province || "Kinshasa";
+    item.quartier
+      ? `${item.commune || "Kinshasa"} • Q/ ${item.quartier}`
+      : item.commune || item.province || "Kinshasa";
   const distLabel =
     typeof item._distanceKm === "number"
       ? ` • ${item._distanceKm.toFixed(1)} km`
       : "";
 
+  const rayon = design.rayonCarte || "16px";
+  const couleurBtn = design.couleurBouton || "#000000";
+
   return (
-    <div className="bg-white border rounded-2xl overflow-hidden flex flex-col shadow-sm relative">
+    <div
+      style={{ borderRadius: rayon }}
+      className="bg-white border overflow-hidden flex flex-col shadow-sm relative"
+    >
       {jeSuisDG && handleToggleRecommande && (
         <button
           type="button"
@@ -229,7 +345,7 @@ export function AnnonceCard(props: any) {
             ⚡ VENTE FLASH
           </span>
         ) : null}
-        {estGros && (
+        {afficherTarifGros && (
           <span className="absolute bottom-2 left-2 bg-orange-600 text-white text-[9px] font-black px-2 py-0.5 rounded-full">
             🏭 GROS
           </span>
@@ -254,7 +370,7 @@ export function AnnonceCard(props: any) {
         </p>
         <p
           className="font-black text-[12px] mt-2 leading-snug"
-          style={{ color: estGros ? "#EA580C" : "#000" }}
+          style={{ color: afficherTarifGros ? "#EA580C" : "#000" }}
         >
           {prixAffiche}
         </p>
@@ -262,7 +378,7 @@ export function AnnonceCard(props: any) {
           {item.vendeurBadge || "🆓"} {item.vendeurPalier || "Freemium"} •{" "}
           {lieuAffiche}
           {distLabel}
-          {estGros && item.minimumCommande
+          {afficherTarifGros && item.minimumCommande
             ? ` • Min: ${item.minimumCommande}`
             : ""}
         </p>
@@ -272,7 +388,8 @@ export function AnnonceCard(props: any) {
         <button
           type="button"
           onClick={() => handleCart && handleCart(item)}
-          className="flex-1 bg-black text-white py-2.5 rounded-full font-black text-[11px]"
+          style={{ background: couleurBtn }}
+          className="flex-1 text-white py-2.5 rounded-full font-black text-[11px]"
         >
           🛒 Ajouter
         </button>
@@ -295,17 +412,49 @@ export function ImageViewer(props: any) {
   const handleCart = props.onCart || props.onAddPanier;
   const handleContact = props.onContact || props.onContacter;
 
+  const [design, setDesign] = useState<any>(() => readDesign());
+  const [moi, setMoi] = useState<any>(() => readCurrentUser());
+
+  useEffect(() => {
+    const sync = () => {
+      setDesign(readDesign());
+      setMoi(readCurrentUser());
+    };
+    sync();
+    window.addEventListener("storage", sync);
+    window.addEventListener("wenze-update", sync);
+    window.addEventListener("wenze-design-update", sync);
+    return () => {
+      window.removeEventListener("storage", sync);
+      window.removeEventListener("wenze-update", sync);
+      window.removeEventListener("wenze-design-update", sync);
+    };
+  }, []);
+
   const raw = a || annonce;
   const data =
     raw || (typeof src === "string" ? { photo: src, titre: "Image" } : src);
   if (!data) return null;
 
+  const monType = normalizeTypeCompte(
+    moi?.typeCompte || moi?.type_compte || moi?.role
+  );
+  const monRole = String(moi?.role || "client").toLowerCase();
+  const peutVoirGros =
+    moi?.roleAdmin === "dg" ||
+    monRole === "dg" ||
+    Boolean(moi?.dgSessionActive) ||
+    monRole === "grossiste" ||
+    monType === "grossiste";
+
   const photo = data.photo || data.src || src;
   const estGros = data.typeAnnonce === "gros";
-  const prixUsd = estGros
+  const afficherTarifGros = estGros && peutVoirGros;
+  const prixUsd = afficherTarifGros
     ? Number(data.prixGros || data.prix || 0)
     : Number(data.prix || 0);
   const prixCdf = data.prixCDF || toCDFString(prixUsd);
+  const couleurBtn = design.couleurBouton || "#000000";
 
   const telechargerVisuel = () => {
     try {
@@ -321,7 +470,7 @@ export function ImageViewer(props: any) {
         document.body.removeChild(link);
         return;
       }
-      const fiche = `${APP_NAME} - ${data.titre || "Article"}\nPrix : ${fmtUSD(
+      const fiche = `${APP_NAME} - ${data.titre || "Article"}\nPrix : ${usd(
         prixUsd
       )} / ${prixCdf}\nZone : ${data.province || "Kinshasa"} ${
         data.commune || ""
@@ -385,14 +534,15 @@ export function ImageViewer(props: any) {
           <p className="text-[12px] text-gray-600">{data.description}</p>
         )}
         <p className="font-black text-[15px]">
-          {fmtUSD(prixUsd)} • {prixCdf}
-          {estGros ? ` / ${data.uniteGros || "Carton"}` : ""}
+          {usd(prixUsd)} • {prixCdf}
+          {afficherTarifGros ? ` / ${data.uniteGros || "Carton"}` : ""}
         </p>
         <div className="flex gap-2">
           <button
             type="button"
             onClick={() => handleCart && handleCart(data)}
-            className="flex-1 bg-black text-white py-3.5 rounded-full font-black text-[12px]"
+            style={{ background: couleurBtn }}
+            className="flex-1 text-white py-3.5 rounded-full font-black text-[12px]"
           >
             🛒 Ajouter au panier
           </button>
@@ -408,7 +558,8 @@ export function ImageViewer(props: any) {
           <button
             type="button"
             onClick={() => handleOpen(data)}
-            className="w-full bg-[#FFFBF0] border-2 border-black py-3 rounded-full font-black text-[12px]"
+            style={{ background: design.couleurFond || "#FFFBF0" }}
+            className="w-full border-2 border-black py-3 rounded-full font-black text-[12px]"
           >
             Voir la page produit →
           </button>
@@ -429,6 +580,23 @@ export function ImageViewer(props: any) {
 export function BottomNav({ cartCount, onOpenCategories }: any) {
   const router = useRouter();
   const pathname = usePathname() || "/";
+  const [design, setDesign] = useState<any>(() => readDesign());
+
+  useEffect(() => {
+    const sync = () => setDesign(readDesign());
+    sync();
+    window.addEventListener("storage", sync);
+    window.addEventListener("wenze-update", sync);
+    window.addEventListener("wenze-design-update", sync);
+    return () => {
+      window.removeEventListener("storage", sync);
+      window.removeEventListener("wenze-update", sync);
+      window.removeEventListener("wenze-design-update", sync);
+    };
+  }, []);
+
+  const couleurBtn = design.couleurBouton || "#000000";
+  const couleurFond = design.couleurFond || "#FFFBF0";
 
   const btn = (
     path: string,
@@ -444,13 +612,18 @@ export function BottomNav({ cartCount, onOpenCategories }: any) {
     return (
       <button
         type="button"
-        onClick={() => (onClickOverride ? onClickOverride() : router.push(path))}
+        onClick={() =>
+          onClickOverride ? onClickOverride() : router.push(path)
+        }
         className={`flex-1 flex flex-col items-center py-2 relative ${
           isActive ? "text-black" : "text-gray-400"
         } ${center ? "-mt-5" : ""}`}
       >
         {center ? (
-          <span className="w-12 h-12 bg-black text-white rounded-full flex items-center justify-center text-[20px] shadow-lg border-4 border-[#FFFBF0]">
+          <span
+            style={{ background: couleurBtn, borderColor: couleurFond }}
+            className="w-12 h-12 text-white rounded-full flex items-center justify-center text-[20px] shadow-lg border-4"
+          >
             {emoji}
           </span>
         ) : (
@@ -465,7 +638,10 @@ export function BottomNav({ cartCount, onOpenCategories }: any) {
         )}
         <span className="text-[9px] font-black mt-0.5">{label}</span>
         {isActive && !center && (
-          <span className="w-6 h-1 bg-black rounded-full mt-1" />
+          <span
+            style={{ background: couleurBtn }}
+            className="w-6 h-1 rounded-full mt-1"
+          />
         )}
       </button>
     );
@@ -491,7 +667,7 @@ export function BottomNav({ cartCount, onOpenCategories }: any) {
         handleCategoriesClick
       )}
       {btn("/video", "🎬", "Vidéo", undefined, true)}
-      {btn("/boutique", "🏪", "Boutique")}
+      {btn("/boutiques", "🏪", "Boutiques")}
       {btn("/panier", "🛒", "Panier", cartCount)}
       {btn("/profil", "👤", "Profil")}
     </div>
