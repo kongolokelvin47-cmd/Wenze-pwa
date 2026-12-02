@@ -3,13 +3,20 @@
 import { useEffect, useState } from "react";
 import { useParams } from "next/navigation";
 import Link from "next/link";
+import { normalizeTypeCompte, type TypeCompteWenze } from "@/lib/categories";
 import {
-  TAUX_CDF,
   FREEMIUM,
   MAX_ANNONCES_ACTIVES,
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
   toCDFString,
   usd,
 } from "@/lib/paiement";
+import {
+  supabase,
+  notifierFluxDG,
+  hydraterDepuisSupabase,
+} from "@/lib/supabase";
 
 export const dynamic = "force-dynamic";
 
@@ -17,10 +24,9 @@ const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
 const MAX_FREE_IMAGES = Math.min(3, Number(FREEMIUM?.maxImages || 3));
 const FREE_DAYS = Number(FREEMIUM?.dureeJours || 30);
 
-const ROLES_INVITATION_AUTORISES = new Set([
-  "client",
-  "boutique",
-  "vendeur",
+const TYPES_INVITATION_AUTORISES = new Set<TypeCompteWenze>([
+  "acheteur",
+  "detail",
   "grossiste",
   "prestataire",
 ]);
@@ -49,18 +55,94 @@ function readConfigPublique(): Record<string, any> {
   }
 }
 
-function tracerConsultationInvitation(code: string, valide: boolean, detail: string) {
+function readDesignPerso(): any {
+  try {
+    if (typeof window === "undefined") return {};
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "24px",
+    };
+  } catch {
+    return {};
+  }
+}
+
+function normalizeOwnerKey(raw: string): string {
+  const digits = String(raw || "")
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+/, "");
+  return digits || String(raw || "").trim().toLowerCase();
+}
+
+function pousserNotificationInvitation(
+  code: string,
+  valide: boolean,
+  detail: string,
+  parrainWa?: string
+) {
   try {
     if (typeof window === "undefined") return;
-    const arr = readJsonArray("wenze_journal");
-    arr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action: valide ? "INVITATION_LIEN_OUVERT" : "INVITATION_LIEN_REFUSE",
+    const msg = valide
+      ? `Lien d'invitation ${code} ouvert (${detail})`
+      : `Lien d'invitation ${code} refusé (${detail})`;
+
+    const owner = normalizeOwnerKey(parrainWa || "");
+    if (owner) {
+      const key = `wenze_notifications_perso_${owner}`;
+      const prev = readJsonArray(key);
+      const last = prev[0];
+      if (
+        !last ||
+        last.message !== msg ||
+        Date.now() - Number(last.ts || 0) >= 4000
+      ) {
+        const entry = {
+          id: `notif_inv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          ownerKey: owner,
+          ts: Date.now(),
+          date: new Date().toLocaleString("fr-FR", {
+            day: "2-digit",
+            month: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          titre: "Invitation WENZE",
+          role: "prestataire",
+          type: "compte",
+          message: msg,
+          lu: false,
+        };
+        localStorage.setItem(key, JSON.stringify([entry, ...prev].slice(0, 60)));
+
+        if (supabase?.from) {
+          void supabase
+            .from("notifications_perso")
+            .insert({
+              owner_key: owner,
+              titre: "Invitation WENZE",
+              message: msg,
+              lu: false,
+            })
+            .then(() => {});
+        }
+      }
+    }
+
+    notifierFluxDG("compte", msg, {
       codeInvitation: code,
-      detail,
-      createdAt: new Date().toISOString(),
+      valide,
+      parrainWa: parrainWa || "",
     });
-    localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
+    window.dispatchEvent(new Event("wenze-notifications-update"));
   } catch {}
 }
 
@@ -72,113 +154,183 @@ export default function PageInvitationPublique() {
 
   const [inv, setInv] = useState<{
     parrain_nom: string;
-    parrain_type: "client" | "boutique" | "prestataire";
+    parrain_type: TypeCompteWenze;
     parrain_wa: string;
     code: string;
   } | null>(null);
   const [charge, setCharge] = useState(true);
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || 2300)
+  );
 
   useEffect(() => {
-    if (!code) {
-      setInv(null);
-      setCharge(false);
-      return;
-    }
+    let active = true;
 
-    const cfg = readConfigPublique();
-    const codesBloques: string[] = Array.isArray(cfg?.codesInvitationBloques)
-      ? cfg.codesInvitationBloques.map((c: any) => String(c || "").toUpperCase())
-      : Array.isArray(cfg?.codesBloques)
-      ? cfg.codesBloques.map((c: any) => String(c || "").toUpperCase())
-      : [];
+    const evalCode = () => {
+      setDesign(readDesignPerso());
+      setTauxActif(Number(getTauxCDFActif() || 2300));
 
-    if (codesBloques.includes(code) || cfg?.invitationsActives === false) {
-      tracerConsultationInvitation(code, false, "Code bloqué ou invitations suspendues via config_publique");
-      setInv(null);
-      setCharge(false);
-      return;
-    }
+      if (!code) {
+        if (active) {
+          setInv(null);
+          setCharge(false);
+        }
+        return;
+      }
 
-    const allUsers = readJsonArray("wenze_all_users");
-    const parrain = allUsers.find((u: any) => {
-      const uCode = String(u?.myInviteCode || u?.inviteCode || "").toUpperCase();
-      return uCode === code;
-    });
+      const cfg = readConfigPublique();
+      const codesBloques: string[] = Array.isArray(cfg?.codesInvitationBloques)
+        ? cfg.codesInvitationBloques.map((c: any) =>
+            String(c || "").toUpperCase()
+          )
+        : Array.isArray(cfg?.codesBloques)
+        ? cfg.codesBloques.map((c: any) => String(c || "").toUpperCase())
+        : [];
 
-    const invitations = readJsonArray("wenze_invitations");
-    const invData = invitations.find((x: any) => {
-      const iCode = String(
-        x?.codeInvitation || x?.codeParrainage || x?.code || ""
-      ).toUpperCase();
-      return iCode === code;
-    });
+      if (codesBloques.includes(code) || cfg?.invitationsActives === false) {
+        pousserNotificationInvitation(
+          code,
+          false,
+          "Code bloqué ou invitations suspendues via config_publique"
+        );
+        if (active) {
+          setInv(null);
+          setCharge(false);
+        }
+        return;
+      }
 
-    const roleBrut = String(
-      parrain?.role ||
-        parrain?.user_type ||
-        invData?.parrainType ||
-        invData?.parrain_type ||
-        ""
-    )
-      .toLowerCase()
-      .trim();
+      const allUsers = readJsonArray("wenze_all_users");
+      const parrain = allUsers.find((u: any) => {
+        const uCode = String(
+          u?.myInviteCode || u?.inviteCode || u?.code_invitation || ""
+        ).toUpperCase();
+        return uCode === code;
+      });
 
-    if (
-      roleBrut === "ambassadeur" ||
-      roleBrut === "superviseur" ||
-      roleBrut === "dg" ||
-      Boolean(parrain?.isAmbassadeur) ||
-      Boolean(invData?.isAmbassadeur)
-    ) {
-      tracerConsultationInvitation(code, false, "Rôle non éligible aux invitations (ambassadeur/superviseur/dg)");
-      setInv(null);
-      setCharge(false);
-      return;
-    }
+      const invitations = readJsonArray("wenze_invitations");
+      const invData = invitations.find((x: any) => {
+        const iCode = String(
+          x?.codeInvitation || x?.codeParrainage || x?.code || ""
+        ).toUpperCase();
+        return iCode === code;
+      });
 
-    if (!parrain && !invData) {
-      tracerConsultationInvitation(code, false, "Code introuvable");
-      setInv(null);
-      setCharge(false);
-      return;
-    }
+      const roleBrut = String(
+        parrain?.role ||
+          parrain?.typeCompte ||
+          parrain?.type_compte ||
+          parrain?.user_type ||
+          invData?.parrainType ||
+          invData?.parrain_type ||
+          ""
+      )
+        .toLowerCase()
+        .trim();
 
-    const roleEffectif = ROLES_INVITATION_AUTORISES.has(roleBrut)
-      ? roleBrut
-      : "client";
+      if (
+        roleBrut === "ambassadeur" ||
+        roleBrut === "superviseur" ||
+        roleBrut === "dg" ||
+        Boolean(parrain?.isAmbassadeur) ||
+        Boolean(invData?.isAmbassadeur)
+      ) {
+        pousserNotificationInvitation(
+          code,
+          false,
+          "Rôle non éligible aux invitations"
+        );
+        if (active) {
+          setInv(null);
+          setCharge(false);
+        }
+        return;
+      }
 
-    const categorieType: "client" | "boutique" | "prestataire" =
-      roleEffectif === "prestataire"
-        ? "prestataire"
-        : roleEffectif === "client"
-        ? "client"
-        : "boutique";
+      if (!parrain && !invData) {
+        pousserNotificationInvitation(code, false, "Code introuvable");
+        if (active) {
+          setInv(null);
+          setCharge(false);
+        }
+        return;
+      }
 
-    const nomParrain =
-      parrain?.nomEtablissement ||
-      parrain?.boutiqueName ||
-      parrain?.nom ||
-      parrain?.name ||
-      invData?.parrainNom ||
-      invData?.parrain_nom ||
-      "Membre Wenze Wenze";
+      const typeCompteParrain = normalizeTypeCompte(
+        parrain?.typeCompte ||
+          parrain?.type_compte ||
+          parrain?.role ||
+          invData?.parrainType ||
+          invData?.parrain_type ||
+          "acheteur"
+      );
 
-    const waParrain = String(
-      parrain?.ownerWhatsapp ||
-        parrain?.whatsapp ||
-        invData?.parrainWa ||
-        ""
-    );
+      const typeEffectif: TypeCompteWenze = TYPES_INVITATION_AUTORISES.has(
+        typeCompteParrain
+      )
+        ? typeCompteParrain
+        : "acheteur";
 
-    tracerConsultationInvitation(code, true, `Parrain ${categorieType}`);
-    setInv({
-      parrain_nom: nomParrain,
-      parrain_type: categorieType,
-      parrain_wa: waParrain,
-      code,
-    });
-    setCharge(false);
+      const nomParrain =
+        parrain?.nomEtablissement ||
+        parrain?.boutiqueName ||
+        parrain?.nom ||
+        parrain?.name ||
+        invData?.parrainNom ||
+        invData?.parrain_nom ||
+        "Membre Wenze Wenze";
+
+      const waParrain = String(
+        parrain?.ownerWhatsapp ||
+          parrain?.whatsapp ||
+          invData?.parrainWa ||
+          ""
+      );
+
+      pousserNotificationInvitation(
+        code,
+        true,
+        `Parrain ${typeEffectif}`,
+        waParrain
+      );
+      if (active) {
+        setInv({
+          parrain_nom: nomParrain,
+          parrain_type: typeEffectif,
+          parrain_wa: waParrain,
+          code,
+        });
+        setCharge(false);
+      }
+    };
+
+    evalCode();
+
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) await chargerConfigTarifsDepuisSupabase(supabase);
+      } catch {}
+      if (active) evalCode();
+    })();
+
+    const onSync = () => evalCode();
+    window.addEventListener("wenze-design-update", onSync);
+    window.addEventListener("wenze-tarifs-update", onSync);
+    window.addEventListener("storage", onSync);
+
+    return () => {
+      active = false;
+      window.removeEventListener("wenze-design-update", onSync);
+      window.removeEventListener("wenze-tarifs-update", onSync);
+      window.removeEventListener("storage", onSync);
+    };
   }, [code]);
+
+  const bgCouleur = design.couleurFond || "#FFFBF0";
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "24px";
 
   if (charge) {
     return (
@@ -190,18 +342,22 @@ export default function PageInvitationPublique() {
 
   if (!inv) {
     return (
-      <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-6 text-center flex flex-col justify-center">
+      <div
+        style={{ background: bgCouleur }}
+        className="max-w-[430px] mx-auto min-h-screen p-6 text-center flex flex-col justify-center"
+      >
         <p className="text-[40px]">🔒</p>
         <h1 className="font-black text-[20px] mt-2">
           Lien d&apos;invitation indisponible
         </h1>
         <p className="text-[12px] text-gray-600 mt-2">
           Ce code est invalide, désactivé, ou n&apos;appartient pas à un
-          compte client, boutique ou prestataire éligible.
+          compte Wenze Wenze éligible.
         </p>
         <Link
           href="/"
-          className="mt-6 bg-black text-white py-4 rounded-full font-black text-[12px] block"
+          style={{ background: couleurBtn }}
+          className="mt-6 text-white py-4 rounded-full font-black text-[12px] block"
         >
           Retour à l&apos;accueil Wenze Wenze
         </Link>
@@ -210,18 +366,22 @@ export default function PageInvitationPublique() {
   }
 
   const label =
-    inv.parrain_type === "boutique"
-      ? "🏬 Boutique"
+    inv.parrain_type === "grossiste"
+      ? "🏭 Grossiste et autres"
+      : inv.parrain_type === "detail"
+      ? "🏬 Vente en détail"
       : inv.parrain_type === "prestataire"
-      ? "🔧 Prestataire"
-      : "👤 Client";
+      ? "🔧 Prestataire de service"
+      : "👤 Acheteur";
 
   const typeInscription =
-    inv.parrain_type === "boutique"
-      ? "boutique"
+    inv.parrain_type === "grossiste"
+      ? "grossiste"
+      : inv.parrain_type === "detail"
+      ? "detail"
       : inv.parrain_type === "prestataire"
       ? "prestataire"
-      : "client";
+      : "acheteur";
 
   const queryParams = new URLSearchParams({
     code: inv.code,
@@ -230,8 +390,14 @@ export default function PageInvitationPublique() {
   }).toString();
 
   return (
-    <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-6 flex flex-col justify-center">
-      <div className="bg-white border-2 border-black rounded-3xl p-6 text-center">
+    <div
+      style={{ background: bgCouleur }}
+      className="max-w-[430px] mx-auto min-h-screen p-6 flex flex-col justify-center"
+    >
+      <div
+        style={{ borderRadius: rayonCarte }}
+        className="bg-white border-2 border-black p-6 text-center"
+      >
         <p className="text-[40px]">🎁</p>
         <h1 className="font-black text-[20px] leading-tight mt-1">
           {label} {inv.parrain_nom}
@@ -239,13 +405,20 @@ export default function PageInvitationPublique() {
           vous invite sur Wenze Wenze
         </h1>
         <p className="text-[12px] text-gray-600 mt-2">
-          Plateforme de commerce et services à Kinshasa • <b>0 % commission</b>
+          Plateforme de commerce et services à Kinshasa et dans les 26
+          provinces de la RDC • <b>0 % commission</b>
           <br />
-          Taux : {TAUX_CDF} CDF/$ • Max {PLAFOND_ACTIVES} annonces actives
+          Taux : {tauxActif} CDF/$ • Max {PLAFOND_ACTIVES} annonces actives
         </p>
 
-        <div className="bg-[#FFFBF0] border rounded-2xl p-3 mt-4 text-[11px] text-gray-700">
-          Freemium : <b>{MAX_FREE_IMAGES} images max / {FREE_DAYS} jours</b>{" "}
+        <div
+          style={{ background: bgCouleur }}
+          className="border rounded-2xl p-3 mt-4 text-[11px] text-gray-700"
+        >
+          Freemium :{" "}
+          <b>
+            {MAX_FREE_IMAGES} images max / {FREE_DAYS} jours
+          </b>{" "}
           puis <b>is_visible = false</b> • Minimum : <b>{usd(1)}</b> (
           {toCDFString(1)})
         </div>
@@ -256,7 +429,8 @@ export default function PageInvitationPublique() {
 
         <Link
           href={`/inscription?${queryParams}`}
-          className="mt-4 bg-black text-white py-4 rounded-full font-black text-[12px] block"
+          style={{ background: couleurBtn }}
+          className="mt-4 text-white py-4 rounded-full font-black text-[12px] block"
         >
           S&apos;inscrire avec cette invitation
         </Link>
@@ -269,10 +443,10 @@ export default function PageInvitationPublique() {
         </Link>
 
         <p className="text-[10px] text-gray-400 mt-4 leading-relaxed">
-          Invitations réservées aux clients, boutiques et prestataires • 0 %
-          commission.
+          Comptes Wenze Wenze : Acheteur, Vente en détail, Grossiste et autres,
+          Prestataire de service • 0 % commission.
         </p>
       </div>
     </div>
   );
-                                   }
+}
