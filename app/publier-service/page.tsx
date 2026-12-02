@@ -5,11 +5,25 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { cleanWa, getUser, readList } from "@/app/publier/helpers";
 import * as zonesLib from "@/lib/zones";
-import { TAUX_CDF, toCDFString, usd } from "@/lib/paiement";
+import {
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
+  toCDFString,
+  usd,
+} from "@/lib/paiement";
+import { normalizeTypeCompte, type TypeCompteWenze } from "@/lib/categories";
+import {
+  supabase,
+  syncPublicationVersSupabase,
+  notifierFluxDG,
+  hydraterDepuisSupabase,
+} from "@/lib/supabase";
 
 export const dynamic = "force-dynamic";
 
-const COMMUNES_FALLBACK: string[] = Array.isArray((zonesLib as any).COMMUNES_KINSHASA)
+const COMMUNES_FALLBACK: string[] = Array.isArray(
+  (zonesLib as any).COMMUNES_KINSHASA
+)
   ? (zonesLib as any).COMMUNES_KINSHASA
   : [];
 
@@ -37,57 +51,108 @@ function sanitizeDecimal(raw: string): string {
   return `${parts[0]}.${parts.slice(1).join("")}`;
 }
 
-function tracerServiceJournal(
+function getOwnerKey(userObj: any): string {
+  if (!userObj) return "";
+  const wa = cleanWa(
+    userObj.ownerWhatsapp ||
+      userObj.whatsapp ||
+      userObj.phone_e164 ||
+      userObj.telephone
+  );
+  const id = String(userObj.id || userObj.uid || userObj.email || "")
+    .trim()
+    .toLowerCase();
+  return wa || id || "";
+}
+
+function readDesignPerso(): any {
+  try {
+    if (typeof window === "undefined") return {};
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      couleur: theme?.main || pub?.couleur || cfg?.couleur || "#6C3CE0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "20px",
+    };
+  } catch {
+    return {};
+  }
+}
+
+function pousserNotificationService(
   action: "SERVICE_CREE" | "SERVICE_MODIFIE",
   serviceId: string,
   wa: string,
+  userObj: any,
   titreService?: string
 ) {
   try {
     if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_journal");
-    const list = raw ? JSON.parse(raw) : [];
-    const arr = Array.isArray(list) ? list : [];
-    arr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action,
-      cibleId: serviceId,
-      acteurWhatsapp: wa,
-      role: "prestataire",
-      createdAt: new Date().toISOString(),
-    });
-    localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
-
-    const prevAct = readList("wenze_journal_activite");
     const msg =
       action === "SERVICE_CREE"
         ? `Service publié : "${titreService || serviceId}"`
         : `Service modifié : "${titreService || serviceId}"`;
-    const last = prevAct[0];
-    if (
-      !last ||
-      last.message !== msg ||
-      Date.now() - Number(last.ts || 0) >= 4000
-    ) {
-      const entry = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        ts: Date.now(),
-        date: new Date().toLocaleString("fr-FR", {
-          day: "2-digit",
-          month: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        role: "prestataire",
-        type: "service",
-        message: msg,
-      };
-      localStorage.setItem(
-        "wenze_journal_activite",
-        JSON.stringify([entry, ...prevAct].slice(0, 60))
-      );
-      window.dispatchEvent(new Event("wenze-update"));
+
+    const owner = getOwnerKey(userObj || { whatsapp: wa });
+    if (owner) {
+      const key = `wenze_notifications_perso_${owner}`;
+      const prev = readList(key);
+      const last = prev[0];
+      if (
+        !last ||
+        last.message !== msg ||
+        Date.now() - Number(last.ts || 0) >= 4000
+      ) {
+        const entry = {
+          id: `notif_srv_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+          ownerKey: owner,
+          ts: Date.now(),
+          date: new Date().toLocaleString("fr-FR", {
+            day: "2-digit",
+            month: "2-digit",
+            hour: "2-digit",
+            minute: "2-digit",
+          }),
+          titre: "Service Prestataire WENZE",
+          role: "prestataire",
+          type: "service",
+          message: msg,
+          lu: false,
+        };
+        localStorage.setItem(key, JSON.stringify([entry, ...prev].slice(0, 60)));
+
+        if (supabase?.from) {
+          void supabase
+            .from("notifications_perso")
+            .insert({
+              owner_key: owner,
+              titre: "Service Prestataire WENZE",
+              message: msg,
+              lu: false,
+            })
+            .then(() => {});
+        }
+      }
     }
+
+    notifierFluxDG("publication", msg, {
+      serviceId,
+      prestataireWa: wa,
+      typeCompte: "prestataire",
+      is_public: true,
+      is_visible: true,
+    });
+
+    window.dispatchEvent(new Event("wenze-notifications-update"));
+    window.dispatchEvent(new Event("wenze-update"));
   } catch {}
 }
 
@@ -104,6 +169,10 @@ function PublierServiceContent() {
   const [saving, setSaving] = useState(false);
   const [toast, setToast] = useState("");
   const [bloque, setBloque] = useState<string | null>(null);
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || 2300)
+  );
   const [form, setForm] = useState<any>({
     metier: "",
     titre: "",
@@ -119,7 +188,28 @@ function PublierServiceContent() {
   });
 
   useEffect(() => {
+    const syncConfig = () => {
+      setDesign(readDesignPerso());
+      setTauxActif(Number(getTauxCDFActif() || 2300));
+    };
+    syncConfig();
+
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) await chargerConfigTarifsDepuisSupabase(supabase);
+        syncConfig();
+      } catch {}
+    })();
+
+    window.addEventListener("wenze-design-update", syncConfig);
+    window.addEventListener("wenze-tarifs-update", syncConfig);
+    window.addEventListener("storage", syncConfig);
+
     return () => {
+      window.removeEventListener("wenze-design-update", syncConfig);
+      window.removeEventListener("wenze-tarifs-update", syncConfig);
+      window.removeEventListener("storage", syncConfig);
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
     };
@@ -138,40 +228,54 @@ function PublierServiceContent() {
       return;
     }
 
-    const role = String(
-      u.role || (u.estVendeur ? "vendeur" : "client")
-    ).toLowerCase();
+    const typeCompte: TypeCompteWenze = normalizeTypeCompte(
+      u.typeCompte ||
+        u.type_compte ||
+        u.role ||
+        (u.estGrossiste
+          ? "grossiste"
+          : u.estPrestataire
+          ? "prestataire"
+          : u.estVendeur
+          ? "detail"
+          : "acheteur")
+    );
+    const roleRaw = String(u.role || "").toLowerCase();
     const roleAdmin = String(u.roleAdmin || "").toLowerCase();
 
     if (
       roleAdmin === "dg" ||
       roleAdmin === "ambassadeur" ||
       roleAdmin === "superviseur" ||
-      role === "dg" ||
-      role === "ambassadeur" ||
-      role === "superviseur"
+      roleRaw === "dg" ||
+      roleRaw === "ambassadeur" ||
+      roleRaw === "superviseur"
     ) {
       setBloque("interdit");
-      setUser({ ...u, role });
+      setUser({ ...u, typeCompte, role: roleRaw || "dg" });
       setLoading(false);
       return;
     }
 
-    if (role === "client") {
-      setBloque("client");
-      setUser({ ...u, role });
+    if (typeCompte === "acheteur") {
+      setBloque("acheteur");
+      setUser({ ...u, typeCompte: "acheteur", role: "client" });
       setLoading(false);
       return;
     }
 
-    if (role === "vendeur" || role === "grossiste" || role === "boutique") {
+    if (typeCompte === "detail" || typeCompte === "grossiste") {
       setBloque("vendeur");
-      setUser({ ...u, role });
+      setUser({
+        ...u,
+        typeCompte,
+        role: typeCompte === "detail" ? "vendeur" : "grossiste",
+      });
       setLoading(false);
       return;
     }
 
-    setUser({ ...u, role: "prestataire" });
+    setUser({ ...u, typeCompte: "prestataire", role: "prestataire" });
 
     if (editId) {
       const old = readList("wenze_services_list").find(
@@ -179,10 +283,8 @@ function PublierServiceContent() {
       );
       if (old) {
         let prixCorrige = Number(old.prixUSD ?? old.prixPrestation ?? 0);
-        if (prixCorrige >= 2300000) {
-          prixCorrige = Number(
-            (prixCorrige / Number(TAUX_CDF || 2300)).toFixed(2)
-          );
+        if (prixCorrige >= tauxActif * 1000) {
+          prixCorrige = Number((prixCorrige / tauxActif).toFixed(2));
         }
         setForm({
           metier: old.metier || old.activiteId || "",
@@ -211,7 +313,7 @@ function PublierServiceContent() {
     }
 
     setLoading(false);
-  }, [router, editId]);
+  }, [router, editId, tauxActif]);
 
   const setField = (k: string, v: string) =>
     setForm((f: any) => ({ ...f, [k]: v }));
@@ -228,7 +330,7 @@ function PublierServiceContent() {
   const publier = () => {
     if (saving || !user) return;
     if (!form.metier) {
-      return notifier("Choisis ton métier");
+      return notifier("Choisissez votre service / métier");
     }
     if (form.titre.trim().length < 3) {
       return notifier("Titre : 3 caractères minimum");
@@ -237,7 +339,7 @@ function PublierServiceContent() {
       return notifier("Zone d'intervention requise");
     }
 
-    const wa = cleanWa(user.ownerWhatsapp || user.whatsapp);
+    const wa = cleanWa(user.ownerWhatsapp || user.whatsapp || user.telephone);
     let list = readList("wenze_services_list");
     if (editId) {
       list = list.filter((x: any) => String(x.id) !== String(editId));
@@ -275,7 +377,7 @@ function PublierServiceContent() {
       prixCDFString: cdfStr,
       prixAffiche: aUnPrix ? `${usdStr} / ${cdfStr}` : "Prix à discuter",
       prixADiscuter: !aUnPrix,
-      tauxCDF: TAUX_CDF,
+      tauxCDF: tauxActif,
       commissionPct: 0,
       zone: form.zone || communeVal,
       province: provinceVal,
@@ -288,10 +390,12 @@ function PublierServiceContent() {
       whatsapp: wa,
       ownerName: user.nomEtablissement || user.nom || "WENZE",
       userId: user.id || wa,
+      typeCompte: "prestataire",
       roleVendeur: "prestataire",
       createdAt: new Date().toISOString(),
       created_at: new Date().toISOString(),
       statut: "actif",
+      is_public: true,
       is_visible: true,
     };
 
@@ -300,25 +404,31 @@ function PublierServiceContent() {
       "wenze_services_list",
       JSON.stringify(list.slice(0, 200))
     );
-    tracerServiceJournal(
+
+    void syncPublicationVersSupabase(service);
+    pousserNotificationService(
       editId ? "SERVICE_MODIFIE" : "SERVICE_CREE",
       id,
       wa,
+      user,
       service.titre
     );
-
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new Event("wenze-update"));
-    }
 
     setSaving(true);
     if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
     redirectTimerRef.current = setTimeout(() => router.push("/profil"), 1200);
   };
 
+  const bgCouleur = design.couleurFond || "#FFFBF0";
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "16px";
+
   if (loading) {
     return (
-      <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-6">
+      <div
+        style={{ background: bgCouleur }}
+        className="max-w-[430px] mx-auto min-h-screen p-6"
+      >
         <div className="h-24 bg-white border rounded-2xl animate-pulse" />
       </div>
     );
@@ -326,15 +436,19 @@ function PublierServiceContent() {
 
   if (bloque === "interdit") {
     return (
-      <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-6 flex flex-col justify-center text-center">
+      <div
+        style={{ background: bgCouleur }}
+        className="max-w-[430px] mx-auto min-h-screen p-6 flex flex-col justify-center text-center"
+      >
         <p className="text-4xl">🔒</p>
         <h1 className="font-black text-[18px] mt-4">Accès non autorisé</h1>
         <p className="text-[12px] text-gray-600 mt-2">
-          Cet espace est réservé aux comptes prestataires.
+          Cet espace est réservé aux comptes Prestataire de service.
         </p>
         <Link
           href="/"
-          className="bg-black text-white py-3.5 rounded-full font-black text-[13px] mt-6 block"
+          style={{ background: couleurBtn }}
+          className="text-white py-3.5 rounded-full font-black text-[13px] mt-6 block"
         >
           Retour à l&apos;accueil
         </Link>
@@ -342,20 +456,26 @@ function PublierServiceContent() {
     );
   }
 
-  if (bloque === "client") {
+  if (bloque === "acheteur") {
     return (
-      <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-6 flex flex-col justify-center text-center">
+      <div
+        style={{ background: bgCouleur }}
+        className="max-w-[430px] mx-auto min-h-screen p-6 flex flex-col justify-center text-center"
+      >
         <p className="text-5xl">🔧</p>
-        <h1 className="font-black text-[18px] mt-4">Tu es encore Client</h1>
+        <h1 className="font-black text-[18px] mt-4">
+          Votre compte est Acheteur
+        </h1>
         <p className="text-[12px] text-gray-600 mt-2">
-          Pour proposer un service, deviens d&apos;abord Prestataire (0 %
-          commission).
+          Pour proposer un service, passez sur un compte Prestataire de service
+          (0 % commission).
         </p>
         <Link
           href="/devenir-prestataire"
-          className="bg-black text-white py-3.5 rounded-full font-black text-[13px] mt-6 block"
+          style={{ background: couleurBtn }}
+          className="text-white py-3.5 rounded-full font-black text-[13px] mt-6 block"
         >
-          Devenir Prestataire →
+          Devenir Prestataire de service →
         </Link>
         <Link
           href="/"
@@ -369,16 +489,22 @@ function PublierServiceContent() {
 
   if (bloque === "vendeur") {
     return (
-      <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-6 flex flex-col justify-center text-center">
+      <div
+        style={{ background: bgCouleur }}
+        className="max-w-[430px] mx-auto min-h-screen p-6 flex flex-col justify-center text-center"
+      >
         <p className="text-5xl">🛍️</p>
-        <h1 className="font-black text-[18px] mt-4">Tu es Vendeur</h1>
+        <h1 className="font-black text-[18px] mt-4">
+          Compte Vente en détail / Grossiste
+        </h1>
         <p className="text-[12px] text-gray-600 mt-2">
-          Tu vends des produits. Pour proposer un service, utilise un compte
-          Prestataire.
+          Cet espace est réservé aux Prestataires de service. Pour publier des
+          produits, utilisez la publication produit.
         </p>
         <Link
           href="/publier"
-          className="bg-black text-white py-3.5 rounded-full font-black text-[13px] mt-6 block"
+          style={{ background: couleurBtn }}
+          className="text-white py-3.5 rounded-full font-black text-[13px] mt-6 block"
         >
           Publier un produit →
         </Link>
@@ -395,7 +521,10 @@ function PublierServiceContent() {
       : COMMUNES_FALLBACK;
 
   return (
-    <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] pb-28">
+    <div
+      style={{ background: bgCouleur }}
+      className="max-w-[430px] mx-auto min-h-screen pb-28"
+    >
       <header className="sticky top-0 bg-white/95 backdrop-blur z-20 p-4 border-b flex items-center gap-3">
         <Link
           href="/profil"
@@ -408,7 +537,7 @@ function PublierServiceContent() {
             {editId ? "Modifier mon service" : "Publier un service"}
           </h1>
           <p className="text-[9px] text-gray-500">
-            RDC • 0 % commission • Taux {TAUX_CDF} CDF/$
+            RDC • 0 % commission • Taux {tauxActif} CDF/$
           </p>
         </div>
         <span className="text-[10px] px-2.5 py-1 rounded-full font-black text-white bg-purple-600">
@@ -423,17 +552,23 @@ function PublierServiceContent() {
           </div>
         ) : null}
 
-        <div className="bg-purple-50 border border-purple-200 rounded-2xl p-4">
+        <div
+          style={{ borderRadius: rayonCarte }}
+          className="bg-purple-50 border border-purple-200 p-4"
+        >
           <p className="font-black text-[12px]">🔧 Comment ça marche ?</p>
           <p className="text-[11px] text-gray-600 mt-1">
-            1. Tu publies ton service → 2. Un Client dans ta zone demande un
-            devis → 3. Tu réponds sur WhatsApp → 4. Tu es payé après le
-            service (0 % commission).
+            1. Vous publiez votre service → 2. Un Acheteur dans votre zone
+            demande un devis → 3. Vous répondez sur WhatsApp → 4. Vous êtes
+            payé après le service (0 % commission).
           </p>
         </div>
 
-        <div className="bg-white border rounded-2xl p-4 space-y-3">
-          <p className="font-black text-[13px]">Ton métier *</p>
+        <div
+          style={{ borderRadius: rayonCarte }}
+          className="bg-white border p-4 space-y-3"
+        >
+          <p className="font-black text-[13px]">Votre métier / service *</p>
           <div className="flex flex-wrap gap-1.5">
             {METIERS.map((m) => (
               <button
@@ -453,7 +588,9 @@ function PublierServiceContent() {
           </div>
 
           <div>
-            <label className="text-[10px] font-bold">Titre de ton service *</label>
+            <label className="text-[10px] font-bold">
+              Titre de votre service *
+            </label>
             <input
               value={form.titre}
               onChange={(e) => setField("titre", e.target.value)}
@@ -467,7 +604,7 @@ function PublierServiceContent() {
             <textarea
               value={form.description}
               onChange={(e) => setField("description", e.target.value)}
-              placeholder="Ex : Je répare fuites, robinets, installations... 5 ans d'expérience en RDC."
+              placeholder="Ex : Réparation fuites, robinets, installations... Expérience en RDC."
               rows={3}
               className="w-full border rounded-xl p-3.5 text-[13px] mt-1 outline-none resize-none"
             />
@@ -622,7 +759,8 @@ function PublierServiceContent() {
             type="button"
             onClick={publier}
             disabled={saving}
-            className="w-full bg-black text-white py-3.5 rounded-full font-black text-[13px] disabled:opacity-50"
+            style={{ background: couleurBtn }}
+            className="w-full text-white py-3.5 rounded-full font-black text-[13px] disabled:opacity-50"
           >
             {saving
               ? "Enregistrement..."
