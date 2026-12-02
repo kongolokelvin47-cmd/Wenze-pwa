@@ -5,12 +5,20 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { cle9 } from "@/lib/connexion";
 import {
+  supabase,
+  hydraterDepuisSupabase,
+  notifierFluxDG,
+} from "@/lib/supabase";
+import {
   TAUX_CDF,
   FREEMIUM,
   MAX_ANNONCES_ACTIVES,
+  getTauxCDFActif,
+  chargerConfigTarifsDepuisSupabase,
   toCDFString,
   usd,
-} from "@/lib/paiement-base";
+} from "@/lib/paiement";
+import { normalizeTypeCompte, TYPES_COMPTE_LISTE } from "@/lib/categories";
 
 export const dynamic = "force-dynamic";
 
@@ -53,6 +61,17 @@ function getDeviceId(): string {
   return id;
 }
 
+function getOwnerKey(u: any): string {
+  if (!u) return "";
+  const wa = String(
+    u?.ownerWhatsapp || u?.whatsapp || u?.phone_e164 || u?.telephone || ""
+  )
+    .replace(/[^0-9]/g, "")
+    .replace(/^0+/, "");
+  const id = String(u?.id || u?.uid || u?.email || "").trim().toLowerCase();
+  return wa || id || "";
+}
+
 async function hashOtp(code: string, identifiant: string): Promise<string> {
   try {
     if (typeof window !== "undefined" && window.crypto?.subtle) {
@@ -66,73 +85,57 @@ async function hashOtp(code: string, identifiant: string): Promise<string> {
   return `${identifiant}:${code}`;
 }
 
-function journaliserConnexion(
-  action:
-    | "CONNEXION_OTP_DEMANDE"
-    | "CONNEXION_OTP_ECHEC"
-    | "CONNEXION_BLOQUE_15M"
-    | "CONNEXION_OK"
-    | "CONNEXION_APPAREIL_CONFIANCE"
-    | "CONNEXION_ROBOT_HONEYPOT",
-  identifiant: string,
-  roleActuel?: string,
-  detail?: string
+function pousserNotificationPersoConnexion(
+  userObj: any,
+  titre: string,
+  message: string
 ) {
   try {
     if (typeof window === "undefined") return;
-    const raw = localStorage.getItem("wenze_journal");
-    const list = raw ? JSON.parse(raw) : [];
-    const arr = Array.isArray(list) ? list : [];
-    arr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action,
-      identifiant,
-      detail: detail || "",
-      createdAt: new Date().toISOString(),
-    });
-    localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
+    const owner = getOwnerKey(userObj);
+    if (!owner) return;
 
-    const actRaw = localStorage.getItem("wenze_journal_activite");
-    const actParsed = actRaw ? JSON.parse(actRaw) : [];
-    const prevAct = Array.isArray(actParsed) ? actParsed : [];
-    const msg =
-      action === "CONNEXION_OK"
-        ? `Connexion réussie (${identifiant})`
-        : action === "CONNEXION_APPAREIL_CONFIANCE"
-        ? `Connexion sur appareil de confiance (${identifiant})`
-        : action === "CONNEXION_OTP_DEMANDE"
-        ? `Code OTP demandé (${identifiant})`
-        : action === "CONNEXION_BLOQUE_15M"
-        ? `Connexion bloquée 15 min après échecs (${identifiant})`
-        : action === "CONNEXION_OTP_ECHEC"
-        ? `Échec code OTP (${identifiant})`
-        : `Tentative suspecte bloquée (${identifiant})`;
+    const notifKey = `wenze_notifications_perso_${owner}`;
+    const raw = localStorage.getItem(notifKey);
+    const prev = raw ? JSON.parse(raw) : [];
+    const arr = Array.isArray(prev) ? prev : [];
 
-    const last = prevAct[0];
-    if (
-      !last ||
-      last.message !== msg ||
-      Date.now() - Number(last.ts || 0) >= 4000
-    ) {
-      const entry = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        ts: Date.now(),
-        date: new Date().toLocaleString("fr-FR", {
-          day: "2-digit",
-          month: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        role: (roleActuel || "client").toLowerCase(),
-        type: "connexion",
-        message: msg,
-      };
-      localStorage.setItem(
-        "wenze_journal_activite",
-        JSON.stringify([entry, ...prevAct].slice(0, 60))
-      );
-      window.dispatchEvent(new Event("wenze-update"));
+    const entry = {
+      id: `notif_cnx_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      ownerKey: owner,
+      ts: Date.now(),
+      date: new Date().toLocaleString("fr-FR", {
+        day: "2-digit",
+        month: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+      }),
+      titre,
+      message,
+      lien: "/profil",
+      lu: false,
+    };
+
+    localStorage.setItem(
+      notifKey,
+      JSON.stringify([entry, ...arr].slice(0, 60))
+    );
+
+    if (supabase?.from) {
+      void supabase
+        .from("notifications_perso")
+        .insert({
+          owner_key: owner,
+          titre,
+          message,
+          lien: "/profil",
+          lu: false,
+        })
+        .then(() => {});
     }
+
+    window.dispatchEvent(new Event("wenze-notifications-update"));
+    window.dispatchEvent(new Event("wenze-update"));
   } catch {}
 }
 
@@ -170,6 +173,23 @@ function trouverUtilisateur(
   );
 }
 
+function destinationApresConnexion(user: any, nextParam: string): string {
+  if (nextParam && nextParam !== "/profil") return nextParam;
+  const typeCompte = normalizeTypeCompte(
+    user?.typeCompte || user?.type_compte || user?.role
+  );
+  const aBoutique = Boolean(
+    user?.aBoutique ||
+      user?.boutique_id ||
+      user?.nomBoutique ||
+      user?.nomEtablissement
+  );
+  if (typeCompte === "acheteur" && !aBoutique) {
+    return "/acheteur";
+  }
+  return "/profil";
+}
+
 function ConnexionContent() {
   const router = useRouter();
   const sp = useSearchParams();
@@ -181,26 +201,83 @@ function ConnexionContent() {
   const [cibleAffichage, setCibleAffichage] = useState("");
   const [toast, setToast] = useState("");
   const [chargement, setChargement] = useState(false);
+  const [chargementGoogle, setChargementGoogle] = useState(false);
   const [essais, setEssais] = useState(0);
   const [tempsRestant, setTempsRestant] = useState(120);
+  const [tauxActif, setTauxActif] = useState<number>(() =>
+    Number(getTauxCDFActif() || TAUX_CDF || 2300)
+  );
 
   const honeypotRef = useRef<HTMLInputElement>(null);
   const timerRef = useRef<any>(null);
 
+  const showToast = (msg: string) => {
+    setToast(msg);
+    setTimeout(() => setToast(""), 4500);
+  };
+
+  // Synchronisation taux & gestion retour Google OAuth (Gmail)
   useEffect(() => {
+    setTauxActif(Number(getTauxCDFActif() || TAUX_CDF || 2300));
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) {
+          await chargerConfigTarifsDepuisSupabase(supabase);
+          setTauxActif(Number(getTauxCDFActif() || TAUX_CDF || 2300));
+
+          const { data } = await supabase.auth.getSession();
+          const authUser = data?.session?.user;
+          if (authUser?.email) {
+            const emailNorm = authUser.email.trim().toLowerCase();
+            const found = trouverUtilisateur({
+              type: "email",
+              cle: emailNorm,
+              affichage: emailNorm,
+            });
+
+            if (found) {
+              const roleMembre = String(found.role || "").toUpperCase();
+              if (
+                roleMembre === "DG" ||
+                roleMembre === "SUPERVISEUR" ||
+                roleMembre === "AMBASSADEUR"
+              ) {
+                router.replace("/dg-prive");
+                return;
+              }
+              localStorage.setItem("wenze_user", JSON.stringify(found));
+              window.dispatchEvent(new Event("wenze-update"));
+              pousserNotificationPersoConnexion(
+                found,
+                "Connexion Gmail réussie",
+                `Session ouverte via Gmail (${emailNorm}).`
+              );
+              router.replace(destinationApresConnexion(found, next));
+            } else {
+              const nomGoogle =
+                authUser.user_metadata?.full_name ||
+                authUser.user_metadata?.name ||
+                "";
+              router.replace(
+                `/inscription?email=${encodeURIComponent(
+                  emailNorm
+                )}&nom=${encodeURIComponent(nomGoogle)}&provider=gmail`
+              );
+            }
+          }
+        }
+      } catch {}
+    })();
+
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
     };
-  }, []);
+  }, [next, router]);
 
   const plafondActives = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
   const maxFreeImages = Math.min(3, Number(FREEMIUM?.maxImages || 3));
   const freeDays = Number(FREEMIUM?.dureeJours || 30);
-
-  const showToast = (msg: string) => {
-    setToast(msg);
-    setTimeout(() => setToast(""), 4000);
-  };
 
   const startTimer = () => {
     setTempsRestant(120);
@@ -219,20 +296,54 @@ function ConnexionContent() {
     }, 1000);
   };
 
+  const handleConnexionGmailOAuth = async () => {
+    if (!supabase?.auth?.signInWithOAuth) {
+      showToast(
+        "Entre ton adresse Gmail ci-dessous pour recevoir ton code d'authentification."
+      );
+      return;
+    }
+    setChargementGoogle(true);
+    try {
+      const redirectTo =
+        typeof window !== "undefined"
+          ? `${window.location.origin}/connexion?next=${encodeURIComponent(next)}`
+          : undefined;
+      const { error } = await supabase.auth.signInWithOAuth({
+        provider: "google",
+        options: {
+          redirectTo,
+          queryParams: {
+            prompt: "select_account",
+          },
+        },
+      });
+      if (error) {
+        showToast(
+          "Authentification Google indisponible : utilise le code OTP Gmail ci-dessous."
+        );
+      }
+    } catch {
+      showToast("Erreur de connexion Gmail. Essaie via code OTP Gmail.");
+    } finally {
+      setChargementGoogle(false);
+    }
+  };
+
   const handleDemandeConnexion = async () => {
     const idNorm = normaliserIdentifiant(identifiantInput);
     if (idNorm.type === "invalide") {
-      showToast("Entre un numéro valide (ex: 0825000000) ou un Gmail valide.");
+      showToast(
+        "Entre une adresse Gmail valide ou un numéro (ex: 0825000000)."
+      );
       return;
     }
 
     if (honeypotRef.current?.value) {
-      journaliserConnexion(
-        "CONNEXION_ROBOT_HONEYPOT",
-        idNorm.cle,
-        "client",
-        getDeviceId()
-      );
+      notifierFluxDG("securite", `Tentative robot honeypot (${idNorm.cle})`, {
+        identifiant: idNorm.cle,
+        deviceId: getDeviceId(),
+      });
       showToast("Si ce compte existe, un code d'authentification a été envoyé.");
       return;
     }
@@ -273,16 +384,18 @@ function ConnexionContent() {
       if (typeof window !== "undefined") {
         window.dispatchEvent(new Event("wenze-update"));
       }
-      journaliserConnexion(
-        "CONNEXION_APPAREIL_CONFIANCE",
-        idNorm.cle,
-        found?.role || "client",
-        deviceId
+      pousserNotificationPersoConnexion(
+        found,
+        "Connexion rapide",
+        `Connexion reconnue sur cet appareil (${idNorm.affichage}).`
       );
       showToast(
         `Bienvenue ${found.nomEtablissement || found.nom || ""}`.trim()
       );
-      setTimeout(() => router.push(next), 600);
+      setTimeout(
+        () => router.push(destinationApresConnexion(found, next)),
+        600
+      );
       return;
     }
 
@@ -302,22 +415,37 @@ function ConnexionContent() {
         })
       );
 
+      // Envoi réel par Gmail via /api/send si identifiant email
+      if (idNorm.type === "email") {
+        try {
+          await fetch("/api/send", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              email: idNorm.cle,
+              to: idNorm.cle,
+              code,
+              otp: code,
+              subject: "Code de connexion Wenze Wenze Business",
+            }),
+          });
+        } catch {}
+      }
+
       if (process.env.NODE_ENV !== "production") {
         console.log("🔐 CODE CONNEXION WENZE pour", idNorm.cle, ":", code);
       }
 
-      journaliserConnexion(
-        "CONNEXION_OTP_DEMANDE",
-        idNorm.cle,
-        found?.role || "client",
-        idNorm.type
-      );
       setCibleAffichage(idNorm.affichage);
       setEssais(0);
       setOtp("");
       setEtape("otp");
       startTimer();
-      showToast(`Code d'authentification envoyé vers ${idNorm.affichage}.`);
+      showToast(
+        idNorm.type === "email"
+          ? `Code envoyé sur votre Gmail : ${idNorm.affichage}`
+          : `Code d'authentification envoyé vers ${idNorm.affichage}.`
+      );
     } finally {
       setChargement(false);
     }
@@ -349,12 +477,6 @@ function ConnexionContent() {
     if (saisieHash !== stored.codeHash) {
       const nextEssais = essais + 1;
       setEssais(nextEssais);
-      journaliserConnexion(
-        "CONNEXION_OTP_ECHEC",
-        stored.cle,
-        found?.role || "client",
-        `essai:${nextEssais}/${MAX_ESSAIS_OTP}`
-      );
 
       if (nextEssais >= MAX_ESSAIS_OTP) {
         localStorage.removeItem("wenze_otp_temp");
@@ -362,11 +484,10 @@ function ConnexionContent() {
           "wenze_blocked_" + stored.cle,
           String(Date.now() + DUREE_BLOCAGE_MS)
         );
-        journaliserConnexion(
-          "CONNEXION_BLOQUE_15M",
-          stored.cle,
-          found?.role || "client",
-          "3_echecs"
+        notifierFluxDG(
+          "securite",
+          `Connexion bloquée 15 min après 3 échecs (${stored.cle})`,
+          { identifiant: stored.cle }
         );
         showToast("Trop d'essais. Bloqué 15 minutes.");
         setEtape("saisie");
@@ -424,12 +545,20 @@ function ConnexionContent() {
     if (typeof window !== "undefined") {
       window.dispatchEvent(new Event("wenze-update"));
     }
-    journaliserConnexion("CONNEXION_OK", stored.cle, roleMembre, `role:${roleMembre}`);
+
+    pousserNotificationPersoConnexion(
+      found,
+      "Connexion réussie",
+      `Session ouverte (${stored.cle}).`
+    );
 
     showToast(
       `Bienvenue ${found.nomEtablissement || found.nom || ""}`.trim()
     );
-    setTimeout(() => router.push(next), 600);
+    setTimeout(
+      () => router.push(destinationApresConnexion(found, next)),
+      600
+    );
   };
 
   return (
@@ -446,7 +575,7 @@ function ConnexionContent() {
             ← Accueil
           </Link>
           <span className="text-[11px] font-semibold text-gray-600">
-            {usd(1)} = {toCDFString(1)} • Taux {TAUX_CDF}
+            {usd(1)} = {toCDFString(1)} • Taux {tauxActif}
           </span>
         </div>
 
@@ -465,20 +594,42 @@ function ConnexionContent() {
           </p>
         </section>
 
-        {/* BLOC CONNEXION */}
+        {/* BLOC CONNEXION PUBLIQUE GMAIL */}
         <section className="mt-5 rounded-[24px] border border-gray-200 bg-white p-5 shadow-xs space-y-4">
           <div className="flex items-center justify-between">
-            <h2 className="text-[16px] font-black text-black">Connexion</h2>
-            <span className="text-[10px] font-bold uppercase text-gray-400">
-              Sans mot de passe
+            <h2 className="text-[16px] font-black text-black">
+              Connexion publique
+            </h2>
+            <span className="text-[10px] font-bold uppercase text-[#6C3CE0]">
+              Gmail sécurisé
             </span>
           </div>
 
           {etape === "saisie" ? (
             <>
+              <button
+                type="button"
+                onClick={handleConnexionGmailOAuth}
+                disabled={chargementGoogle}
+                className="w-full rounded-full border-2 border-black bg-white hover:bg-gray-50 py-3.5 px-4 text-[13px] font-black text-black flex items-center justify-center gap-2.5 transition disabled:opacity-50"
+              >
+                <span className="text-[16px]">📧</span>
+                <span>
+                  {chargementGoogle
+                    ? "Connexion avec Gmail..."
+                    : "Continuer avec Gmail (Google)"}
+                </span>
+              </button>
+
+              <div className="flex items-center gap-2 text-[10px] text-gray-400">
+                <div className="flex-1 h-px bg-gray-200" />
+                <span>OU PAR CODE OTP GMAIL / WHATSAPP</span>
+                <div className="flex-1 h-px bg-gray-200" />
+              </div>
+
               <p className="text-[11px] text-gray-500">
-                Entre ton <b>numéro de téléphone</b> ou ton <b>adresse Gmail</b>{" "}
-                pour recevoir ton code d&apos;authentification.
+                Entre ton <b>adresse Gmail</b> (ou ton numéro WhatsApp) pour
+                recevoir ton code à 6 chiffres.
               </p>
 
               <input
@@ -500,7 +651,7 @@ function ConnexionContent() {
                 value={identifiantInput}
                 onChange={(e) => setIdentifiantInput(e.target.value)}
                 onKeyDown={(e) => e.key === "Enter" && handleDemandeConnexion()}
-                placeholder="Numéro (ex: 0825000000) ou Gmail"
+                placeholder="ex: votre.nom@gmail.com ou 0825000000"
                 className="w-full rounded-2xl border-2 border-black bg-[#FAFAFA] px-4 py-3.5 text-sm font-bold text-black outline-none"
               />
 
@@ -511,7 +662,7 @@ function ConnexionContent() {
                 className="w-full rounded-full bg-black py-3.5 text-[13px] font-black text-white disabled:opacity-50"
               >
                 {chargement
-                  ? "Envoi du code..."
+                  ? "Envoi du code sur Gmail..."
                   : "Recevoir mon code et me connecter"}
               </button>
             </>
@@ -551,7 +702,7 @@ function ConnexionContent() {
                 onClick={() => setEtape("saisie")}
                 className="w-full text-[11px] text-gray-500 underline"
               >
-                Modifier le numéro ou Gmail
+                Modifier l&apos;adresse Gmail ou le numéro
               </button>
             </>
           )}
@@ -566,12 +717,18 @@ function ConnexionContent() {
             href="/inscription"
             className="block w-full rounded-full border-2 border-black bg-[#FF6B00] py-3.5 text-[13px] font-black text-white shadow-xs"
           >
-            S&apos;inscrire
+            S&apos;inscrire avec Gmail
           </Link>
-          <p className="text-[10px] text-gray-400">
-            Client, Boutique, Grossiste ou Prestataire • Invitations réservées
-            aux clients, boutiques et prestataires.
-          </p>
+          <div className="flex flex-wrap justify-center gap-1.5 pt-1">
+            {TYPES_COMPTE_LISTE.map((t) => (
+              <span
+                key={t.id}
+                className="text-[9px] font-bold bg-gray-100 text-gray-700 px-2 py-0.5 rounded-full"
+              >
+                {t.icon} {t.label}
+              </span>
+            ))}
+          </div>
         </section>
       </div>
 
