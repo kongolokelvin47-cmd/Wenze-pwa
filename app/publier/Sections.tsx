@@ -1,15 +1,37 @@
 "use client";
 
-import { useRef } from "react";
+import { useRef, useState, useEffect } from "react";
 import Link from "next/link";
-import { FREEMIUM, toCDFString } from "@/lib/paiement";
+import { FREEMIUM, toCDFString, getTauxCDFActif } from "@/lib/paiement";
+import { normalizeTypeCompte } from "@/lib/categories";
 import {
   MAX_PHOTOS,
   compressImage,
-  appendJournalActivite,
+  appendNotificationPerso,
   pousserVersDgPrive,
   getUser,
 } from "./helpers";
+
+function readDesignPerso(): any {
+  try {
+    if (typeof window === "undefined") return {};
+    const rawCfg = localStorage.getItem("wenze_config_publique");
+    const rawTheme = localStorage.getItem("wenze_theme_design");
+    const rawPub = localStorage.getItem("wenze_design_pub");
+    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
+    const theme = rawTheme ? JSON.parse(rawTheme) : {};
+    const pub = rawPub ? JSON.parse(rawPub) : {};
+    return {
+      couleurFond:
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      couleurBouton:
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "16px",
+    };
+  } catch {
+    return {};
+  }
+}
 
 export function StatusBanners({
   ab,
@@ -18,11 +40,38 @@ export function StatusBanners({
   ab: any;
   isEditMode: boolean;
 }) {
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
+  const [, setTauxTick] = useState<number>(() =>
+    Number(getTauxCDFActif() || 2300)
+  );
+
+  useEffect(() => {
+    const sync = () => {
+      setDesign(readDesignPerso());
+      setTauxTick(Number(getTauxCDFActif() || 2300));
+    };
+    sync();
+    window.addEventListener("wenze-design-update", sync);
+    window.addEventListener("wenze-tarifs-update", sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener("wenze-design-update", sync);
+      window.removeEventListener("wenze-tarifs-update", sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+
   if (!ab || isEditMode) return null;
+
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "16px";
 
   if (ab.isCache) {
     return (
-      <div className="bg-red-50 border-2 border-red-300 rounded-2xl p-4 space-y-2">
+      <div
+        style={{ borderRadius: rayonCarte }}
+        className="bg-red-50 border-2 border-red-300 p-4 space-y-2"
+      >
         <p className="font-black text-[13px] text-red-800">
           🔒 Compte en cache / masqué
         </p>
@@ -32,7 +81,8 @@ export function StatusBanners({
         </p>
         <Link
           href="/abonnement?msg=cache"
-          className="inline-block bg-black text-white px-4 py-2 rounded-full text-[11px] font-black"
+          style={{ background: couleurBtn }}
+          className="inline-block text-white px-4 py-2 rounded-full text-[11px] font-black"
         >
           Voir les tickets / abonnements →
         </Link>
@@ -42,7 +92,10 @@ export function StatusBanners({
 
   if (!ab.peutPublier) {
     return (
-      <div className="bg-amber-50 border-2 border-amber-300 rounded-2xl p-4 space-y-2">
+      <div
+        style={{ borderRadius: rayonCarte }}
+        className="bg-amber-50 border-2 border-amber-300 p-4 space-y-2"
+      >
         <p className="font-black text-[13px] text-amber-900">
           ⚠️ Quota de publication atteint
         </p>
@@ -54,7 +107,8 @@ export function StatusBanners({
         </p>
         <Link
           href="/abonnement"
-          className="inline-block bg-black text-white px-4 py-2 rounded-full text-[11px] font-black"
+          style={{ background: couleurBtn }}
+          className="inline-block text-white px-4 py-2 rounded-full text-[11px] font-black"
         >
           Recharger mes places →
         </Link>
@@ -64,8 +118,11 @@ export function StatusBanners({
 
   return (
     <div
-      className="border rounded-2xl p-3.5 flex items-center justify-between gap-2"
-      style={{ background: "var(--wenze-surface, #FFFFFF)" }}
+      style={{
+        background: "var(--wenze-surface, #FFFFFF)",
+        borderRadius: rayonCarte,
+      }}
+      className="border p-3.5 flex items-center justify-between gap-2"
     >
       <div className="min-w-0">
         <p className="font-black text-[12px]">
@@ -95,12 +152,32 @@ export function TicketPicker({
   selectedId: string;
   onSelect: (id: string) => void;
 }) {
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
+
+  useEffect(() => {
+    const sync = () => setDesign(readDesignPerso());
+    sync();
+    window.addEventListener("wenze-design-update", sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener("wenze-design-update", sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+
   if (!Array.isArray(tickets) || tickets.length === 0) return null;
+
+  const bgFond = design.couleurFond || "#FFFBF0";
+  const couleurBtn = design.couleurBouton || "#000000";
+  const rayonCarte = design.rayonCarte || "16px";
 
   return (
     <div
-      className="border rounded-2xl p-4 space-y-2.5"
-      style={{ background: "var(--wenze-surface, #FFFFFF)" }}
+      style={{
+        background: "var(--wenze-surface, #FFFFFF)",
+        borderRadius: rayonCarte,
+      }}
+      className="border p-4 space-y-2.5"
     >
       <p className="font-black text-[13px]">🎫 Choisir le ticket actif</p>
       <div className="space-y-2">
@@ -116,9 +193,10 @@ export function TicketPicker({
               type="button"
               disabled={plein}
               onClick={() => onSelect(t.ticketId)}
+              style={actif ? { background: bgFond } : undefined}
               className={`w-full text-left rounded-xl border-2 p-3 transition flex items-center justify-between gap-2 ${
                 actif
-                  ? "border-black bg-[#FFFBF0]"
+                  ? "border-black"
                   : plein
                   ? "border-gray-200 bg-gray-50 opacity-50 cursor-not-allowed"
                   : "border-gray-200 bg-white hover:border-gray-400"
@@ -134,7 +212,10 @@ export function TicketPicker({
                     : `${Math.max(0, max - used)} place(s) restante(s) (${used}/${max})`}
                 </p>
               </div>
-              <span className="text-[10px] font-black px-2.5 py-1 rounded-full bg-black text-white shrink-0">
+              <span
+                style={{ background: couleurBtn }}
+                className="text-[10px] font-black px-2.5 py-1 rounded-full text-white shrink-0"
+              >
                 {actif ? "Sélectionné ✓" : plein ? "Plein" : "Utiliser"}
               </span>
             </button>
@@ -157,6 +238,18 @@ export function PhotoPicker({
   notify: (msg: string, type?: string) => void;
 }) {
   const inputRef = useRef<HTMLInputElement>(null);
+  const [design, setDesign] = useState<any>(() => readDesignPerso());
+
+  useEffect(() => {
+    const sync = () => setDesign(readDesignPerso());
+    sync();
+    window.addEventListener("wenze-design-update", sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener("wenze-design-update", sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
 
   const handleFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
@@ -186,10 +279,13 @@ export function PhotoPicker({
         [...prev, ...ajoutees].slice(0, MAX_PHOTOS)
       );
       const u = getUser();
-      appendJournalActivite(
+      const typeCompte = normalizeTypeCompte(
+        u?.typeCompte || u?.type_compte || u?.role || "detail"
+      );
+      appendNotificationPerso(
         "annonce",
         `${ajoutees.length} photo(s) ajoutée(s) à la publication`,
-        u?.role,
+        typeCompte,
         u
       );
       pousserVersDgPrive(
@@ -205,10 +301,16 @@ export function PhotoPicker({
     setPhotos((prev: string[]) => prev.filter((_, i) => i !== index));
   };
 
+  const couleurBtn = design.couleurBouton || "#111111";
+  const rayonCarte = design.rayonCarte || "16px";
+
   return (
     <div
-      className="border rounded-2xl p-4 space-y-3"
-      style={{ background: "var(--wenze-surface, #FFFFFF)" }}
+      style={{
+        background: "var(--wenze-surface, #FFFFFF)",
+        borderRadius: rayonCarte,
+      }}
+      className="border p-4 space-y-3"
     >
       <div className="flex items-center justify-between">
         <div>
@@ -223,8 +325,8 @@ export function PhotoPicker({
           type="button"
           disabled={disabled || photos.length >= MAX_PHOTOS}
           onClick={() => inputRef.current?.click()}
+          style={{ background: couleurBtn }}
           className="rounded-full px-3.5 py-2 text-[11px] font-black text-white disabled:opacity-40"
-          style={{ background: "var(--wenze-btn, #111111)" }}
         >
           + Ajouter
         </button>
@@ -244,7 +346,8 @@ export function PhotoPicker({
           {photos.map((src, idx) => (
             <div
               key={idx}
-              className="relative aspect-square rounded-xl overflow-hidden border bg-[#FFFBF0]"
+              style={{ background: design.couleurFond || "#FFFBF0" }}
+              className="relative aspect-square rounded-xl overflow-hidden border"
             >
               <img
                 src={src}
