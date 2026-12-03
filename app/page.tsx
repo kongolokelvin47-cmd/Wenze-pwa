@@ -4,6 +4,7 @@ import React, { useState, useEffect, useMemo, useCallback } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
+  CATEGORIES_WENZE,
   normalizeCategorie,
   normalizeTypeCompte,
 } from "@/lib/categories";
@@ -37,6 +38,80 @@ import {
 export const dynamic = "force-dynamic";
 
 const MAX_ANNONCES_ACTIVES = 50;
+
+export const PROVINCES_RDC = [
+  "Kinshasa",
+  "Kongo-Central",
+  "Kwango",
+  "Kwilu",
+  "Mai-Ndombe",
+  "Kasaï",
+  "Kasaï-Central",
+  "Kasaï-Oriental",
+  "Lomami",
+  "Sankuru",
+  "Maniema",
+  "Sud-Kivu",
+  "Nord-Kivu",
+  "Ituri",
+  "Haut-Uele",
+  "Bas-Uele",
+  "Tshopo",
+  "Mongala",
+  "Nord-Ubangi",
+  "Sud-Ubangi",
+  "Équateur",
+  "Tshuapa",
+  "Tanganyika",
+  "Haut-Lomami",
+  "Lualaba",
+  "Haut-Katanga",
+] as const;
+
+export const COMMUNES_KINSHASA = [
+  "Bandalungwa",
+  "Barumbu",
+  "Bumbu",
+  "Gombe",
+  "Kalamu",
+  "Kasa-Vubu",
+  "Kimbanseke",
+  "Kinshasa",
+  "Kintambo",
+  "Kisenso",
+  "Lemba",
+  "Limete",
+  "Lingwala",
+  "Makala",
+  "Maluku",
+  "Masina",
+  "Matete",
+  "Mont-Ngafula",
+  "Ndjili",
+  "Ngaba",
+  "Ngaliema",
+  "Ngiri-Ngiri",
+  "Nsele",
+  "Selembao",
+] as const;
+
+export function distanceKm(
+  lat1: number,
+  lon1: number,
+  lat2: number,
+  lon2: number
+): number {
+  const R = 6371;
+  const dLat = ((lat2 - lat1) * Math.PI) / 180;
+  const dLon = ((lon2 - lon1) * Math.PI) / 180;
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos((lat1 * Math.PI) / 180) *
+      Math.cos((lat2 * Math.PI) / 180) *
+      Math.sin(dLon / 2) *
+      Math.sin(dLon / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
 
 const cleanWa = (n: any): string =>
   (n || "").toString().replace(/[^0-9]/g, "").replace(/^0+/, "");
@@ -211,7 +286,7 @@ export default function WenzeBusiness() {
   }, [secondesFlash]);
 
   const [selectedImage, setSelectedImage] = useState<any>(null);
-  const [toast, setToast] = useState("");
+  const [activiteToast, setActiviteToast] = useState("");
   const [, setAb] = useState<any>(null);
   const [cartCount, setCartCount] = useState(0);
   const [, setVisiteur] = useState(false);
@@ -236,6 +311,25 @@ export default function WenzeBusiness() {
       String(monRole).toLowerCase() === "client");
   const maCommune = moi?.commune || "Kinshasa";
   const ownerKey = useMemo(() => getOwnerKey(moi), [moi]);
+
+  // Notification simple : uniquement l'activité effectuée + envoi vers le DG
+  const notifierActiviteEtDG = useCallback(
+    (
+      typeFlux: "navigation" | "paiement" | "boutique" | "moderation",
+      messageActivite: string,
+      payload: Record<string, any> = {}
+    ) => {
+      setActiviteToast(messageActivite);
+      window.setTimeout(() => {
+        setActiviteToast((prev) => (prev === messageActivite ? "" : prev));
+      }, 2800);
+      notifierFluxDG(typeFlux, messageActivite, {
+        ...payload,
+        acteur: ownerKey || "visiteur",
+      });
+    },
+    [ownerKey]
+  );
 
   useEffect(() => {
     const loadDesign = () => {
@@ -270,11 +364,6 @@ export default function WenzeBusiness() {
     const t = setTimeout(() => setDebounced(search.trim()), 250);
     return () => clearTimeout(t);
   }, [search]);
-
-  const showToast = (m: string) => {
-    setToast(m);
-    setTimeout(() => setToast(""), 2800);
-  };
 
   const loadAnnonces = useCallback(() => {
     try {
@@ -341,6 +430,7 @@ export default function WenzeBusiness() {
           const a = x.a;
           const abv = statutDe(x.wa).abv;
           const prix = Number(a.prixUSD || a.prix || 0);
+          const remiseNum = Number(a.remise || 0);
           return {
             ...a,
             province: a.province || "Kinshasa",
@@ -354,8 +444,9 @@ export default function WenzeBusiness() {
                 a.vente_flash ||
                 a.flashSale ||
                 a.isFlash ||
-                Number(a.remise || 0) > 0
+                remiseNum > 0
             ),
+            remise: remiseNum,
             categorieId: normalizeCategorie(
               a.categorieId || a.categorie || "commerces-services"
             ),
@@ -570,6 +661,10 @@ export default function WenzeBusiness() {
     return res.slice(0, 4);
   }, [utilisateursBruts, annonces, estAcheteurSimple]);
 
+  const videosMaquette = useMemo(() => {
+    return filtered.filter((a: any) => a.isVideo || a.video || a.videoUrl).slice(0, 4);
+  }, [filtered]);
+
   const ventesFlash = useMemo(
     () => filtered.filter((a: any) => a.venteFlash).slice(0, 8),
     [filtered]
@@ -604,26 +699,17 @@ export default function WenzeBusiness() {
         description: "Vente en détail et prestataires de service disponibles",
         count: filtered.length,
       },
-      {
-        id: "commerces-services",
-        emoji: "🛍️",
-        titre: "Vente en détail & Prestataires",
-        description: "Boutiques détail et prestataires de service",
-        count: filtered.filter((a) => a.categorieId === "commerces-services")
-          .length,
-      },
-      ...(!estAcheteurSimple
-        ? [
-            {
-              id: "gros-autres",
-              emoji: "🏭",
-              titre: "Grossiste et autres",
-              description: "Achat en gros, production et autres activités",
-              count: filtered.filter((a) => a.categorieId === "gros-autres")
-                .length,
-            },
-          ]
-        : []),
+      ...CATEGORIES_WENZE.filter((c: any) => {
+        if (c.id === "client") return false;
+        if (estAcheteurSimple && c.id === "gros-autres") return false;
+        return true;
+      }).map((c: any) => ({
+        id: c.id as string,
+        emoji: c.icon || "🛍️",
+        titre: c.titre || c.titreCourt || c.id,
+        description: c.description || c.titreCourt || "",
+        count: filtered.filter((a) => a.categorieId === c.id).length,
+      })),
     ],
     [filtered, estAcheteurSimple]
   );
@@ -631,6 +717,9 @@ export default function WenzeBusiness() {
   const choisirCategorieModal = (catId: string) => {
     setSelectedCat(catId);
     setModalCategoriesOuvert(false);
+    notifierActiviteEtDG("navigation", `Filtre catégorie : ${catId}`, {
+      categorieId: catId,
+    });
     if (typeof window !== "undefined") {
       window.scrollTo({ top: 0, behavior: "smooth" });
     }
@@ -639,11 +728,17 @@ export default function WenzeBusiness() {
   const toggleFavori = (id: string) => {
     if (typeof window === "undefined") return;
     const keyStr = String(id);
-    const suivant = favoris.includes(keyStr)
+    const existe = favoris.includes(keyStr);
+    const suivant = existe
       ? favoris.filter((f) => f !== keyStr)
       : [keyStr, ...favoris];
     setFavoris(suivant);
     safeWriteStorage("wenze_favoris_ids", JSON.stringify(suivant));
+    notifierActiviteEtDG(
+      "navigation",
+      existe ? `Retiré des favoris (#${keyStr})` : `Ajouté aux favoris (#${keyStr})`,
+      { annonceId: keyStr }
+    );
   };
 
   const waClean = (design.whatsapp || "").toString().replace(/[^0-9]/g, "");
@@ -656,6 +751,7 @@ export default function WenzeBusiness() {
   };
   const goWhatsAppDG = () => {
     if (!waClean) return;
+    notifierActiviteEtDG("boutique", "Contact WhatsApp support/DG ouvert");
     window.open(
       `https://wa.me/${waClean}?text=${encodeURIComponent(
         "Bonjour WENZE, je veux des infos"
@@ -673,12 +769,12 @@ export default function WenzeBusiness() {
         : a
     );
     if (safeWriteStorage("wenze_annonces_list", JSON.stringify(list))) {
-      notifierFluxDG("moderation", `Recommandation modifiée sur annonce #${id}`, {
-        annonceId: id,
-        acteur: ownerKey,
-      });
       loadAnnonces();
-      showToast("Recommandation mise à jour ★");
+      notifierActiviteEtDG(
+        "moderation",
+        `Recommandation modifiée sur annonce #${id}`,
+        { annonceId: id }
+      );
     }
   };
 
@@ -687,13 +783,17 @@ export default function WenzeBusiness() {
     try {
       const panier = readList("wenze_panier");
       if (panier.some((p: any) => String(p.id) === String(a.id))) {
-        showToast("Déjà dans le panier 🛒");
+        notifierActiviteEtDG("paiement", "Déjà dans le panier", {
+          annonceId: a.id,
+        });
         return;
       }
       const estGros = estOffreGros(a);
       const minGros = estGros ? Number(a.minimumCommande || 10) : 1;
       if (estGros && !jeSuisGrossiste) {
-        showToast("🔒 Prix gros réservé aux Grossistes et au DG");
+        notifierActiviteEtDG("paiement", "Accès gros réservé aux Grossistes/DG", {
+          annonceId: a.id,
+        });
         return;
       }
       const prixUnitaire = estGros
@@ -727,31 +827,24 @@ export default function WenzeBusiness() {
           typeof a.photo === "string" && a.photo.length < 30000 ? a.photo : "",
       });
       if (!safeWriteStorage("wenze_panier", JSON.stringify(panier))) {
-        showToast("Stockage plein : supprimez d'anciennes annonces");
+        notifierActiviteEtDG("paiement", "Stockage plein : panier non enregistré");
         return;
       }
       setCartCount(panier.length);
-      notifierFluxDG(
+      notifierActiviteEtDG(
         "paiement",
-        `Panier / transaction préparée : "${a.titre}" (${usd(
+        `Ajouté au panier : "${a.titre}" (${usd(prixUnitaire * minGros)} / ${toCDFString(
           prixUnitaire * minGros
-        )} / ${toCDFString(prixUnitaire * minGros)})`,
+        )})`,
         {
           annonceId: a.id,
           boutiqueWa: a._wa,
-          acheteurKey: ownerKey,
           montantUSD: prixUnitaire * minGros,
         }
       );
-      showToast(
-        estGros
-          ? `Ajouté : ${usd(prixUnitaire)} / ${toCDFString(prixUnitaire)} (${
-              a.uniteGros || "carton"
-            } x${minGros})`
-          : "Ajouté : " + usd(a.prix) + " / " + a.prixCDF + " 🛒"
-      );
     } catch (e: any) {
-      showToast(
+      notifierActiviteEtDG(
+        "paiement",
         e?.name === "QuotaExceededError"
           ? "Stockage plein : supprimez d'anciennes annonces"
           : "Impossible d'ajouter au panier"
@@ -773,11 +866,14 @@ export default function WenzeBusiness() {
         APP_NAME
     );
     if (lien) {
-      notifierFluxDG("boutique", `Contact acheteur-vendeur sur "${a.titre}"`, {
-        annonceId: a.id,
-        boutiqueWa: a._wa,
-        acheteurKey: ownerKey,
-      });
+      notifierActiviteEtDG(
+        "boutique",
+        `Contact vendeur initié sur "${a.titre}"`,
+        {
+          annonceId: a.id,
+          boutiqueWa: a._wa,
+        }
+      );
       window.open(lien, "_blank", "noopener");
     }
   };
@@ -787,7 +883,17 @@ export default function WenzeBusiness() {
   };
   const openProduit = (a: any) => {
     keepCurrent(a);
+    notifierActiviteEtDG("navigation", `Ouverture produit "${a.titre}"`, {
+      annonceId: a.id,
+    });
     router.push("/produit/" + a.id);
+  };
+  const openVideo = (a: any) => {
+    keepCurrent(a);
+    notifierActiviteEtDG("navigation", `Ouverture vidéo "${a.titre}"`, {
+      annonceId: a.id,
+    });
+    router.push("/video?id=" + a.id);
   };
 
   const bgCouleur = "var(--wenze-bg, " + (design.couleurFond || "#FFFBF0") + ")";
@@ -831,7 +937,7 @@ export default function WenzeBusiness() {
   return (
     <div className="min-h-dvh pb-24" style={{ background: bgCouleur }}>
       <div className="w-full max-w-[460px] sm:max-w-xl md:max-w-4xl mx-auto px-3.5 sm:px-5 pt-3 space-y-4">
-        {/* 1. HEADER MAQUETTE : LOGO WENZE WENZE + COMPTE */}
+        {/* 1. HEADER : LOGO WENZE WENZE + COMPTE */}
         <header className="flex items-center justify-between gap-2">
           <Link href="/" className="flex items-center gap-2 min-w-0">
             {design.logo ? (
@@ -849,7 +955,7 @@ export default function WenzeBusiness() {
               </div>
             )}
             <span className="font-black text-[15px] tracking-tight text-gray-900 truncate">
-              {design.titre || "Wenze Wenze"}
+              {design.titre || APP_NAME}
             </span>
           </Link>
 
@@ -881,13 +987,13 @@ export default function WenzeBusiness() {
           </div>
         </header>
 
-        {toast ? (
-          <div className="bg-black text-white p-2.5 rounded-xl text-[12px] font-bold text-center">
-            {toast}
+        {activiteToast ? (
+          <div className="bg-black text-white p-2.5 rounded-xl text-[11px] font-bold text-center">
+            {activiteToast}
           </div>
         ) : null}
 
-        {/* 2. BARRE DE RECHERCHE MAQUETTE */}
+        {/* 2. BARRE DE RECHERCHE */}
         <div className="flex items-center gap-2 bg-white border border-gray-200 rounded-2xl px-3.5 py-2 shadow-2xs">
           <span className="text-sm text-gray-400">🔍</span>
           <input
@@ -908,7 +1014,7 @@ export default function WenzeBusiness() {
           )}
         </div>
 
-        {/* 3. BANNIÈRE HÉRO MAQUETTE */}
+        {/* 3. BANNIÈRE HÉRO */}
         <section
           style={{
             borderRadius: rayonCarte,
@@ -918,7 +1024,7 @@ export default function WenzeBusiness() {
           className="p-4 text-white shadow-sm space-y-2"
         >
           <h1 className="font-black text-[20px] leading-tight">
-            {design.titre || "Wenze Wenze"}
+            {design.titre || APP_NAME}
           </h1>
           <p className="text-[12px] text-white/90 leading-snug">
             {design.slogan ||
@@ -932,7 +1038,7 @@ export default function WenzeBusiness() {
           </Link>
         </section>
 
-        {/* 4. BOUTIQUES POPULAIRES (MAQUETTE) */}
+        {/* 4. BOUTIQUES POPULAIRES (IMAGE 2) */}
         {boutiquesPopulaires.length > 0 && (
           <section className="space-y-2">
             <div className="flex items-center justify-between">
@@ -972,7 +1078,7 @@ export default function WenzeBusiness() {
           </section>
         )}
 
-        {/* 5. RECOMMANDÉ POUR VOUS (MAQUETTE) */}
+        {/* 5. RECOMMANDÉ POUR VOUS (IMAGE 2) */}
         {recommandations.length > 0 && (
           <section className="space-y-2">
             <div className="flex items-center justify-between">
@@ -1033,7 +1139,7 @@ export default function WenzeBusiness() {
           </section>
         )}
 
-        {/* 6. BANNIÈRE BOOST VISIBILITÉ (MAQUETTE) */}
+        {/* 6. BANNIÈRE BOOST VISIBILITÉ */}
         <section
           style={{
             borderRadius: rayonCarte,
@@ -1058,7 +1164,51 @@ export default function WenzeBusiness() {
           <span className="text-3xl shrink-0">📢</span>
         </section>
 
-        {/* 7. VENTES FLASH + COMPTE À REBOURS + 3 CARTES PÔLES (MAQUETTE) */}
+        {/* 7. WENZE VIDÉO (IMAGE 3) */}
+        {videosMaquette.length > 0 && (
+          <section className="space-y-2">
+            <div className="flex items-center justify-between">
+              <h2 className="font-black text-[14px] text-gray-900">
+                🎬 Wenze Vidéo
+              </h2>
+              <Link
+                href="/video"
+                className="text-[11px] font-bold text-[#6C3CE0]"
+              >
+                Voir tout &gt;
+              </Link>
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {videosMaquette.map((vid: any) => (
+                <button
+                  key={vid.id}
+                  type="button"
+                  onClick={() => openVideo(vid)}
+                  style={{ borderRadius: rayonCarte }}
+                  className="relative h-28 bg-gray-900 text-white overflow-hidden text-left p-2 flex flex-col justify-end"
+                >
+                  {vid.photo && !String(vid.photo).startsWith("data:video") ? (
+                    <img
+                      src={vid.photo}
+                      alt={vid.titre || "Vidéo"}
+                      className="absolute inset-0 w-full h-full object-cover opacity-70"
+                    />
+                  ) : null}
+                  <span className="absolute inset-0 flex items-center justify-center">
+                    <span className="w-8 h-8 rounded-full bg-white/90 text-black flex items-center justify-center text-xs font-black">
+                      ▶
+                    </span>
+                  </span>
+                  <p className="relative z-10 text-[10px] font-black line-clamp-2 leading-tight">
+                    {vid.titre}
+                  </p>
+                </button>
+              ))}
+            </div>
+          </section>
+        )}
+
+        {/* 8. VENTES FLASH + COMPTE À REBOURS + 3 CARTES PÔLES (IMAGES 2 & 3) */}
         <section className="space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -1074,7 +1224,7 @@ export default function WenzeBusiness() {
                   {horlogeFlash.m}
                 </span>
                 <span>:</span>
-                <span className="px-1.5 py-0.5 rounded bg-orange-600 text-white">
+                <span className="px-1.5 py-0.5 rounded bg-purple-700 text-white">
                   {horlogeFlash.s}
                 </span>
               </div>
@@ -1161,27 +1311,62 @@ export default function WenzeBusiness() {
           </div>
 
           {ventesFlash.length > 0 && (
-            <div className="flex gap-2 overflow-x-auto pb-1">
-              {ventesFlash.map((vf: any) => (
-                <button
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
+              {ventesFlash.slice(0, 4).map((vf: any) => (
+                <div
                   key={vf.id}
-                  type="button"
-                  onClick={() => openProduit(vf)}
-                  className="min-w-[135px] w-[135px] shrink-0 bg-white border border-orange-200 rounded-xl p-2 text-left"
+                  style={{ borderRadius: rayonCarte }}
+                  className="bg-white border border-gray-100 p-2.5 relative shadow-2xs"
                 >
-                  <p className="font-black text-[11px] text-gray-900 truncate">
-                    {vf.titre}
-                  </p>
-                  <p className="text-[10px] font-bold text-[#FF6B00] mt-0.5">
-                    {vf.prixCDF} • {fmtUSD(vf.prix)}
-                  </p>
-                </button>
+                  {Number(vf.remise || 0) > 0 && (
+                    <span className="absolute top-2 left-2 z-10 bg-[#E11D48] text-white text-[9px] font-black px-1.5 py-0.5 rounded-md">
+                      -{Number(vf.remise)}%
+                    </span>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => openProduit(vf)}
+                    className="w-full text-left"
+                  >
+                    <div className="h-24 rounded-xl bg-gray-100 overflow-hidden mb-2 flex items-center justify-center">
+                      {vf.photo && !vf.isVideo ? (
+                        <img
+                          src={vf.photo}
+                          alt={vf.titre || "Vente Flash"}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <span className="text-2xl">⚡</span>
+                      )}
+                    </div>
+                    <p className="font-black text-[11px] text-gray-900 truncate">
+                      {vf.titre}
+                    </p>
+                    <p className="text-[10px] font-black text-[#6C3CE0] mt-0.5">
+                      {vf.prixCDF} • {fmtUSD(vf.prix)}
+                    </p>
+                  </button>
+                  <div className="mt-1.5 flex items-center justify-between">
+                    <span className="text-[10px] font-bold text-amber-600">
+                      ★ 4.8
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => addPanier(vf)}
+                      aria-label="Ajouter au panier"
+                      style={{ background: btnCouleur }}
+                      className="w-6 h-6 rounded-full text-white text-[11px] flex items-center justify-center"
+                    >
+                      🛒
+                    </button>
+                  </div>
+                </div>
               ))}
             </div>
           )}
         </section>
 
-        {/* 8. GRILLE D'ANNONCES */}
+        {/* 9. GRILLE D'ANNONCES */}
         <section className="grid grid-cols-2 sm:grid-cols-3 gap-3">
           {filtered.length === 0 ? (
             <div className="col-span-2 sm:col-span-3 text-center py-10 bg-white border rounded-2xl p-4">
@@ -1231,10 +1416,10 @@ export default function WenzeBusiness() {
               </button>
             </div>
 
-            <div className="grid gap-2">
+            <div className="grid gap-2 max-h-[65vh] overflow-y-auto">
               {optionsModalCategories.map((opt) => (
                 <button
-                  key={opt.titre}
+                  key={opt.id + opt.titre}
                   type="button"
                   onClick={() => choisirCategorieModal(opt.id)}
                   className="flex items-center justify-between rounded-xl border border-gray-200 p-3 text-left hover:border-black"
