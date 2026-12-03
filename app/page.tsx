@@ -38,6 +38,7 @@ import {
 export const dynamic = "force-dynamic";
 
 const MAX_ANNONCES_ACTIVES = 50;
+const MAX_GRILLE_MOBILE = 18;
 
 export const PROVINCES_RDC = [
   "Kinshasa",
@@ -115,6 +116,13 @@ export function distanceKm(
 
 const cleanWa = (n: any): string =>
   (n || "").toString().replace(/[^0-9]/g, "").replace(/^0+/, "");
+
+function isSafeImageSrc(src: any): boolean {
+  if (typeof src !== "string" || !src) return false;
+  if (src.startsWith("data:video")) return false;
+  if (src.startsWith("data:") && src.length > 250000) return false;
+  return true;
+}
 
 function readList(key: string): any[] {
   try {
@@ -213,8 +221,9 @@ function readDesign(): any {
       titre: cfg?.titre || pub?.titre || mapped.title,
       slogan: cfg?.slogan || pub?.slogan || mapped.slogan,
       whatsapp: cfg?.whatsapp || pub?.whatsapp || mapped.whats,
-      logo:
-        cfg?.logo || pub?.logo || themeDesign?.logo || mapped.logo || "",
+      logo: isSafeImageSrc(cfg?.logo || pub?.logo || themeDesign?.logo || mapped.logo)
+        ? cfg?.logo || pub?.logo || themeDesign?.logo || mapped.logo
+        : "",
       couleur:
         themeDesign?.main ||
         pub?.couleur ||
@@ -265,6 +274,7 @@ const DEFAULT_DESIGN = {
 export default function WenzeBusiness() {
   const router = useRouter();
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const syncLockRef = useRef(false);
 
   const [search, setSearch] = useState("");
   const [debounced, setDebounced] = useState("");
@@ -277,7 +287,6 @@ export default function WenzeBusiness() {
   >("TOUS");
   const [modalCategoriesOuvert, setModalCategoriesOuvert] = useState(false);
 
-  // Compte à rebours Ventes Flash
   const [secondesFlash, setSecondesFlash] = useState<number>(
     4 * 3600 + 27 * 60 + 3
   );
@@ -330,63 +339,34 @@ export default function WenzeBusiness() {
   const maCommune = moi?.commune || "Kinshasa";
   const ownerKey = useMemo(() => getOwnerKey(moi), [moi]);
 
-  // Notification simple : uniquement l'activité effectuée + flux DG
+  const afficherToast = useCallback((messageActivite: string) => {
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setActiviteToast(messageActivite);
+    toastTimerRef.current = setTimeout(() => {
+      setActiviteToast("");
+    }, 2400);
+  }, []);
+
   const notifierActiviteEtDG = useCallback(
     (
       typeFlux: "navigation" | "paiement" | "boutique" | "moderation",
       messageActivite: string,
       payload: Record<string, any> = {}
     ) => {
-      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-      setActiviteToast(messageActivite);
-      toastTimerRef.current = setTimeout(() => {
-        setActiviteToast("");
-      }, 2800);
-      notifierFluxDG(typeFlux, messageActivite, {
-        ...payload,
-        acteur: ownerKey || "visiteur",
-      });
-    },
-    [ownerKey]
-  );
-
-  useEffect(() => {
-    const loadDesign = () => {
-      setDesign({ ...DEFAULT_DESIGN, ...readDesign() });
-      setTauxActif(Number(getTauxCDFActif() || 2850));
-      setFavoris(readList("wenze_favoris_ids"));
-      setUtilisateursBruts(readList("wenze_all_users"));
-    };
-    loadDesign();
-    void (async () => {
+      afficherToast(messageActivite);
       try {
-        await hydraterDepuisSupabase();
-        if (supabase) {
-          await chargerConfigTarifsDepuisSupabase(supabase);
-        }
-        loadDesign();
+        notifierFluxDG(typeFlux, messageActivite, {
+          ...payload,
+          acteur: ownerKey || "visiteur",
+        });
       } catch {}
-    })();
-    window.addEventListener("storage", loadDesign);
-    window.addEventListener("wenze-update", loadDesign);
-    window.addEventListener("wenze-design-update", loadDesign);
-    window.addEventListener("wenze-tarifs-update", loadDesign);
-    return () => {
-      window.removeEventListener("storage", loadDesign);
-      window.removeEventListener("wenze-update", loadDesign);
-      window.removeEventListener("wenze-design-update", loadDesign);
-      window.removeEventListener("wenze-tarifs-update", loadDesign);
-    };
-  }, []);
-
-  useEffect(() => {
-    const t = setTimeout(() => setDebounced(search.trim()), 250);
-    return () => clearTimeout(t);
-  }, [search]);
+    },
+    [afficherToast, ownerKey]
+  );
 
   const loadAnnonces = useCallback(() => {
     try {
-      const usersList = readList("wenze_all_users");
+      const usersList = readList("wenze_all_users").slice(0, 100);
       setUtilisateursBruts(usersList);
 
       const usersMap = new Map<string, any>();
@@ -450,8 +430,10 @@ export default function WenzeBusiness() {
           const abv = statutDe(x.wa).abv;
           const prix = Number(a.prixUSD || a.prix || 0);
           const remiseNum = Number(a.remise || 0);
+          const photoSafe = isSafeImageSrc(a.photo) ? a.photo : "";
           return {
             ...a,
+            photo: photoSafe,
             province: a.province || "Kinshasa",
             commune: a.commune || "",
             quartier: a.quartier || "",
@@ -489,6 +471,56 @@ export default function WenzeBusiness() {
   }, []);
 
   useEffect(() => {
+    const refreshLocalState = () => {
+      if (syncLockRef.current) return;
+      syncLockRef.current = true;
+      try {
+        setDesign({ ...DEFAULT_DESIGN, ...readDesign() });
+        setTauxActif(Number(getTauxCDFActif() || 2850));
+        setFavoris(readList("wenze_favoris_ids"));
+        setCartCount(readList("wenze_panier").length);
+        setVisiteur(!estConnecte());
+        try {
+          setAb(verifierAbonnement());
+        } catch {}
+        loadAnnonces();
+      } finally {
+        window.setTimeout(() => {
+          syncLockRef.current = false;
+        }, 50);
+      }
+    };
+
+    refreshLocalState();
+
+    void (async () => {
+      try {
+        await hydraterDepuisSupabase();
+        if (supabase) {
+          await chargerConfigTarifsDepuisSupabase(supabase);
+        }
+        refreshLocalState();
+      } catch {}
+    })();
+
+    window.addEventListener("storage", refreshLocalState);
+    window.addEventListener("wenze-update", refreshLocalState);
+    window.addEventListener("wenze-design-update", refreshLocalState);
+    window.addEventListener("wenze-tarifs-update", refreshLocalState);
+    return () => {
+      window.removeEventListener("storage", refreshLocalState);
+      window.removeEventListener("wenze-update", refreshLocalState);
+      window.removeEventListener("wenze-design-update", refreshLocalState);
+      window.removeEventListener("wenze-tarifs-update", refreshLocalState);
+    };
+  }, [loadAnnonces]);
+
+  useEffect(() => {
+    const t = setTimeout(() => setDebounced(search.trim()), 200);
+    return () => clearTimeout(t);
+  }, [search]);
+
+  useEffect(() => {
     if (!supabase) return;
     let active = true;
 
@@ -524,7 +556,11 @@ export default function WenzeBusiness() {
             whatsapp: row.whatsapp || existing.whatsapp || "",
             ownerWhatsapp: row.whatsapp || existing.ownerWhatsapp || "",
             boutique_id: row.boutique_id || existing.boutique_id,
-            photo: row.image_url || existing.photo || "",
+            photo: isSafeImageSrc(row.image_url)
+              ? row.image_url
+              : isSafeImageSrc(existing.photo)
+              ? existing.photo
+              : "",
             venteFlash: Boolean(row.vente_flash ?? existing.venteFlash),
             statut: row.statut || existing.statut || "ACTIVE",
             is_public: row.statut !== "MASQUEE",
@@ -554,40 +590,16 @@ export default function WenzeBusiness() {
         "postgres_changes",
         { event: "*", schema: "public", table: TABLES.annonces },
         () => {
-          void pullSupabaseAnnonces();
+          if (active) void pullSupabaseAnnonces();
         }
       )
       .subscribe();
 
     return () => {
       active = false;
-      supabase.removeChannel(ch);
-    };
-  }, [loadAnnonces]);
-
-  useEffect(() => {
-    const refreshAb = () => {
       try {
-        setAb(verifierAbonnement());
+        supabase.removeChannel(ch);
       } catch {}
-    };
-    const refreshCart = () => setCartCount(readList("wenze_panier").length);
-    const refreshVisiteur = () => setVisiteur(!estConnecte());
-    const onChange = () => {
-      loadAnnonces();
-      refreshAb();
-      refreshCart();
-      refreshVisiteur();
-    };
-    onChange();
-
-    window.addEventListener("storage", onChange);
-    window.addEventListener("wenze-update", onChange);
-    window.addEventListener("wenze-tarifs-update", onChange);
-    return () => {
-      window.removeEventListener("storage", onChange);
-      window.removeEventListener("wenze-update", onChange);
-      window.removeEventListener("wenze-tarifs-update", onChange);
     };
   }, [loadAnnonces]);
 
@@ -616,10 +628,10 @@ export default function WenzeBusiness() {
       const s = debounced.toLowerCase();
       list = list.filter(
         (a) =>
-          (a.titre || "").toLowerCase().includes(s) ||
-          (a.description || "").toLowerCase().includes(s) ||
-          (a.province || "").toLowerCase().includes(s) ||
-          (a.commune || "").toLowerCase().includes(s)
+          String(a.titre || "").toLowerCase().includes(s) ||
+          String(a.description || "").toLowerCase().includes(s) ||
+          String(a.province || "").toLowerCase().includes(s) ||
+          String(a.commune || "").toLowerCase().includes(s)
       );
     }
 
@@ -634,6 +646,11 @@ export default function WenzeBusiness() {
       })
       .slice(0, MAX_ANNONCES_ACTIVES);
   }, [annonces, estAcheteurSimple, filtrePole, debounced, selectedCat]);
+
+  const grilleAnnonces = useMemo(
+    () => filtered.slice(0, MAX_GRILLE_MOBILE),
+    [filtered]
+  );
 
   const boutiquesPopulaires = useMemo(() => {
     const vus = new Set<string>();
@@ -680,7 +697,7 @@ export default function WenzeBusiness() {
   }, [filtered]);
 
   const ventesFlash = useMemo(
-    () => filtered.filter((a: any) => a.venteFlash).slice(0, 8),
+    () => filtered.filter((a: any) => a.venteFlash).slice(0, 4),
     [filtered]
   );
 
@@ -689,13 +706,13 @@ export default function WenzeBusiness() {
       .sort((a: any, b: any) => {
         const aScore =
           (a.recommandeParDG ? 4 : 0) +
-          ((a.commune || "").toLowerCase() === maCommune.toLowerCase()
+          (String(a.commune || "").toLowerCase() === maCommune.toLowerCase()
             ? 2
             : 0) +
           (a.isPayant ? 1 : 0);
         const bScore =
           (b.recommandeParDG ? 4 : 0) +
-          ((b.commune || "").toLowerCase() === maCommune.toLowerCase()
+          (String(b.commune || "").toLowerCase() === maCommune.toLowerCase()
             ? 2
             : 0) +
           (b.isPayant ? 1 : 0);
@@ -704,8 +721,9 @@ export default function WenzeBusiness() {
       .slice(0, 4);
   }, [filtered, maCommune]);
 
-  const optionsModalCategories = useMemo(
-    () => [
+  const optionsModalCategories = useMemo(() => {
+    const cats = Array.isArray(CATEGORIES_WENZE) ? CATEGORIES_WENZE : [];
+    return [
       {
         id: "all",
         emoji: "🌐",
@@ -713,29 +731,28 @@ export default function WenzeBusiness() {
         description: "Vente en détail et prestataires de service disponibles",
         count: filtered.length,
       },
-      ...CATEGORIES_WENZE.filter((c: any) => {
-        if (c.id === "client") return false;
-        if (estAcheteurSimple && c.id === "gros-autres") return false;
-        return true;
-      }).map((c: any) => ({
-        id: c.id as string,
-        emoji: c.icon || "🛍️",
-        titre: c.titre || c.titreCourt || c.id,
-        description: c.description || c.titreCourt || "",
-        count: filtered.filter((a) => a.categorieId === c.id).length,
-      })),
-    ],
-    [filtered, estAcheteurSimple]
-  );
+      ...cats
+        .filter((c: any) => {
+          if (!c || c.id === "client") return false;
+          if (estAcheteurSimple && c.id === "gros-autres") return false;
+          return true;
+        })
+        .map((c: any) => ({
+          id: String(c.id),
+          emoji: c.icon || "🛍️",
+          titre: c.titre || c.titreCourt || c.id,
+          description: c.description || c.titreCourt || "",
+          count: filtered.filter((a) => a.categorieId === c.id).length,
+        })),
+    ];
+  }, [filtered, estAcheteurSimple]);
 
   const choisirCategorieModal = (catId: string) => {
     setSelectedCat(catId);
     setModalCategoriesOuvert(false);
-    notifierActiviteEtDG("navigation", `Filtre catégorie : ${catId}`, {
-      categorieId: catId,
-    });
+    afficherToast(`Filtre catégorie : ${catId}`);
     if (typeof window !== "undefined") {
-      window.scrollTo({ top: 0, behavior: "smooth" });
+      window.scrollTo({ top: 0, behavior: "auto" });
     }
   };
 
@@ -748,11 +765,7 @@ export default function WenzeBusiness() {
       : [keyStr, ...favoris];
     setFavoris(suivant);
     safeWriteStorage("wenze_favoris_ids", JSON.stringify(suivant));
-    notifierActiviteEtDG(
-      "navigation",
-      existe ? `Retiré des favoris (#${keyStr})` : `Ajouté aux favoris (#${keyStr})`,
-      { annonceId: keyStr }
-    );
+    afficherToast(existe ? "Retiré des favoris" : "Ajouté aux favoris");
   };
 
   const waClean = (design.whatsapp || "").toString().replace(/[^0-9]/g, "");
@@ -765,7 +778,6 @@ export default function WenzeBusiness() {
   };
   const goWhatsAppDG = () => {
     if (!waClean) return;
-    notifierActiviteEtDG("boutique", "Contact WhatsApp support/DG ouvert");
     window.open(
       `https://wa.me/${waClean}?text=${encodeURIComponent(
         "Bonjour WENZE, je veux des infos"
@@ -797,17 +809,13 @@ export default function WenzeBusiness() {
     try {
       const panier = readList("wenze_panier");
       if (panier.some((p: any) => String(p.id) === String(a.id))) {
-        notifierActiviteEtDG("paiement", "Déjà dans le panier", {
-          annonceId: a.id,
-        });
+        afficherToast("Déjà dans le panier");
         return;
       }
       const estGros = estOffreGros(a);
       const minGros = estGros ? Number(a.minimumCommande || 10) : 1;
       if (estGros && !jeSuisGrossiste) {
-        notifierActiviteEtDG("paiement", "Accès gros réservé aux Grossistes/DG", {
-          annonceId: a.id,
-        });
+        afficherToast("Accès gros réservé aux Grossistes/DG");
         return;
       }
       const prixUnitaire = estGros
@@ -837,11 +845,10 @@ export default function WenzeBusiness() {
         uniteGros: a.uniteGros || "Carton",
         minimumCommande: minGros,
         prixAffiche: a.prixAffiche,
-        photo:
-          typeof a.photo === "string" && a.photo.length < 30000 ? a.photo : "",
+        photo: isSafeImageSrc(a.photo) && a.photo.length < 30000 ? a.photo : "",
       });
       if (!safeWriteStorage("wenze_panier", JSON.stringify(panier))) {
-        notifierActiviteEtDG("paiement", "Stockage plein : panier non enregistré");
+        afficherToast("Stockage plein : panier non enregistré");
         return;
       }
       setCartCount(panier.length);
@@ -857,8 +864,7 @@ export default function WenzeBusiness() {
         }
       );
     } catch (e: any) {
-      notifierActiviteEtDG(
-        "paiement",
+      afficherToast(
         e?.name === "QuotaExceededError"
           ? "Stockage plein : supprimez d'anciennes annonces"
           : "Impossible d'ajouter au panier"
@@ -893,20 +899,21 @@ export default function WenzeBusiness() {
   };
 
   const keepCurrent = (a: any) => {
-    safeWriteStorage("wenze_current_produit", JSON.stringify(a));
+    const { photo, images, video, videoUrl, ...leger } = a || {};
+    safeWriteStorage(
+      "wenze_current_produit",
+      JSON.stringify({
+        ...leger,
+        photo: isSafeImageSrc(photo) && String(photo).length < 60000 ? photo : "",
+      })
+    );
   };
   const openProduit = (a: any) => {
     keepCurrent(a);
-    notifierActiviteEtDG("navigation", `Ouverture produit "${a.titre}"`, {
-      annonceId: a.id,
-    });
     router.push("/produit/" + a.id);
   };
   const openVideo = (a: any) => {
     keepCurrent(a);
-    notifierActiviteEtDG("navigation", `Ouverture vidéo "${a.titre}"`, {
-      annonceId: a.id,
-    });
     router.push(a?.id ? `/video?id=${encodeURIComponent(String(a.id))}` : "/video");
   };
 
@@ -954,10 +961,12 @@ export default function WenzeBusiness() {
         {/* 1. HEADER : LOGO WENZE WENZE + COMPTE */}
         <header className="flex items-center justify-between gap-2">
           <Link href="/" className="flex items-center gap-2 min-w-0">
-            {design.logo ? (
+            {design.logo && isSafeImageSrc(design.logo) ? (
               <img
                 src={design.logo}
                 alt={design.titre || APP_NAME}
+                loading="lazy"
+                decoding="async"
                 className="w-9 h-9 rounded-xl object-cover border shrink-0"
               />
             ) : (
@@ -1129,10 +1138,12 @@ export default function WenzeBusiness() {
                       className="w-full text-left"
                     >
                       <div className="h-24 rounded-xl bg-gray-100 overflow-hidden mb-2 flex items-center justify-center">
-                        {rec.photo && !rec.isVideo ? (
+                        {rec.photo && !rec.isVideo && isSafeImageSrc(rec.photo) ? (
                           <img
                             src={rec.photo}
                             alt={rec.titre || "Article"}
+                            loading="lazy"
+                            decoding="async"
                             className="w-full h-full object-cover"
                           />
                         ) : (
@@ -1201,10 +1212,12 @@ export default function WenzeBusiness() {
                   style={{ borderRadius: rayonCarte }}
                   className="relative h-28 bg-gray-900 text-white overflow-hidden text-left p-2 flex flex-col justify-end"
                 >
-                  {vid.photo && !String(vid.photo).startsWith("data:video") ? (
+                  {vid.photo && isSafeImageSrc(vid.photo) ? (
                     <img
                       src={vid.photo}
                       alt={vid.titre || "Vidéo"}
+                      loading="lazy"
+                      decoding="async"
                       className="absolute inset-0 w-full h-full object-cover opacity-70"
                     />
                   ) : null}
@@ -1326,7 +1339,7 @@ export default function WenzeBusiness() {
 
           {ventesFlash.length > 0 && (
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-              {ventesFlash.slice(0, 4).map((vf: any) => (
+              {ventesFlash.map((vf: any) => (
                 <div
                   key={vf.id}
                   style={{ borderRadius: rayonCarte }}
@@ -1343,10 +1356,12 @@ export default function WenzeBusiness() {
                     className="w-full text-left"
                   >
                     <div className="h-24 rounded-xl bg-gray-100 overflow-hidden mb-2 flex items-center justify-center">
-                      {vf.photo && !vf.isVideo ? (
+                      {vf.photo && !vf.isVideo && isSafeImageSrc(vf.photo) ? (
                         <img
                           src={vf.photo}
                           alt={vf.titre || "Vente Flash"}
+                          loading="lazy"
+                          decoding="async"
                           className="w-full h-full object-cover"
                         />
                       ) : (
@@ -1382,7 +1397,7 @@ export default function WenzeBusiness() {
 
         {/* 9. GRILLE D'ANNONCES */}
         <section className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-          {filtered.length === 0 ? (
+          {grilleAnnonces.length === 0 ? (
             <div className="col-span-2 sm:col-span-3 text-center py-10 bg-white border rounded-2xl p-4">
               <p className="text-[28px]">🛍️</p>
               <p className="font-black text-[13px] mt-2">
@@ -1390,7 +1405,7 @@ export default function WenzeBusiness() {
               </p>
             </div>
           ) : (
-            filtered.map((a: any) => (
+            grilleAnnonces.map((a: any) => (
               <AnnonceCard
                 key={a.id}
                 annonce={a}
