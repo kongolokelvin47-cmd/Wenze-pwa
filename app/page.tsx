@@ -95,34 +95,6 @@ export const COMMUNES_KINSHASA = [
   "Selembao",
 ] as const;
 
-  const handleCategoriesClick = () => {
-    if (onOpenCategories) {
-      onOpenCategories();
-    } else {
-      router.push("/categories");
-    }
-  };
-
-  return (
-    <nav
-      aria-label="Navigation principale"
-      className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[460px] sm:max-w-xl md:max-w-3xl bg-white border-t border-gray-200 shadow-[0_-2px_12px_rgba(0,0,0,0.06)] flex items-center z-40"
-    >
-      {renderItem("/", "🏠", "Accueil")}
-      {renderItem(
-        "/categories",
-        "🗂️",
-        "Catégories",
-        undefined,
-        handleCategoriesClick
-      )}
-      {renderItem("/video", "🎬", "Vidéo")}
-      {renderItem("/panier", "🛒", "Panier", cartCount)}
-      {renderItem("/profil", "👤", "Compte")}
-    </nav>
-  );
-    }
-       
 export function distanceKm(
   lat1: number,
   lon1: number,
