@@ -8,65 +8,7 @@ import { normalizeTypeCompte } from "@/lib/categories";
 export const APP_NAME = "WENZE WENZE";
 export const fmtUSD = (n: any) =>
   `${Number(n || 0).toLocaleString("fr-FR")} $`;
-export function BottomNav({ cartCount, onOpenCategories }: any) {
-  const router = useRouter();
-  const pathname = usePathname() || "/";
-  const [design, setDesign] = useState<any>(() => readDesign());
 
-  useEffect(() => {
-    const sync = () => setDesign(readDesign());
-    sync();
-    window.addEventListener("storage", sync);
-    window.addEventListener("wenze-update", sync);
-    window.addEventListener("wenze-design-update", sync);
-    return () => {
-      window.removeEventListener("storage", sync);
-      window.removeEventListener("wenze-update", sync);
-      window.removeEventListener("wenze-design-update", sync);
-    };
-  }, []);
-
-  const couleurActif = `var(--wenze-btn, ${design.couleurBouton || "#6C3CE0"})`;
-
-  const renderItem = (
-    path: string,
-    emoji: string,
-    label: string,
-    badge?: number,
-    onClickOverride?: () => void
-  ) => {
-    const isActive =
-      !onClickOverride &&
-      (path === "/" ? pathname === "/" : pathname.startsWith(path));
-
-    return (
-      <button
-        key={label}
-        type="button"
-        onClick={() =>
-          onClickOverride ? onClickOverride() : router.push(path)
-        }
-        style={{ color: isActive ? couleurActif : "#6B7280" }}
-        className="flex-1 flex flex-col items-center justify-center py-2.5 relative transition"
-      >
-        <span className="text-[20px] leading-none relative">
-          {emoji}
-          {badge && badge > 0 ? (
-            <span className="absolute -top-1.5 -right-3 bg-[#E11D48] text-white text-[9px] font-black min-w-[16px] h-4 px-1 rounded-full flex items-center justify-center">
-              {badge}
-            </span>
-          ) : null}
-        </span>
-        <span
-          className={`text-[10px] mt-1 ${
-            isActive ? "font-black" : "font-semibold"
-          }`}
-        >
-          {label}
-        </span>
-      </button>
-    );
-  };
 export function waLink(wa: any, msg: string = "") {
   let digits = String(wa || "").replace(/[^0-9]/g, "");
   if (digits.startsWith("00")) digits = digits.slice(2);
@@ -653,54 +595,44 @@ export function BottomNav({ cartCount, onOpenCategories }: any) {
     };
   }, []);
 
-  const couleurBtn = `var(--wenze-btn, ${design.couleurBouton || "#6C3CE0"})`;
-  const couleurFond = `var(--wenze-bg, ${design.couleurFond || "#FFFBF0"})`;
+  const couleurActif = `var(--wenze-btn, ${design.couleurBouton || "#6C3CE0"})`;
 
-  const btn = (
+  const renderItem = (
     path: string,
     emoji: string,
     label: string,
     badge?: number,
-    center?: boolean,
     onClickOverride?: () => void
   ) => {
     const isActive =
       !onClickOverride &&
       (path === "/" ? pathname === "/" : pathname.startsWith(path));
+
     return (
       <button
+        key={label}
         type="button"
         onClick={() =>
           onClickOverride ? onClickOverride() : router.push(path)
         }
-        className={`flex-1 flex flex-col items-center py-2 relative ${
-          isActive ? "text-black" : "text-gray-400"
-        } ${center ? "-mt-5" : ""}`}
+        style={{ color: isActive ? couleurActif : "#6B7280" }}
+        className="flex-1 flex flex-col items-center justify-center py-2.5 relative transition"
       >
-        {center ? (
-          <span
-            style={{ background: couleurBtn, borderColor: couleurFond }}
-            className="w-12 h-12 text-white rounded-full flex items-center justify-center text-[20px] shadow-lg border-4"
-          >
-            {emoji}
-          </span>
-        ) : (
-          <span className="text-[20px] relative">
-            {emoji}
-            {badge && badge > 0 ? (
-              <span className="absolute -top-1 -right-3 bg-red-500 text-white text-[9px] font-black w-4 h-4 rounded-full flex items-center justify-center">
-                {badge}
-              </span>
-            ) : null}
-          </span>
-        )}
-        <span className="text-[9px] font-black mt-0.5">{label}</span>
-        {isActive && !center && (
-          <span
-            style={{ background: couleurBtn }}
-            className="w-6 h-1 rounded-full mt-1"
-          />
-        )}
+        <span className="text-[20px] leading-none relative">
+          {emoji}
+          {badge && badge > 0 ? (
+            <span className="absolute -top-1.5 -right-3 bg-[#E11D48] text-white text-[9px] font-black min-w-[16px] h-4 px-1 rounded-full flex items-center justify-center">
+              {badge}
+            </span>
+          ) : null}
+        </span>
+        <span
+          className={`text-[10px] mt-1 ${
+            isActive ? "font-black" : "font-semibold"
+          }`}
+        >
+          {label}
+        </span>
       </button>
     );
   };
@@ -714,20 +646,21 @@ export function BottomNav({ cartCount, onOpenCategories }: any) {
   };
 
   return (
-    <div className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[460px] sm:max-w-xl md:max-w-3xl bg-white border-t shadow-[0_-4px_20px_rgba(0,0,0,0.08)] flex px-2 z-40 rounded-t-2xl">
-      {btn("/", "🏠", "Accueil")}
-      {btn(
+    <nav
+      aria-label="Navigation principale"
+      className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[460px] sm:max-w-xl md:max-w-3xl bg-white border-t border-gray-200 shadow-[0_-2px_12px_rgba(0,0,0,0.06)] flex items-center z-40"
+    >
+      {renderItem("/", "🏠", "Accueil")}
+      {renderItem(
         "/categories",
         "🗂️",
         "Catégories",
         undefined,
-        false,
         handleCategoriesClick
       )}
-      {btn("/video", "🎬", "Vidéo", undefined, true)}
-      {btn("/boutiques", "🏪", "Boutiques")}
-      {btn("/panier", "🛒", "Panier", cartCount)}
-      {btn("/profil", "👤", "Compte")}
-    </div>
+      {renderItem("/video", "🎬", "Vidéo")}
+      {renderItem("/panier", "🛒", "Panier", cartCount)}
+      {renderItem("/profil", "👤", "Compte")}
+    </nav>
   );
 }
