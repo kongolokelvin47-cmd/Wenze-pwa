@@ -137,7 +137,7 @@ export function HomeHeader({
           <input
             value={search}
             onChange={(e) => onSearch(e.target.value)}
-            placeholder="Rechercher produit, service, quartier, commune, province..."
+            placeholder="Que recherchez-vous ?"
             className="flex-1 min-w-0 outline-none text-[12px] font-bold px-2 bg-transparent"
           />
           {search && (
@@ -170,9 +170,6 @@ export function HomeHeader({
         <span className="text-[10px] font-black bg-white border px-2.5 py-1 rounded-full">
           {usd(1)} = {toCDFString(1)} ({tauxActif.toLocaleString("fr-FR")} FC)
         </span>
-        <span className="text-[10px] font-black bg-emerald-50 text-emerald-800 border border-emerald-200 px-2.5 py-1 rounded-full">
-          0 % commission
-        </span>
         {payantCount > 0 && (
           <span className="text-[10px] font-black bg-green-100 px-2.5 py-1 rounded-full">
             ✅ {payantCount} vérifiés
@@ -193,43 +190,45 @@ export function HomeHeader({
         )}
       </div>
 
-      <div className="flex gap-2 overflow-x-auto px-3 sm:px-5 mt-2.5 pb-1 scrollbar-hide max-w-6xl mx-auto">
-        <button
-          type="button"
-          onClick={() => onSelectCat("all")}
-          style={
-            selectedCat === "all"
-              ? { background: couleurBtn, borderColor: couleurBtn }
-              : undefined
-          }
-          className={`shrink-0 px-3.5 py-1.5 rounded-full font-black text-[11px] border-2 transition ${
-            selectedCat === "all"
-              ? "text-white"
-              : "bg-white border-gray-200 text-gray-900"
-          }`}
-        >
-          🏠 Tout ({totalCount})
-        </button>
-        {tabs?.map((t: any) => (
+      {Array.isArray(tabs) && tabs.length > 0 && (
+        <div className="flex gap-2 overflow-x-auto px-3 sm:px-5 mt-2.5 pb-1 scrollbar-hide max-w-6xl mx-auto">
           <button
             type="button"
-            key={t.id}
-            onClick={() => onSelectCat(t.id)}
+            onClick={() => onSelectCat("all")}
             style={
-              selectedCat === t.id
+              selectedCat === "all"
                 ? { background: couleurBtn, borderColor: couleurBtn }
                 : undefined
             }
             className={`shrink-0 px-3.5 py-1.5 rounded-full font-black text-[11px] border-2 transition ${
-              selectedCat === t.id
+              selectedCat === "all"
                 ? "text-white"
                 : "bg-white border-gray-200 text-gray-900"
             }`}
           >
-            {t.label} ({t.count})
+            Tout ({totalCount})
           </button>
-        ))}
-      </div>
+          {tabs.map((t: any) => (
+            <button
+              type="button"
+              key={t.id}
+              onClick={() => onSelectCat(t.id)}
+              style={
+                selectedCat === t.id
+                  ? { background: couleurBtn, borderColor: couleurBtn }
+                  : undefined
+              }
+              className={`shrink-0 px-3.5 py-1.5 rounded-full font-black text-[11px] border-2 transition ${
+                selectedCat === t.id
+                  ? "text-white"
+                  : "bg-white border-gray-200 text-gray-900"
+              }`}
+            >
+              {t.label} ({t.count})
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -297,7 +296,7 @@ export function AnnonceCard(props: any) {
     ? `${usd(grosUsd)} • ${toCDFString(grosUsd)} / ${
         item.uniteGros || "Carton"
       }`
-    : `${usd(detailUsd)} • ${item.prixCDF || toCDFString(detailUsd)}`;
+    : `${item.prixCDF || toCDFString(detailUsd)} • ${usd(detailUsd)}`;
 
   const lieuAffiche = item.quartier
     ? `${item.commune || "Kinshasa"} • Q/ ${item.quartier}`
@@ -403,7 +402,7 @@ export function AnnonceCard(props: any) {
           {prixAffiche}
         </p>
         <p className="text-[10px] text-gray-500 mt-0.5 line-clamp-1">
-          {item.vendeurBadge || "🆓"} {item.vendeurPalier || "0% commission"} •{" "}
+          {item.vendeurBadge || "🆓"} {item.vendeurPalier || "Standard"} •{" "}
           {lieuAffiche}
           {distLabel}
           {afficherTarifGros && item.minimumCommande
@@ -562,7 +561,7 @@ export function ImageViewer(props: any) {
           <p className="text-[12px] text-gray-600">{data.description}</p>
         )}
         <p className="font-black text-[15px]">
-          {usd(prixUsd)} • {prixCdf}
+          {prixCdf} • {usd(prixUsd)}
           {afficherTarifGros ? ` / ${data.uniteGros || "Carton"}` : ""}
         </p>
         <div className="flex gap-2">
