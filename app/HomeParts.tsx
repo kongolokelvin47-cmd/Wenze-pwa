@@ -85,7 +85,6 @@ export function HomeHeader({
   boostedCount,
   search,
   onSearch,
-  tabs,
   selectedCat,
   onSelectCat,
   totalCount,
@@ -170,6 +169,9 @@ export function HomeHeader({
         <span className="text-[10px] font-black bg-white border px-2.5 py-1 rounded-full">
           {usd(1)} = {toCDFString(1)} ({tauxActif.toLocaleString("fr-FR")} FC)
         </span>
+        <span className="text-[10px] font-black bg-emerald-50 text-emerald-800 border border-emerald-200 px-2.5 py-1 rounded-full">
+          0 % commission
+        </span>
         {payantCount > 0 && (
           <span className="text-[10px] font-black bg-green-100 px-2.5 py-1 rounded-full">
             ✅ {payantCount} vérifiés
@@ -188,47 +190,16 @@ export function HomeHeader({
             {ab.palierId}
           </span>
         )}
-      </div>
-
-      {Array.isArray(tabs) && tabs.length > 0 && (
-        <div className="flex gap-2 overflow-x-auto px-3 sm:px-5 mt-2.5 pb-1 scrollbar-hide max-w-6xl mx-auto">
+        {selectedCat && selectedCat !== "all" && onSelectCat && (
           <button
             type="button"
             onClick={() => onSelectCat("all")}
-            style={
-              selectedCat === "all"
-                ? { background: couleurBtn, borderColor: couleurBtn }
-                : undefined
-            }
-            className={`shrink-0 px-3.5 py-1.5 rounded-full font-black text-[11px] border-2 transition ${
-              selectedCat === "all"
-                ? "text-white"
-                : "bg-white border-gray-200 text-gray-900"
-            }`}
+            className="text-[10px] font-black bg-black text-white px-2.5 py-1 rounded-full"
           >
-            Tout ({totalCount})
+            ✕ {selectedCat}
           </button>
-          {tabs.map((t: any) => (
-            <button
-              type="button"
-              key={t.id}
-              onClick={() => onSelectCat(t.id)}
-              style={
-                selectedCat === t.id
-                  ? { background: couleurBtn, borderColor: couleurBtn }
-                  : undefined
-              }
-              className={`shrink-0 px-3.5 py-1.5 rounded-full font-black text-[11px] border-2 transition ${
-                selectedCat === t.id
-                  ? "text-white"
-                  : "bg-white border-gray-200 text-gray-900"
-              }`}
-            >
-              {t.label} ({t.count})
-            </button>
-          ))}
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }
@@ -293,7 +264,7 @@ export function AnnonceCard(props: any) {
   const grosUsd = Number(item.prixGros || item.prix || 0);
   const detailUsd = Number(item.prix || 0);
   const prixAffiche = afficherTarifGros
-    ? `${usd(grosUsd)} • ${toCDFString(grosUsd)} / ${
+    ? `${toCDFString(grosUsd)} • ${usd(grosUsd)} / ${
         item.uniteGros || "Carton"
       }`
     : `${item.prixCDF || toCDFString(detailUsd)} • ${usd(detailUsd)}`;
@@ -368,8 +339,10 @@ export function AnnonceCard(props: any) {
             🔥 BOOSTÉ
           </span>
         ) : estFlash ? (
-          <span className="absolute top-2 right-2 bg-[#FF6B00] text-white text-[9px] font-black px-2 py-0.5 rounded-full">
-            ⚡ VENTE FLASH
+          <span className="absolute top-2 right-2 bg-[#E11D48] text-white text-[9px] font-black px-2 py-0.5 rounded-full">
+            {Number(item.remise || 0) > 0
+              ? `-${Number(item.remise)}%`
+              : "⚡ FLASH"}
           </span>
         ) : null}
         {afficherTarifGros && (
@@ -696,7 +669,7 @@ export function BottomNav({ cartCount, onOpenCategories }: any) {
       {btn("/video", "🎬", "Vidéo", undefined, true)}
       {btn("/boutiques", "🏪", "Boutiques")}
       {btn("/panier", "🛒", "Panier", cartCount)}
-      {btn("/profil", "👤", "Profil")}
+      {btn("/profil", "👤", "Compte")}
     </div>
   );
 }
