@@ -94,7 +94,94 @@ export const COMMUNES_KINSHASA = [
   "Nsele",
   "Selembao",
 ] as const;
+export function BottomNav({ cartCount, onOpenCategories }: any) {
+  const router = useRouter();
+  const pathname = usePathname() || "/";
+  const [design, setDesign] = useState<any>(() => readDesign());
 
+  useEffect(() => {
+    const sync = () => setDesign(readDesign());
+    sync();
+    window.addEventListener("storage", sync);
+    window.addEventListener("wenze-update", sync);
+    window.addEventListener("wenze-design-update", sync);
+    return () => {
+      window.removeEventListener("storage", sync);
+      window.removeEventListener("wenze-update", sync);
+      window.removeEventListener("wenze-design-update", sync);
+    };
+  }, []);
+
+  const couleurActif = `var(--wenze-btn, ${design.couleurBouton || "#6C3CE0"})`;
+
+  const renderItem = (
+    path: string,
+    emoji: string,
+    label: string,
+    badge?: number,
+    onClickOverride?: () => void
+  ) => {
+    const isActive =
+      !onClickOverride &&
+      (path === "/" ? pathname === "/" : pathname.startsWith(path));
+
+    return (
+      <button
+        key={label}
+        type="button"
+        onClick={() =>
+          onClickOverride ? onClickOverride() : router.push(path)
+        }
+        style={{ color: isActive ? couleurActif : "#6B7280" }}
+        className="flex-1 flex flex-col items-center justify-center py-2.5 relative transition"
+      >
+        <span className="text-[20px] leading-none relative">
+          {emoji}
+          {badge && badge > 0 ? (
+            <span className="absolute -top-1.5 -right-3 bg-[#E11D48] text-white text-[9px] font-black min-w-[16px] h-4 px-1 rounded-full flex items-center justify-center">
+              {badge}
+            </span>
+          ) : null}
+        </span>
+        <span
+          className={`text-[10px] mt-1 ${
+            isActive ? "font-black" : "font-semibold"
+          }`}
+        >
+          {label}
+        </span>
+      </button>
+    );
+  };
+
+  const handleCategoriesClick = () => {
+    if (onOpenCategories) {
+      onOpenCategories();
+    } else {
+      router.push("/categories");
+    }
+  };
+
+  return (
+    <nav
+      aria-label="Navigation principale"
+      className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[460px] sm:max-w-xl md:max-w-3xl bg-white border-t border-gray-200 shadow-[0_-2px_12px_rgba(0,0,0,0.06)] flex items-center z-40"
+    >
+      {renderItem("/", "🏠", "Accueil")}
+      {renderItem(
+        "/categories",
+        "🗂️",
+        "Catégories",
+        undefined,
+        handleCategoriesClick
+      )}
+      {renderItem("/video", "🎬", "Vidéo")}
+      {renderItem("/panier", "🛒", "Panier", cartCount)}
+      {renderItem("/profil", "👤", "Compte")}
+    </nav>
+  );
+    }
+       
 export function distanceKm(
   lat1: number,
   lon1: number,
