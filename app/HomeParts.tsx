@@ -1,41 +1,51 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import React, { useState, useEffect } from "react";
 import { useRouter, usePathname } from "next/navigation";
 import { getTauxCDFActif, toCDFString, usd } from "@/lib/paiement";
 import { normalizeTypeCompte } from "@/lib/categories";
 
-export const APP_NAME = "WENZE";
+export const APP_NAME = "WENZE WENZE";
 export const fmtUSD = (n: any) =>
   `${Number(n || 0).toLocaleString("fr-FR")} $`;
 
 export function waLink(wa: any, msg: string = "") {
-  const clean = (wa || "")
-    .toString()
-    .replace(/[^0-9]/g, "")
-    .replace(/^0+/, "");
-  if (!clean) return "";
-  const full = clean.startsWith("243") ? clean : "243" + clean.slice(-9);
+  let digits = String(wa || "").replace(/[^0-9]/g, "");
+  if (digits.startsWith("00")) digits = digits.slice(2);
+  if (digits.startsWith("243")) {
+    const local = digits.slice(3).replace(/^0+/, "");
+    return local ? `https://wa.me/243${local}?text=${encodeURIComponent(msg)}` : "";
+  }
+  digits = digits.replace(/^0+/, "");
+  if (!digits) return "";
+  const full = digits.length === 9 && /^[89]/.test(digits) ? `243${digits}` : digits;
   return `https://wa.me/${full}?text=${encodeURIComponent(msg)}`;
 }
 
 function readDesign(): any {
   try {
     if (typeof window === "undefined") return {};
+    const root = document.documentElement;
+    const cssBg = getComputedStyle(root).getPropertyValue("--wenze-bg").trim();
+    const cssBtn = getComputedStyle(root).getPropertyValue("--wenze-btn").trim();
+    const cssRadius = getComputedStyle(root).getPropertyValue("--wenze-radius").trim();
+
     const rawCfg = localStorage.getItem("wenze_config_publique");
     const rawTheme = localStorage.getItem("wenze_theme_design");
     const rawPub = localStorage.getItem("wenze_design_pub");
     const cfg = rawCfg ? JSON.parse(rawCfg) : {};
     const theme = rawTheme ? JSON.parse(rawTheme) : {};
     const pub = rawPub ? JSON.parse(rawPub) : {};
+
     return {
       logo: cfg?.logo || pub?.logo || theme?.logo || "",
       couleur: theme?.main || pub?.couleur || cfg?.couleur || "#6C3CE0",
       couleurBouton:
-        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
+        cssBtn || theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#6C3CE0",
       couleurFond:
-        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
-      rayonCarte: pub?.rayonCarte || theme?.radius || "20px",
+        cssBg || theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      rayonCarte:
+        cssRadius || pub?.rayonCarte || theme?.radius || "16px",
       ...pub,
     };
   } catch {}
@@ -68,13 +78,13 @@ export function HomeHeader({
 }: any) {
   const [design, setDesign] = useState<any>(() => readDesign());
   const [tauxActif, setTauxActif] = useState<number>(() =>
-    Number(getTauxCDFActif() || 2300)
+    Number(getTauxCDFActif() || 2850)
   );
 
   useEffect(() => {
     const syncDesign = () => {
       setDesign(readDesign());
-      setTauxActif(Number(getTauxCDFActif() || 2300));
+      setTauxActif(Number(getTauxCDFActif() || 2850));
     };
     syncDesign();
     window.addEventListener("storage", syncDesign);
@@ -90,15 +100,15 @@ export function HomeHeader({
   }, []);
 
   const couleurAccent = design.couleur || "#6C3CE0";
-  const couleurBtn = design.couleurBouton || "#000000";
-  const couleurFond = design.couleurFond || "#FFFBF0";
+  const couleurBtn = "var(--wenze-btn, " + (design.couleurBouton || "#6C3CE0") + ")";
+  const couleurFond = "var(--wenze-bg, " + (design.couleurFond || "#FFFBF0") + ")";
 
   return (
     <div
       style={{ background: couleurFond }}
-      className="sticky top-0 z-30 backdrop-blur pb-2 pt-2"
+      className="sticky top-0 z-30 backdrop-blur pb-2 pt-2 border-b border-black/5"
     >
-      <div className="px-4 flex gap-2 items-center">
+      <div className="px-3 sm:px-5 flex gap-2 items-center max-w-6xl mx-auto">
         {design.logo ? (
           <img
             src={design.logo}
@@ -106,13 +116,13 @@ export function HomeHeader({
             className="w-8 h-8 rounded-full object-cover border shrink-0"
           />
         ) : null}
-        <div className="flex-1 flex items-center bg-white border rounded-full px-3 py-2">
+        <div className="flex-1 min-w-0 flex items-center bg-white border rounded-full px-3 py-2 shadow-2xs">
           <span className="text-[14px]">🔍</span>
           <input
             value={search}
             onChange={(e) => onSearch(e.target.value)}
-            placeholder="Rechercher produit, quartier, commune..."
-            className="flex-1 outline-none text-[12px] font-bold px-2 bg-transparent"
+            placeholder="Rechercher produit, service, quartier, commune, province..."
+            className="flex-1 min-w-0 outline-none text-[12px] font-bold px-2 bg-transparent"
           />
           {search && (
             <button
@@ -130,33 +140,36 @@ export function HomeHeader({
             aria-expanded={Boolean(filtreOuvert)}
             onClick={onToggleFiltre}
             style={{ background: couleurBtn }}
-            className="shrink-0 text-white px-3.5 py-2 rounded-full font-black text-[11px]"
+            className="shrink-0 text-white px-3.5 py-2 rounded-full font-black text-[11px] shadow-2xs"
           >
             Filtre
           </button>
         )}
       </div>
 
-      <div className="px-4 mt-2 flex gap-2 items-center flex-wrap">
-        <span className="text-[10px] font-black bg-white border px-2 py-1 rounded-full">
+      <div className="px-3 sm:px-5 mt-2 flex gap-2 items-center flex-wrap max-w-6xl mx-auto">
+        <span className="text-[10px] font-black bg-white border px-2.5 py-1 rounded-full">
           {totalCount} annonces
         </span>
-        <span className="text-[10px] font-black bg-white border px-2 py-1 rounded-full">
-          {usd(1)} = {toCDFString(1)} ({tauxActif})
+        <span className="text-[10px] font-black bg-white border px-2.5 py-1 rounded-full">
+          {usd(1)} = {toCDFString(1)} ({tauxActif.toLocaleString("fr-FR")} FC)
+        </span>
+        <span className="text-[10px] font-black bg-emerald-50 text-emerald-800 border border-emerald-200 px-2.5 py-1 rounded-full">
+          0 % commission
         </span>
         {payantCount > 0 && (
-          <span className="text-[10px] font-black bg-green-100 px-2 py-1 rounded-full">
-            ✅ {payantCount} payants
+          <span className="text-[10px] font-black bg-green-100 px-2.5 py-1 rounded-full">
+            ✅ {payantCount} vérifiés
           </span>
         )}
         {boostedCount > 0 && (
-          <span className="text-[10px] font-black bg-yellow-100 px-2 py-1 rounded-full">
+          <span className="text-[10px] font-black bg-yellow-100 px-2.5 py-1 rounded-full">
             🔥 {boostedCount} boostés
           </span>
         )}
         {ab?.palierId && (
           <span
-            className="text-[10px] font-black px-2 py-1 rounded-full"
+            className="text-[10px] font-black px-2.5 py-1 rounded-full"
             style={{ background: couleurAccent, color: "#fff" }}
           >
             {ab.palierId}
@@ -164,14 +177,16 @@ export function HomeHeader({
         )}
       </div>
 
-      <div className="flex gap-2 overflow-x-auto px-4 mt-2.5 pb-1 scrollbar-hide">
+      <div className="flex gap-2 overflow-x-auto px-3 sm:px-5 mt-2.5 pb-1 scrollbar-hide max-w-6xl mx-auto">
         <button
           type="button"
           onClick={() => onSelectCat("all")}
           style={
-            selectedCat === "all" ? { background: couleurBtn, borderColor: couleurBtn } : undefined
+            selectedCat === "all"
+              ? { background: couleurBtn, borderColor: couleurBtn }
+              : undefined
           }
-          className={`shrink-0 px-3.5 py-1.5 rounded-full font-black text-[11px] border-2 ${
+          className={`shrink-0 px-3.5 py-1.5 rounded-full font-black text-[11px] border-2 transition ${
             selectedCat === "all"
               ? "text-white"
               : "bg-white border-gray-200 text-gray-900"
@@ -189,7 +204,7 @@ export function HomeHeader({
                 ? { background: couleurBtn, borderColor: couleurBtn }
                 : undefined
             }
-            className={`shrink-0 px-3.5 py-1.5 rounded-full font-black text-[11px] border-2 ${
+            className={`shrink-0 px-3.5 py-1.5 rounded-full font-black text-[11px] border-2 transition ${
               selectedCat === t.id
                 ? "text-white"
                 : "bg-white border-gray-200 text-gray-900"
@@ -270,22 +285,21 @@ export function AnnonceCard(props: any) {
         item.prixCDF || toCDFString(detailUsd)
       }`;
 
-  const lieuAffiche =
-    item.quartier
-      ? `${item.commune || "Kinshasa"} • Q/ ${item.quartier}`
-      : item.commune || item.province || "Kinshasa";
+  const lieuAffiche = item.quartier
+    ? `${item.commune || "Kinshasa"} • Q/ ${item.quartier}`
+    : item.commune || item.province || "Kinshasa";
   const distLabel =
     typeof item._distanceKm === "number"
       ? ` • ${item._distanceKm.toFixed(1)} km`
       : "";
 
-  const rayon = design.rayonCarte || "16px";
-  const couleurBtn = design.couleurBouton || "#000000";
+  const rayon = "var(--wenze-radius, " + (design.rayonCarte || "16px") + ")";
+  const couleurBtn = "var(--wenze-btn, " + (design.couleurBouton || "#6C3CE0") + ")";
 
   return (
     <div
       style={{ borderRadius: rayon }}
-      className="bg-white border overflow-hidden flex flex-col shadow-sm relative"
+      className="bg-white border overflow-hidden flex flex-col shadow-sm relative min-w-0"
     >
       {jeSuisDG && handleToggleRecommande && (
         <button
@@ -308,7 +322,7 @@ export function AnnonceCard(props: any) {
       <button
         type="button"
         onClick={() => handleMedia && handleMedia(item)}
-        className="relative w-full h-[150px] bg-gray-100 overflow-hidden"
+        className="relative w-full h-[150px] sm:h-[175px] bg-gray-100 overflow-hidden"
       >
         {item.photo ? (
           item.isVideo ? (
@@ -360,9 +374,9 @@ export function AnnonceCard(props: any) {
       <button
         type="button"
         onClick={() => handleOpen && handleOpen(item)}
-        className="text-left p-3 flex-1"
+        className="text-left p-3 flex-1 min-w-0"
       >
-        <p className="font-black text-[12px] leading-tight line-clamp-2">
+        <p className="font-black text-[12px] leading-tight line-clamp-2 break-words">
           {item.titre}
         </p>
         <p className="text-[10px] text-gray-500 mt-1 line-clamp-1">
@@ -370,12 +384,12 @@ export function AnnonceCard(props: any) {
         </p>
         <p
           className="font-black text-[12px] mt-2 leading-snug"
-          style={{ color: afficherTarifGros ? "#EA580C" : "#000" }}
+          style={{ color: afficherTarifGros ? "#EA580C" : "#111827" }}
         >
           {prixAffiche}
         </p>
-        <p className="text-[10px] text-gray-500 mt-0.5">
-          {item.vendeurBadge || "🆓"} {item.vendeurPalier || "Freemium"} •{" "}
+        <p className="text-[10px] text-gray-500 mt-0.5 line-clamp-1">
+          {item.vendeurBadge || "🆓"} {item.vendeurPalier || "0% commission"} •{" "}
           {lieuAffiche}
           {distLabel}
           {afficherTarifGros && item.minimumCommande
@@ -389,14 +403,14 @@ export function AnnonceCard(props: any) {
           type="button"
           onClick={() => handleCart && handleCart(item)}
           style={{ background: couleurBtn }}
-          className="flex-1 text-white py-2.5 rounded-full font-black text-[11px]"
+          className="flex-1 text-white py-2.5 rounded-full font-black text-[11px] transition"
         >
           🛒 Ajouter
         </button>
         <button
           type="button"
           onClick={() => handleContact && handleContact(item)}
-          className="flex-1 bg-green-500 text-white py-2.5 rounded-full font-black text-[11px]"
+          className="flex-1 bg-[#25D366] text-white py-2.5 rounded-full font-black text-[11px] transition"
         >
           💬 WhatsApp
         </button>
@@ -454,7 +468,7 @@ export function ImageViewer(props: any) {
     ? Number(data.prixGros || data.prix || 0)
     : Number(data.prix || 0);
   const prixCdf = data.prixCDF || toCDFString(prixUsd);
-  const couleurBtn = design.couleurBouton || "#000000";
+  const couleurBtn = "var(--wenze-btn, " + (design.couleurBouton || "#6C3CE0") + ")";
 
   const telechargerVisuel = () => {
     try {
@@ -489,7 +503,7 @@ export function ImageViewer(props: any) {
 
   return (
     <div className="fixed inset-0 z-50 bg-black/90 flex flex-col">
-      <div className="flex justify-between items-center p-4">
+      <div className="flex justify-between items-center p-4 max-w-4xl w-full mx-auto">
         <button
           type="button"
           onClick={onClose}
@@ -511,7 +525,7 @@ export function ImageViewer(props: any) {
         </button>
       </div>
 
-      <div className="flex-1 flex items-center justify-center p-4 overflow-hidden">
+      <div className="flex-1 flex items-center justify-center p-4 overflow-hidden max-w-4xl w-full mx-auto">
         {data.isVideo ? (
           <video
             src={photo}
@@ -528,7 +542,7 @@ export function ImageViewer(props: any) {
         )}
       </div>
 
-      <div className="p-4 bg-white rounded-t-[24px] space-y-2">
+      <div className="p-4 bg-white rounded-t-[24px] space-y-2 max-w-3xl w-full mx-auto">
         <p className="font-black text-[15px]">{data.titre}</p>
         {data.description && (
           <p className="text-[12px] text-gray-600">{data.description}</p>
@@ -549,7 +563,7 @@ export function ImageViewer(props: any) {
           <button
             type="button"
             onClick={() => handleContact && handleContact(data)}
-            className="flex-1 bg-green-500 text-white py-3.5 rounded-full font-black text-[12px]"
+            className="flex-1 bg-[#25D366] text-white py-3.5 rounded-full font-black text-[12px]"
           >
             💬 Contacter
           </button>
@@ -558,7 +572,7 @@ export function ImageViewer(props: any) {
           <button
             type="button"
             onClick={() => handleOpen(data)}
-            style={{ background: design.couleurFond || "#FFFBF0" }}
+            style={{ background: "var(--wenze-bg, #FFFBF0)" }}
             className="w-full border-2 border-black py-3 rounded-full font-black text-[12px]"
           >
             Voir la page produit →
@@ -595,8 +609,8 @@ export function BottomNav({ cartCount, onOpenCategories }: any) {
     };
   }, []);
 
-  const couleurBtn = design.couleurBouton || "#000000";
-  const couleurFond = design.couleurFond || "#FFFBF0";
+  const couleurBtn = "var(--wenze-btn, " + (design.couleurBouton || "#6C3CE0") + ")";
+  const couleurFond = "var(--wenze-bg, " + (design.couleurFond || "#FFFBF0") + ")";
 
   const btn = (
     path: string,
@@ -656,7 +670,7 @@ export function BottomNav({ cartCount, onOpenCategories }: any) {
   };
 
   return (
-    <div className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[430px] bg-white border-t shadow-[0_-4px_20px_rgba(0,0,0,0.08)] flex px-2 z-40">
+    <div className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[460px] sm:max-w-xl md:max-w-3xl bg-white border-t shadow-[0_-4px_20px_rgba(0,0,0,0.08)] flex px-2 z-40 rounded-t-2xl">
       {btn("/", "🏠", "Accueil")}
       {btn(
         "/",
