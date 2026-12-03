@@ -25,43 +25,32 @@ export function waLink(wa: any, msg: string = "") {
   return `https://wa.me/${full}?text=${encodeURIComponent(msg)}`;
 }
 
+function isSafeMedia(src: any): boolean {
+  if (typeof src !== "string" || !src) return false;
+  if (src.startsWith("data:video")) return false;
+  if (src.startsWith("data:") && src.length > 250000) return false;
+  return true;
+}
+
 function readDesign(): any {
   try {
     if (typeof window === "undefined") return {};
-    const root = document.documentElement;
-    const cssBg = getComputedStyle(root)
-      .getPropertyValue("--wenze-bg")
-      .trim();
-    const cssBtn = getComputedStyle(root)
-      .getPropertyValue("--wenze-btn")
-      .trim();
-    const cssRadius = getComputedStyle(root)
-      .getPropertyValue("--wenze-radius")
-      .trim();
-
     const rawCfg = localStorage.getItem("wenze_config_publique");
     const rawTheme = localStorage.getItem("wenze_theme_design");
     const rawPub = localStorage.getItem("wenze_design_pub");
     const cfg = rawCfg ? JSON.parse(rawCfg) : {};
     const theme = rawTheme ? JSON.parse(rawTheme) : {};
     const pub = rawPub ? JSON.parse(rawPub) : {};
+    const logo = cfg?.logo || pub?.logo || theme?.logo || "";
 
     return {
-      logo: cfg?.logo || pub?.logo || theme?.logo || "",
+      logo: isSafeMedia(logo) ? logo : "",
       couleur: theme?.main || pub?.couleur || cfg?.couleur || "#6C3CE0",
       couleurBouton:
-        cssBtn ||
-        theme?.btn ||
-        pub?.couleurBouton ||
-        cfg?.couleurBouton ||
-        "#6C3CE0",
+        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#6C3CE0",
       couleurFond:
-        cssBg ||
-        theme?.bg ||
-        pub?.couleurFond ||
-        cfg?.couleurFond ||
-        "#FFFBF0",
-      rayonCarte: cssRadius || pub?.rayonCarte || theme?.radius || "16px",
+        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
+      rayonCarte: pub?.rayonCarte || theme?.radius || "16px",
       ...pub,
     };
   } catch {}
@@ -101,14 +90,9 @@ export function HomeHeader({
       setDesign(readDesign());
       setTauxActif(Number(getTauxCDFActif() || 2850));
     };
-    syncDesign();
-    window.addEventListener("storage", syncDesign);
-    window.addEventListener("wenze-update", syncDesign);
     window.addEventListener("wenze-design-update", syncDesign);
     window.addEventListener("wenze-tarifs-update", syncDesign);
     return () => {
-      window.removeEventListener("storage", syncDesign);
-      window.removeEventListener("wenze-update", syncDesign);
       window.removeEventListener("wenze-design-update", syncDesign);
       window.removeEventListener("wenze-tarifs-update", syncDesign);
     };
@@ -128,12 +112,15 @@ export function HomeHeader({
           <img
             src={design.logo}
             alt={APP_NAME}
+            loading="lazy"
+            decoding="async"
             className="w-8 h-8 rounded-full object-cover border shrink-0"
           />
         ) : null}
         <div className="flex-1 min-w-0 flex items-center bg-white border rounded-full px-3 py-2 shadow-2xs">
           <span className="text-[14px]">🔍</span>
           <input
+            type="search"
             value={search}
             onChange={(e) => onSearch(e.target.value)}
             placeholder="Que recherchez-vous ?"
@@ -209,31 +196,13 @@ export function AnnonceCard(props: any) {
   const item = props.a || props.annonce;
   if (!item) return null;
 
-  const [design, setDesign] = useState<any>(() => readDesign());
-  const [moi, setMoi] = useState<any>(() => readCurrentUser());
-
-  useEffect(() => {
-    const sync = () => {
-      setDesign(readDesign());
-      setMoi(readCurrentUser());
-    };
-    sync();
-    window.addEventListener("storage", sync);
-    window.addEventListener("wenze-update", sync);
-    window.addEventListener("wenze-design-update", sync);
-    return () => {
-      window.removeEventListener("storage", sync);
-      window.removeEventListener("wenze-update", sync);
-      window.removeEventListener("wenze-design-update", sync);
-    };
-  }, []);
-
   const handleMedia = props.onMedia || props.onImage;
   const handleOpen = props.onOpen;
   const handleCart = props.onCart || props.onAddPanier;
   const handleContact = props.onContact || props.onContacter;
   const handleToggleRecommande = props.onToggleRecommande;
 
+  const moi = props.moi !== undefined ? props.moi : readCurrentUser();
   const monType = normalizeTypeCompte(
     moi?.typeCompte || moi?.type_compte || moi?.role
   );
@@ -277,8 +246,9 @@ export function AnnonceCard(props: any) {
       ? ` • ${item._distanceKm.toFixed(1)} km`
       : "";
 
-  const rayon = `var(--wenze-radius, ${design.rayonCarte || "16px"})`;
-  const couleurBtn = `var(--wenze-btn, ${design.couleurBouton || "#6C3CE0"})`;
+  const rayon = `var(--wenze-radius, ${props.rayonCarte || "16px"})`;
+  const couleurBtn = `var(--wenze-btn, ${props.couleurBouton || "#6C3CE0"})`;
+  const hasPhoto = isSafeMedia(item.photo);
 
   return (
     <div
@@ -306,31 +276,33 @@ export function AnnonceCard(props: any) {
       <button
         type="button"
         onClick={() => handleMedia && handleMedia(item)}
-        className="relative w-full h-[150px] sm:h-[175px] bg-gray-100 overflow-hidden"
+        className="relative w-full h-[145px] sm:h-[170px] bg-gray-100 overflow-hidden"
       >
-        {item.photo ? (
+        {hasPhoto ? (
           item.isVideo ? (
             <video
               src={item.photo}
               className="w-full h-full object-cover"
               muted
               playsInline
-              preload="metadata"
+              preload="none"
             />
           ) : (
             <img
               src={item.photo}
               alt={item.titre || "Annonce"}
+              loading="lazy"
+              decoding="async"
               className="w-full h-full object-cover"
             />
           )
         ) : (
-          <div className="w-full h-full flex items-center justify-center text-[40px]">
+          <div className="w-full h-full flex items-center justify-center text-[36px]">
             {props.icon || "🏬"}
           </div>
         )}
         {item.isVideo && (
-          <span className="absolute inset-0 flex items-center justify-center text-[32px] bg-black/20">
+          <span className="absolute inset-0 flex items-center justify-center text-[28px] bg-black/20">
             ▶️
           </span>
         )}
@@ -360,7 +332,7 @@ export function AnnonceCard(props: any) {
       <button
         type="button"
         onClick={() => handleOpen && handleOpen(item)}
-        className="text-left p-3 flex-1 min-w-0"
+        className="text-left p-2.5 flex-1 min-w-0"
       >
         <p className="font-black text-[12px] leading-tight line-clamp-2 break-words">
           {item.titre}
@@ -369,7 +341,7 @@ export function AnnonceCard(props: any) {
           {item.description || lieuAffiche}
         </p>
         <p
-          className="font-black text-[12px] mt-2 leading-snug"
+          className="font-black text-[12px] mt-1.5 leading-snug"
           style={{ color: afficherTarifGros ? "#EA580C" : "#111827" }}
         >
           {prixAffiche}
@@ -389,14 +361,14 @@ export function AnnonceCard(props: any) {
           type="button"
           onClick={() => handleCart && handleCart(item)}
           style={{ background: couleurBtn }}
-          className="flex-1 text-white py-2.5 rounded-full font-black text-[11px] transition"
+          className="flex-1 text-white py-2 rounded-full font-black text-[11px] transition"
         >
           🛒 Ajouter
         </button>
         <button
           type="button"
           onClick={() => handleContact && handleContact(item)}
-          className="flex-1 bg-[#25D366] text-white py-2.5 rounded-full font-black text-[11px] transition"
+          className="flex-1 bg-[#25D366] text-white py-2 rounded-full font-black text-[11px] transition"
         >
           💬 WhatsApp
         </button>
@@ -412,30 +384,12 @@ export function ImageViewer(props: any) {
   const handleCart = props.onCart || props.onAddPanier;
   const handleContact = props.onContact || props.onContacter;
 
-  const [design, setDesign] = useState<any>(() => readDesign());
-  const [moi, setMoi] = useState<any>(() => readCurrentUser());
-
-  useEffect(() => {
-    const sync = () => {
-      setDesign(readDesign());
-      setMoi(readCurrentUser());
-    };
-    sync();
-    window.addEventListener("storage", sync);
-    window.addEventListener("wenze-update", sync);
-    window.addEventListener("wenze-design-update", sync);
-    return () => {
-      window.removeEventListener("storage", sync);
-      window.removeEventListener("wenze-update", sync);
-      window.removeEventListener("wenze-design-update", sync);
-    };
-  }, []);
-
   const raw = a || annonce;
   const data =
     raw || (typeof src === "string" ? { photo: src, titre: "Image" } : src);
   if (!data) return null;
 
+  const moi = props.moi !== undefined ? props.moi : readCurrentUser();
   const monType = normalizeTypeCompte(
     moi?.typeCompte || moi?.type_compte || moi?.role
   );
@@ -454,38 +408,7 @@ export function ImageViewer(props: any) {
     ? Number(data.prixGros || data.prix || 0)
     : Number(data.prix || 0);
   const prixCdf = data.prixCDF || toCDFString(prixUsd);
-  const couleurBtn = `var(--wenze-btn, ${design.couleurBouton || "#6C3CE0"})`;
-
-  const telechargerVisuel = () => {
-    try {
-      if (photo) {
-        const link = document.createElement("a");
-        link.href = photo;
-        link.download = `${(data.titre || "wenze-article")
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "-")}.${data.isVideo ? "mp4" : "jpg"}`;
-        link.target = "_blank";
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-        return;
-      }
-      const fiche = `${APP_NAME} - ${data.titre || "Article"}\nPrix : ${usd(
-        prixUsd
-      )} / ${prixCdf}\nZone : ${data.province || "Kinshasa"} ${
-        data.commune || ""
-      }\n${data.description || ""}`;
-      const blob = new Blob([fiche], { type: "text/plain;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement("a");
-      link.href = url;
-      link.download = `wenze-${Date.now()}.txt`;
-      document.body.appendChild(link);
-      link.click();
-      document.body.removeChild(link);
-      URL.revokeObjectURL(url);
-    } catch {}
-  };
+  const couleurBtn = `var(--wenze-btn, ${props.couleurBouton || "#6C3CE0"})`;
 
   return (
     <div className="fixed inset-0 z-50 bg-black/90 flex flex-col">
@@ -500,31 +423,30 @@ export function ImageViewer(props: any) {
         <p className="text-white font-black text-[12px] flex-1 text-center px-2 truncate">
           {data.titre || APP_NAME}
         </p>
-        <button
-          type="button"
-          onClick={telechargerVisuel}
-          title="Télécharger"
-          aria-label="Télécharger"
-          className="px-3 h-10 bg-white rounded-full font-black text-[11px] flex items-center justify-center"
-        >
-          ⬇️ Télécharger
-        </button>
+        <div className="w-10" />
       </div>
 
       <div className="flex-1 flex items-center justify-center p-4 overflow-hidden max-w-4xl w-full mx-auto">
-        {data.isVideo ? (
+        {data.isVideo && typeof photo === "string" && photo.startsWith("data:video") ? (
           <video
             src={photo}
             controls
             playsInline
+            preload="metadata"
             className="max-w-full max-h-full rounded-2xl"
           />
-        ) : (
+        ) : isSafeMedia(photo) ? (
           <img
             src={photo}
             alt={data.titre || "Aperçu"}
+            decoding="async"
             className="max-w-full max-h-full object-contain rounded-2xl"
           />
+        ) : (
+          <div className="text-white text-center space-y-2">
+            <p className="text-4xl">🛍️</p>
+            <p className="text-xs font-bold">{data.titre || APP_NAME}</p>
+          </div>
         )}
       </div>
 
@@ -577,25 +499,10 @@ export function ImageViewer(props: any) {
 }
 
 // ================= BOTTOM NAV =================
-export function BottomNav({ cartCount, onOpenCategories }: any) {
+export function BottomNav({ cartCount, onOpenCategories, couleurBouton }: any) {
   const router = useRouter();
   const pathname = usePathname() || "/";
-  const [design, setDesign] = useState<any>(() => readDesign());
-
-  useEffect(() => {
-    const sync = () => setDesign(readDesign());
-    sync();
-    window.addEventListener("storage", sync);
-    window.addEventListener("wenze-update", sync);
-    window.addEventListener("wenze-design-update", sync);
-    return () => {
-      window.removeEventListener("storage", sync);
-      window.removeEventListener("wenze-update", sync);
-      window.removeEventListener("wenze-design-update", sync);
-    };
-  }, []);
-
-  const couleurActif = `var(--wenze-btn, ${design.couleurBouton || "#6C3CE0"})`;
+  const couleurActif = `var(--wenze-btn, ${couleurBouton || "#6C3CE0"})`;
 
   const renderItem = (
     path: string,
