@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useEffect, useMemo, useCallback } from "react";
+import React, { useState, useEffect, useMemo, useCallback, useRef } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -189,6 +189,16 @@ function estOffreGros(a: any): boolean {
   return t === "gros" || t.includes("grossiste") || t.includes("b2b");
 }
 
+function estOffreService(a: any): boolean {
+  const cat = String(a?.categorieId || a?.categorie || "").toLowerCase();
+  const typeC = String(a?.typeCompte || a?.role || "").toLowerCase();
+  return (
+    cat.includes("service") ||
+    cat.includes("prestataire") ||
+    typeC.includes("prestataire")
+  );
+}
+
 function readDesign(): any {
   try {
     if (typeof window === "undefined") return {};
@@ -254,6 +264,8 @@ const DEFAULT_DESIGN = {
 
 export default function WenzeBusiness() {
   const router = useRouter();
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   const [search, setSearch] = useState("");
   const [debounced, setDebounced] = useState("");
   const [annonces, setAnnonces] = useState<any[]>([]);
@@ -265,7 +277,7 @@ export default function WenzeBusiness() {
   >("TOUS");
   const [modalCategoriesOuvert, setModalCategoriesOuvert] = useState(false);
 
-  // Compte à rebours Ventes Flash (maquette)
+  // Compte à rebours Ventes Flash
   const [secondesFlash, setSecondesFlash] = useState<number>(
     4 * 3600 + 27 * 60 + 3
   );
@@ -296,6 +308,12 @@ export default function WenzeBusiness() {
     Number(getTauxCDFActif() || 2850)
   );
 
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
+
   const monTypeCompte = normalizeTypeCompte(
     moi?.typeCompte || moi?.type_compte || moi?.role
   );
@@ -312,16 +330,17 @@ export default function WenzeBusiness() {
   const maCommune = moi?.commune || "Kinshasa";
   const ownerKey = useMemo(() => getOwnerKey(moi), [moi]);
 
-  // Notification simple : uniquement l'activité effectuée + envoi vers le DG
+  // Notification simple : uniquement l'activité effectuée + flux DG
   const notifierActiviteEtDG = useCallback(
     (
       typeFlux: "navigation" | "paiement" | "boutique" | "moderation",
       messageActivite: string,
       payload: Record<string, any> = {}
     ) => {
+      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
       setActiviteToast(messageActivite);
-      window.setTimeout(() => {
-        setActiviteToast((prev) => (prev === messageActivite ? "" : prev));
+      toastTimerRef.current = setTimeout(() => {
+        setActiviteToast("");
       }, 2800);
       notifierFluxDG(typeFlux, messageActivite, {
         ...payload,
@@ -580,20 +599,13 @@ export default function WenzeBusiness() {
     }
 
     if (filtrePole === "detail") {
-      list = list.filter(
-        (a) => !estOffreGros(a) && a.categorieId !== "prestataires"
-      );
+      list = list.filter((a) => !estOffreGros(a) && !estOffreService(a));
     } else if (filtrePole === "grossiste" && !estAcheteurSimple) {
       list = list.filter(
         (a) => estOffreGros(a) || a.categorieId === "gros-autres"
       );
     } else if (filtrePole === "prestataire") {
-      list = list.filter(
-        (a) =>
-          String(a.categorieId || "").includes("service") ||
-          String(a.categorie || "").toLowerCase().includes("service") ||
-          String(a.typeCompte || "").toLowerCase().includes("prestataire")
-      );
+      list = list.filter((a) => estOffreService(a));
     }
 
     if (selectedCat !== "all") {
@@ -662,7 +674,9 @@ export default function WenzeBusiness() {
   }, [utilisateursBruts, annonces, estAcheteurSimple]);
 
   const videosMaquette = useMemo(() => {
-    return filtered.filter((a: any) => a.isVideo || a.video || a.videoUrl).slice(0, 4);
+    return filtered
+      .filter((a: any) => a.isVideo || a.video || a.videoUrl)
+      .slice(0, 4);
   }, [filtered]);
 
   const ventesFlash = useMemo(
@@ -893,7 +907,7 @@ export default function WenzeBusiness() {
     notifierActiviteEtDG("navigation", `Ouverture vidéo "${a.titre}"`, {
       annonceId: a.id,
     });
-    router.push("/video?id=" + a.id);
+    router.push(a?.id ? `/video?id=${encodeURIComponent(String(a.id))}` : "/video");
   };
 
   const bgCouleur = "var(--wenze-bg, " + (design.couleurFond || "#FFFBF0") + ")";
@@ -1038,7 +1052,7 @@ export default function WenzeBusiness() {
           </Link>
         </section>
 
-        {/* 4. BOUTIQUES POPULAIRES (IMAGE 2) */}
+        {/* 4. BOUTIQUES POPULAIRES */}
         {boutiquesPopulaires.length > 0 && (
           <section className="space-y-2">
             <div className="flex items-center justify-between">
@@ -1078,7 +1092,7 @@ export default function WenzeBusiness() {
           </section>
         )}
 
-        {/* 5. RECOMMANDÉ POUR VOUS (IMAGE 2) */}
+        {/* 5. RECOMMANDÉ POUR VOUS */}
         {recommandations.length > 0 && (
           <section className="space-y-2">
             <div className="flex items-center justify-between">
@@ -1164,7 +1178,7 @@ export default function WenzeBusiness() {
           <span className="text-3xl shrink-0">📢</span>
         </section>
 
-        {/* 7. WENZE VIDÉO (IMAGE 3) */}
+        {/* 7. WENZE VIDÉO */}
         {videosMaquette.length > 0 && (
           <section className="space-y-2">
             <div className="flex items-center justify-between">
@@ -1208,7 +1222,7 @@ export default function WenzeBusiness() {
           </section>
         )}
 
-        {/* 8. VENTES FLASH + COMPTE À REBOURS + 3 CARTES PÔLES (IMAGES 2 & 3) */}
+        {/* 8. VENTES FLASH + COMPTE À REBOURS + 3 CARTES PÔLES */}
         <section className="space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
