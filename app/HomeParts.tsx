@@ -14,11 +14,14 @@ export function waLink(wa: any, msg: string = "") {
   if (digits.startsWith("00")) digits = digits.slice(2);
   if (digits.startsWith("243")) {
     const local = digits.slice(3).replace(/^0+/, "");
-    return local ? `https://wa.me/243${local}?text=${encodeURIComponent(msg)}` : "";
+    return local
+      ? `https://wa.me/243${local}?text=${encodeURIComponent(msg)}`
+      : "";
   }
   digits = digits.replace(/^0+/, "");
   if (!digits) return "";
-  const full = digits.length === 9 && /^[89]/.test(digits) ? `243${digits}` : digits;
+  const full =
+    digits.length === 9 && /^[89]/.test(digits) ? `243${digits}` : digits;
   return `https://wa.me/${full}?text=${encodeURIComponent(msg)}`;
 }
 
@@ -26,9 +29,15 @@ function readDesign(): any {
   try {
     if (typeof window === "undefined") return {};
     const root = document.documentElement;
-    const cssBg = getComputedStyle(root).getPropertyValue("--wenze-bg").trim();
-    const cssBtn = getComputedStyle(root).getPropertyValue("--wenze-btn").trim();
-    const cssRadius = getComputedStyle(root).getPropertyValue("--wenze-radius").trim();
+    const cssBg = getComputedStyle(root)
+      .getPropertyValue("--wenze-bg")
+      .trim();
+    const cssBtn = getComputedStyle(root)
+      .getPropertyValue("--wenze-btn")
+      .trim();
+    const cssRadius = getComputedStyle(root)
+      .getPropertyValue("--wenze-radius")
+      .trim();
 
     const rawCfg = localStorage.getItem("wenze_config_publique");
     const rawTheme = localStorage.getItem("wenze_theme_design");
@@ -41,11 +50,18 @@ function readDesign(): any {
       logo: cfg?.logo || pub?.logo || theme?.logo || "",
       couleur: theme?.main || pub?.couleur || cfg?.couleur || "#6C3CE0",
       couleurBouton:
-        cssBtn || theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#6C3CE0",
+        cssBtn ||
+        theme?.btn ||
+        pub?.couleurBouton ||
+        cfg?.couleurBouton ||
+        "#6C3CE0",
       couleurFond:
-        cssBg || theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
-      rayonCarte:
-        cssRadius || pub?.rayonCarte || theme?.radius || "16px",
+        cssBg ||
+        theme?.bg ||
+        pub?.couleurFond ||
+        cfg?.couleurFond ||
+        "#FFFBF0",
+      rayonCarte: cssRadius || pub?.rayonCarte || theme?.radius || "16px",
       ...pub,
     };
   } catch {}
@@ -100,8 +116,8 @@ export function HomeHeader({
   }, []);
 
   const couleurAccent = design.couleur || "#6C3CE0";
-  const couleurBtn = "var(--wenze-btn, " + (design.couleurBouton || "#6C3CE0") + ")";
-  const couleurFond = "var(--wenze-bg, " + (design.couleurFond || "#FFFBF0") + ")";
+  const couleurBtn = `var(--wenze-btn, ${design.couleurBouton || "#6C3CE0"})`;
+  const couleurFond = `var(--wenze-bg, ${design.couleurFond || "#FFFBF0"})`;
 
   return (
     <div
@@ -281,9 +297,7 @@ export function AnnonceCard(props: any) {
     ? `${usd(grosUsd)} • ${toCDFString(grosUsd)} / ${
         item.uniteGros || "Carton"
       }`
-    : `${usd(detailUsd)} • ${
-        item.prixCDF || toCDFString(detailUsd)
-      }`;
+    : `${usd(detailUsd)} • ${item.prixCDF || toCDFString(detailUsd)}`;
 
   const lieuAffiche = item.quartier
     ? `${item.commune || "Kinshasa"} • Q/ ${item.quartier}`
@@ -293,8 +307,8 @@ export function AnnonceCard(props: any) {
       ? ` • ${item._distanceKm.toFixed(1)} km`
       : "";
 
-  const rayon = "var(--wenze-radius, " + (design.rayonCarte || "16px") + ")";
-  const couleurBtn = "var(--wenze-btn, " + (design.couleurBouton || "#6C3CE0") + ")";
+  const rayon = `var(--wenze-radius, ${design.rayonCarte || "16px"})`;
+  const couleurBtn = `var(--wenze-btn, ${design.couleurBouton || "#6C3CE0"})`;
 
   return (
     <div
@@ -468,7 +482,7 @@ export function ImageViewer(props: any) {
     ? Number(data.prixGros || data.prix || 0)
     : Number(data.prix || 0);
   const prixCdf = data.prixCDF || toCDFString(prixUsd);
-  const couleurBtn = "var(--wenze-btn, " + (design.couleurBouton || "#6C3CE0") + ")";
+  const couleurBtn = `var(--wenze-btn, ${design.couleurBouton || "#6C3CE0"})`;
 
   const telechargerVisuel = () => {
     try {
@@ -609,8 +623,8 @@ export function BottomNav({ cartCount, onOpenCategories }: any) {
     };
   }, []);
 
-  const couleurBtn = "var(--wenze-btn, " + (design.couleurBouton || "#6C3CE0") + ")";
-  const couleurFond = "var(--wenze-bg, " + (design.couleurFond || "#FFFBF0") + ")";
+  const couleurBtn = `var(--wenze-btn, ${design.couleurBouton || "#6C3CE0"})`;
+  const couleurFond = `var(--wenze-bg, ${design.couleurFond || "#FFFBF0"})`;
 
   const btn = (
     path: string,
@@ -665,7 +679,7 @@ export function BottomNav({ cartCount, onOpenCategories }: any) {
     if (onOpenCategories) {
       onOpenCategories();
     } else {
-      router.push("/");
+      router.push("/categories");
     }
   };
 
@@ -673,7 +687,7 @@ export function BottomNav({ cartCount, onOpenCategories }: any) {
     <div className="fixed bottom-0 left-1/2 -translate-x-1/2 w-full max-w-[460px] sm:max-w-xl md:max-w-3xl bg-white border-t shadow-[0_-4px_20px_rgba(0,0,0,0.08)] flex px-2 z-40 rounded-t-2xl">
       {btn("/", "🏠", "Accueil")}
       {btn(
-        "/",
+        "/categories",
         "🗂️",
         "Catégories",
         undefined,
