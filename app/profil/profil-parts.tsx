@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState } from "react";
 import Link from "next/link";
 import { COMMUNES_KINSHASA } from "@/lib/zones";
 import { majCompte } from "@/lib/connexion";
@@ -10,13 +10,8 @@ import {
   MAX_ANNONCES_ACTIVES,
   toCDFString,
   usd,
-  getTauxCDFActif,
 } from "@/lib/paiement";
-import {
-  supabase,
-  syncCompteVersSupabase,
-  notifierFluxDG,
-} from "@/lib/supabase";
+import { syncCompteVersSupabase } from "@/lib/supabase";
 import { normalizeTypeCompte, type TypeCompteWenze } from "@/lib/categories";
 
 const CHAMP =
@@ -62,107 +57,6 @@ function estCompteInterneOuAdmin(compte: any): boolean {
   );
 }
 
-function getOwnerKey(compte: any): string {
-  if (!compte) return "";
-  const wa = String(
-    compte?.ownerWhatsapp ||
-      compte?.whatsapp ||
-      compte?.phone_e164 ||
-      compte?.telephone ||
-      ""
-  )
-    .replace(/[^0-9]/g, "")
-    .replace(/^0+/, "");
-  const id = String(compte?.id || compte?.uid || compte?.email || "")
-    .trim()
-    .toLowerCase();
-  return wa || id || "";
-}
-
-function readDesignPerso(): any {
-  try {
-    if (typeof window === "undefined") return {};
-    const rawCfg = localStorage.getItem("wenze_config_publique");
-    const rawTheme = localStorage.getItem("wenze_theme_design");
-    const rawPub = localStorage.getItem("wenze_design_pub");
-    const cfg = rawCfg ? JSON.parse(rawCfg) : {};
-    const theme = rawTheme ? JSON.parse(rawTheme) : {};
-    const pub = rawPub ? JSON.parse(rawPub) : {};
-    return {
-      couleurFond:
-        theme?.bg || pub?.couleurFond || cfg?.couleurFond || "#FFFBF0",
-      couleur: theme?.main || pub?.couleur || cfg?.couleur || "#6C3CE0",
-      couleurBouton:
-        theme?.btn || pub?.couleurBouton || cfg?.couleurBouton || "#000000",
-      rayonCarte: pub?.rayonCarte || theme?.radius || "24px",
-    };
-  } catch {
-    return {};
-  }
-}
-
-function tracerNotificationPerso(
-  compte: any,
-  champs: Record<string, any>,
-  resumeHumain?: string
-) {
-  try {
-    if (typeof window === "undefined") return;
-    const typeActuel = getTypeCompte(compte);
-    const owner = getOwnerKey(compte);
-    const messageFinal =
-      resumeHumain || `Mise à jour profil (${Object.keys(champs).join(", ")})`;
-
-    if (owner) {
-      const key = `wenze_notifications_perso_${owner}`;
-      const rawPerso = localStorage.getItem(key);
-      const listPerso = rawPerso ? JSON.parse(rawPerso) : [];
-      const arrPerso = Array.isArray(listPerso) ? listPerso : [];
-      arrPerso.unshift({
-        id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        ownerKey: owner,
-        ts: Date.now(),
-        date: new Date().toLocaleString("fr-FR", {
-          day: "2-digit",
-          month: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        titre: "Mise à jour compte WENZE",
-        role: typeActuel,
-        type: "compte",
-        message: messageFinal,
-        lu: false,
-      });
-      localStorage.setItem(key, JSON.stringify(arrPerso.slice(0, 60)));
-
-      if (supabase?.from) {
-        void supabase
-          .from("notifications_perso")
-          .insert({
-            owner_key: owner,
-            titre: "Mise à jour compte WENZE",
-            message: messageFinal,
-            lu: false,
-          })
-          .then(() => {});
-      }
-    }
-
-    notifierFluxDG(
-      typeActuel === "acheteur" ? "compte" : "boutique",
-      messageFinal,
-      {
-        whatsapp: compte?.ownerWhatsapp || compte?.whatsapp || "",
-        typeCompte: typeActuel,
-      }
-    );
-
-    window.dispatchEvent(new Event("wenze-notifications-update"));
-    window.dispatchEvent(new Event("wenze-update"));
-  } catch {}
-}
-
 /* ---------- Modification des informations du compte ---------- */
 export function EditForm({
   compte,
@@ -201,27 +95,13 @@ export function EditForm({
   const [uniteGros, setUniteGros] = useState<string>(
     compte.uniteGros || "Carton"
   );
-  const [tauxActif, setTauxActif] = useState<number>(() =>
-    Number(getTauxCDFActif() || 2300)
-  );
   const [erreur, setErreur] = useState("");
-
-  useEffect(() => {
-    const syncTaux = () => setTauxActif(Number(getTauxCDFActif() || 2300));
-    syncTaux();
-    window.addEventListener("wenze-tarifs-update", syncTaux);
-    window.addEventListener("storage", syncTaux);
-    return () => {
-      window.removeEventListener("wenze-tarifs-update", syncTaux);
-      window.removeEventListener("storage", syncTaux);
-    };
-  }, []);
 
   const enregistrer = () => {
     setErreur("");
     if (nom.trim().length < 2) return setErreur("Indiquez votre nom");
     if (estVendeurOuGrossiste && boutique.trim().length < 2) {
-      return setErreur("Indiquez le nom de votre boutique");
+      return setErreur("Indiquez le nom de la boutique");
     }
     if (estPrestataire && !activite) {
       return setErreur("Choisissez votre service");
@@ -273,11 +153,6 @@ export function EditForm({
       return setErreur(r?.erreur || "Enregistrement impossible");
     }
     void syncCompteVersSupabase(r.compte);
-    tracerNotificationPerso(
-      r.compte,
-      champs,
-      `Profil mis à jour (${nom.trim()} • ${commune})`
-    );
     onSaved(r.compte);
   };
 
@@ -285,7 +160,7 @@ export function EditForm({
     <div className="mt-4 border-t pt-4 space-y-3">
       <div>
         <label className="text-[11px] font-bold" htmlFor="e-nom">
-          Votre nom
+          Nom et prénom
         </label>
         <input
           id="e-nom"
@@ -314,7 +189,7 @@ export function EditForm({
         <>
           <div>
             <label className="text-[11px] font-bold" htmlFor="e-metier">
-              Votre service
+              Service
             </label>
             <select
               id="e-metier"
@@ -337,7 +212,7 @@ export function EditForm({
           </div>
           <div>
             <label className="text-[11px] font-bold" htmlFor="e-zone">
-              Zone d&apos;intervention (Kinshasa)
+              Zone d&apos;intervention
             </label>
             <input
               id="e-zone"
@@ -349,7 +224,7 @@ export function EditForm({
           </div>
           <div>
             <label className="text-[11px] font-bold" htmlFor="e-prix">
-              À partir de (USD) - facultatif (Taux : {tauxActif} CDF/$)
+              À partir de (USD) — facultatif
             </label>
             <input
               id="e-prix"
@@ -358,12 +233,12 @@ export function EditForm({
                 setPrixPrestation(e.target.value.replace(/[^0-9.]/g, ""))
               }
               className={CHAMP}
-              placeholder="Laisse vide = Prix à discuter"
+              placeholder="Vide = Prix à discuter"
               inputMode="decimal"
             />
             {!prixPrestation ? (
               <p className="text-[10px] text-purple-600 font-bold mt-1">
-                💬 Sera affiché : Prix à discuter
+                Prix à discuter
               </p>
             ) : (
               <p className="text-[10px] text-gray-600 mt-1">
@@ -442,11 +317,6 @@ export function EditForm({
         />
       </div>
 
-      <p className="text-[10px] text-gray-400">
-        0 % commission • Les mises à jour sont enregistrées dans vos
-        notifications personnelles.
-      </p>
-
       {erreur ? (
         <p role="alert" className="text-[11px] font-bold text-red-600">
           {erreur}
@@ -469,13 +339,6 @@ export function EditForm({
           Enregistrer
         </button>
       </div>
-
-      {estAcheteur ? (
-        <p className="text-[10px] text-gray-500 text-center">
-          Compte Acheteur. Pour vendre ou proposer un service, ouvrez votre
-          espace professionnel.
-        </p>
-      ) : null}
     </div>
   );
 }
@@ -489,36 +352,14 @@ export function CartesEtat({ compte, ab }: { compte: any; ab: any }) {
   const estVendeurOuGrossiste = typeCompte === "detail" || estGrossiste;
   const niveau = compte.niveau || 1;
   const minUsd = Number(PAIEMENT_MINIMUM_USD || 1);
-  const [design, setDesign] = useState<any>(() => readDesignPerso());
-
-  useEffect(() => {
-    const sync = () => setDesign(readDesignPerso());
-    sync();
-    window.addEventListener("wenze-design-update", sync);
-    window.addEventListener("storage", sync);
-    return () => {
-      window.removeEventListener("wenze-design-update", sync);
-      window.removeEventListener("storage", sync);
-    };
-  }, []);
-
-  const couleurBtn = design.couleurBouton || "#000000";
-  const rayonCarte = design.rayonCarte || "16px";
 
   return (
     <>
       {estAcheteur ? (
-        <div
-          style={{ borderRadius: rayonCarte }}
-          className="bg-black text-white p-4"
-        >
-          <p className="font-black text-[14px]">🏪 Envie de vendre ?</p>
+        <div className="bg-black text-white rounded-2xl p-4">
+          <p className="font-black text-[14px]">Ouvrir une boutique</p>
           <p className="text-[11px] text-white/80 mt-1">
-            Ouvrez votre boutique en 1 minute (0 % commission, max{" "}
-            {PLAFOND_ACTIVES} annonces actives). Offre gratuite :{" "}
-            {MAX_FREE_IMAGES} images max / {FREE_DAYS} jours puis masquage
-            (is_visible = false), ou ticket dès {usd(minUsd)} (
-            {toCDFString(minUsd)}).
+            Créez votre espace de vente dès {usd(minUsd)} ({toCDFString(minUsd)}).
           </p>
           <Link
             href="/onboarding"
@@ -530,57 +371,35 @@ export function CartesEtat({ compte, ab }: { compte: any; ab: any }) {
       ) : null}
 
       {estPrestataire ? (
-        <div
-          style={{ borderRadius: rayonCarte }}
-          className="bg-purple-50 border border-purple-200 p-4"
-        >
-          <p className="font-black text-[13px]">
-            🔧 Statut Prestataire de service
-          </p>
+        <div className="bg-purple-50 border border-purple-200 rounded-2xl p-4">
+          <p className="font-black text-[13px]">Prestataire de service</p>
           <p className="text-[11px] text-gray-600 mt-1">
             Service : <b>{compte.activiteId || compte.metier || "—"}</b> •
             Zone : <b>{compte.zone || compte.commune || "Kinshasa"}</b>
           </p>
           <p className="text-[11px] text-gray-600 mt-0.5">
-            Prix :{" "}
+            Tarif :{" "}
             <b>
               {compte.prixADiscuter || !compte.prixPrestation
-                ? "💬 Prix à discuter"
+                ? "Prix à discuter"
                 : `${usd(Number(compte.prixPrestation))} / ${toCDFString(Number(compte.prixPrestation))}`}
             </b>
-          </p>
-          <p className="text-[10px] text-gray-500 mt-1">
-            0 % de commission sur vos prestations • Pas de ticket d&apos;annonce
-            produit.
           </p>
         </div>
       ) : null}
 
       {estVendeurOuGrossiste ? (
-        <div
-          style={{ borderRadius: rayonCarte }}
-          className="bg-white border-2 border-black p-4"
-        >
-          <div className="flex justify-between items-start gap-3">
-            <div className="min-w-0">
-              <p className="font-black text-[13px]">
-                {ab && ab.badge ? ab.badge + " " : ""}Mon abonnement
-              </p>
-              <p className="text-[11px] text-gray-600 mt-1">
-                {ab && ab.message ? ab.message : "Chargement…"}
-              </p>
-              <p className="text-[10px] text-gray-500 mt-1">
-                0 % commission • Plafond : {PLAFOND_ACTIVES} actives • Freemium
-                : {MAX_FREE_IMAGES} images max / {FREE_DAYS}j → masquage
-                (is_visible = false).
-              </p>
-            </div>
-          </div>
+        <div className="bg-white border-2 border-black rounded-2xl p-4">
+          <p className="font-black text-[13px]">
+            {ab && ab.badge ? ab.badge + " " : ""}Mon abonnement
+          </p>
+          <p className="text-[11px] text-gray-600 mt-1">
+            {ab && ab.message ? ab.message : "Actif"}
+          </p>
           <div className="mt-3 grid grid-cols-2 gap-2">
             <Link
               href="/abonnement"
-              style={{ background: couleurBtn }}
-              className="text-white rounded-full py-2.5 text-center text-[11px] font-black"
+              className="bg-black text-white rounded-full py-2.5 text-center text-[11px] font-black"
             >
               Abonnements
             </Link>
@@ -595,16 +414,11 @@ export function CartesEtat({ compte, ab }: { compte: any; ab: any }) {
       ) : null}
 
       {estVendeurOuGrossiste && niveau < 2 && !compte.whatsappVerifie ? (
-        <div
-          style={{ borderRadius: rayonCarte }}
-          className="bg-white border-2 border-dashed p-4"
-        >
-          <p className="font-black text-[12px]">
-            ✔️ Vérifier mon numéro WhatsApp
-          </p>
+        <div className="bg-white border-2 border-dashed rounded-2xl p-4">
+          <p className="font-black text-[12px]">Vérification du numéro</p>
           <p className="text-[10px] text-gray-600 mt-1">
-            La vérification débloquera vos {MAX_FREE_IMAGES} images gratuites
-            sur {FREE_DAYS} jours et le badge « Numéro vérifié ».
+            Inclut jusqu&apos;à {MAX_FREE_IMAGES} images pendant {FREE_DAYS}{" "}
+            jours (max {PLAFOND_ACTIVES} actives).
           </p>
         </div>
       ) : null}
@@ -612,7 +426,7 @@ export function CartesEtat({ compte, ab }: { compte: any; ab: any }) {
   );
 }
 
-/* ---------- Invitations réseau (Acheteur, Vente en détail, Prestataire de service) ---------- */
+/* ---------- Invitations réseau ---------- */
 const ETATS: Record<string, string> = {
   invité: "En attente",
   inscrit: "Inscrit(e)",
@@ -623,7 +437,7 @@ const ETATS: Record<string, string> = {
 const LABEL_TYPE: Record<RoleInvitation, string> = {
   acheteur: "Acheteur",
   detail: "Vente en détail",
-  prestataire: "Prestataire de service",
+  prestataire: "Prestataire",
 };
 
 function lireInvitationsLocales(waDigits: string): any[] {
@@ -647,7 +461,7 @@ function reste(inv: any): string {
     0,
     Math.ceil((new Date(inv.reservedUntil).getTime() - Date.now()) / 3600000)
   );
-  return " · expire dans " + h + " h";
+  return " · " + h + " h";
 }
 
 export function InvitationsCard({
@@ -667,18 +481,6 @@ export function InvitationsCard({
   const [type, setType] = useState<RoleInvitation>("acheteur");
   const [erreur, setErreur] = useState("");
   const [tick, setTick] = useState(0);
-  const [design, setDesign] = useState<any>(() => readDesignPerso());
-
-  useEffect(() => {
-    const sync = () => setDesign(readDesignPerso());
-    sync();
-    window.addEventListener("wenze-design-update", sync);
-    window.addEventListener("storage", sync);
-    return () => {
-      window.removeEventListener("wenze-design-update", sync);
-      window.removeEventListener("storage", sync);
-    };
-  }, []);
 
   if (!estAutorise) return null;
 
@@ -689,8 +491,6 @@ export function InvitationsCard({
   const libres = Math.max(0, total - toutes.length);
   const liste = toutes.slice(-5).reverse();
   const code = compte.codeInvitation || compte.monCode || "";
-  const couleurBtn = design.couleurBouton || "#000000";
-  const rayonCarte = design.rayonCarte || "16px";
 
   const envoyer = () => {
     setErreur("");
@@ -702,17 +502,14 @@ export function InvitationsCard({
       return setErreur("Numéro WhatsApp invalide");
     }
     if (libres <= 0) {
-      return setErreur("Plus de places d'invitation disponibles");
-    }
-    if (!ROLES_INVITATION_AUTORISES.includes(type)) {
-      return setErreur("Type de compte non autorisé pour l'invitation");
+      return setErreur("Plus d'invitations disponibles");
     }
 
     try {
       const raw = localStorage.getItem("wenze_invitations_list");
       const list = raw ? JSON.parse(raw) : [];
       const arr = Array.isArray(list) ? list : [];
-      const inv = {
+      arr.push({
         id: "inv_" + Date.now() + "_" + Math.random().toString(36).slice(2, 6),
         parWhatsapp: waDigits,
         inviteNom: nom.trim(),
@@ -721,23 +518,17 @@ export function InvitationsCard({
         status: "invité",
         reservedUntil: new Date(Date.now() + 48 * 3600000).toISOString(),
         createdAt: new Date().toISOString(),
-      };
-      arr.push(inv);
-      localStorage.setItem("wenze_invitations_list", JSON.stringify(arr));
-      tracerNotificationPerso(
-        compte,
-        { invitationCreee: type },
-        `Invitation envoyée à ${nom.trim()} (${LABEL_TYPE[type]})`
-      );
+      });
+      localStorage.setItem("wenze_invitations_list", JSON.stringify(arr.slice(-100)));
 
       const texte = encodeURIComponent(
-        `Bonjour ${nom.trim()}, rejoins Wenze Wenze (${LABEL_TYPE[type]}) : https://wenze.cd`
+        `Bonjour ${nom.trim()}, rejoins Wenze Wenze : https://wenze.cd`
       );
       const lien = `https://wa.me/${digitsCible}?text=${texte}`;
       setNom("");
       setNumero("");
       setTick((t) => t + 1);
-      onToast("Invitation prête : envoyez le message sur WhatsApp");
+      onToast("Message WhatsApp prêt");
       window.open(lien, "_blank", "noopener");
     } catch {
       setErreur("Invitation impossible");
@@ -753,28 +544,23 @@ export function InvitationsCard({
 
   return (
     <div
-      style={{ borderRadius: rayonCarte }}
-      className="bg-white border-2 border-dashed p-4"
+      className="bg-white border-2 border-dashed rounded-2xl p-4"
       data-tick={tick}
     >
       <div className="flex justify-between items-center">
-        <p className="font-black text-[13px]">🎟️ Inviter un ami</p>
+        <p className="font-black text-[13px]">Inviter un ami</p>
         <span className="text-[10px] font-black bg-black text-white px-2.5 py-1 rounded-full">
-          {libres}/{total} places
+          {libres}/{total}
         </span>
       </div>
-      <p className="text-[10px] text-gray-600 mt-1">
-        Réservé aux acheteurs, ventes en détail et prestataires de service. La
-        place est réservée 48 h.
-      </p>
+
       {code ? (
         <button
           type="button"
           onClick={copier}
-          style={{ background: design.couleurFond || "#FFFBF0" }}
-          className="mt-2 text-[10px] border rounded-full px-3 py-1 font-bold"
+          className="mt-2 text-[10px] bg-[#FFFBF0] border rounded-full px-3 py-1 font-bold"
         >
-          Mon code : {code} · copier
+          Code : {code} · copier
         </button>
       ) : null}
 
@@ -784,14 +570,11 @@ export function InvitationsCard({
             key={t}
             type="button"
             onClick={() => setType(t)}
-            style={
-              type === t
-                ? { background: couleurBtn, borderColor: couleurBtn }
-                : undefined
-            }
             className={
               "px-3 py-2 rounded-full text-[11px] font-black border-2 " +
-              (type === t ? "text-white" : "bg-white")
+              (type === t
+                ? "bg-black text-white border-black"
+                : "bg-white")
             }
           >
             {LABEL_TYPE[t]}
@@ -808,7 +591,7 @@ export function InvitationsCard({
       <input
         value={numero}
         onChange={(e: any) => setNumero(e.target.value)}
-        placeholder="Son numéro WhatsApp, ex : 082 500 0000"
+        placeholder="Numéro WhatsApp (ex : 082 500 0000)"
         type="tel"
         inputMode="tel"
         className={CHAMP}
@@ -825,7 +608,7 @@ export function InvitationsCard({
         onClick={envoyer}
         className="w-full mt-3 bg-[#25D366] text-white py-3.5 rounded-full font-black text-[12px]"
       >
-        Préparer le message WhatsApp
+        Inviter sur WhatsApp
       </button>
 
       {liste.length > 0 ? (
