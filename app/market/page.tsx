@@ -3,30 +3,26 @@
 import { useEffect, useState, useMemo, useCallback } from "react";
 import Link from "next/link";
 import { lireSession, cle9 } from "@/lib/connexion";
-import { supabase, hydraterDepuisSupabase } from "@/lib/supabase";
 import {
-  TAUX_CDF,
-  FREEMIUM,
   MAX_ANNONCES_ACTIVES,
-  getTauxCDFActif,
-  chargerConfigTarifsDepuisSupabase,
   toCDFString,
   usd,
   isCompteCache,
   checkFreemiumWenze,
-  PALIERS,
 } from "@/lib/paiement";
 import {
-  CATEGORIES_WENZE,
-  getCategorieById,
-  normalizeCategorie,
+  CATEGORIES_BOUTIQUES,
+  getCategorieBoutiqueById,
+  normalizeCategorieBoutique,
+  normalizeTypeCompte,
+  peutAccederAuMarche,
+  isBoutiquePublique,
+  type MarcheWenzeId,
 } from "@/lib/categories";
 
 export const dynamic = "force-dynamic";
 
 const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
-const MAX_FREE_IMAGES = Math.min(3, Number(FREEMIUM?.maxImages || 3));
-const FREE_DAYS = Number(FREEMIUM?.dureeJours || 30);
 
 type Product = {
   id: string;
@@ -40,6 +36,7 @@ type Product = {
   prixGros?: number;
   prixGrosUSD?: number;
   uniteGros?: string;
+  categorieBoutique: string;
   categorieId: string;
   categorieTitre?: string;
   province?: string;
@@ -60,39 +57,10 @@ type Product = {
   _scoreLogistique?: number;
 };
 
-function getOwnerKey(u: any): string {
-  if (!u) return "";
-  const wa = String(
-    u.ownerWhatsapp || u.whatsapp || u.phone_e164 || u.telephone || ""
-  )
-    .replace(/[^0-9]/g, "")
-    .replace(/^0+/, "");
-  const id = String(u.id || u.uid || u.email || "").trim();
-  return wa || id || "";
-}
-
 function estCompteAcheteurPur(u: any): boolean {
   if (!u || typeof u !== "object") return false;
-  const role = String(u.role || u.user_type || u.typeCompte || "")
-    .trim()
-    .toLowerCase();
-  const aBoutique = Boolean(
-    u.aBoutique ||
-      u.boutique_id ||
-      u.nomBoutique ||
-      u.nomEtablissement ||
-      ["vendeur", "grossiste", "prestataire", "boutique", "dg", "admin"].includes(
-        role
-      )
-  );
-  if (aBoutique) return false;
-  return (
-    u.searchable === false ||
-    u.estAcheteur === true ||
-    role === "client" ||
-    role === "acheteur" ||
-    role === ""
-  );
+  if (isBoutiquePublique(u)) return false;
+  return normalizeTypeCompte(u?.typeCompte || u?.type_compte || u?.role) === "acheteur";
 }
 
 function estOffreGros(item: any): boolean {
@@ -100,13 +68,19 @@ function estOffreGros(item: any): boolean {
     item?.typeAnnonce ||
       item?.typeOffre ||
       item?.type_annonce ||
-      item?.typeEspacePro ||
+      item?.categorieBoutique ||
+      item?.typeCompte ||
       item?.role ||
       ""
   )
     .trim()
     .toLowerCase();
-  return t === "gros" || t.includes("grossiste") || t.includes("b2b");
+  return (
+    t === "gros" ||
+    t === "vente-gros" ||
+    t.includes("grossiste") ||
+    t.includes("b2b")
+  );
 }
 
 function isAnnonceVisibleMarket(a: any): boolean {
@@ -120,100 +94,7 @@ function isAnnonceVisibleMarket(a: any): boolean {
   ) {
     return false;
   }
-  if (estCompteAcheteurPur(a)) return false;
-
-  if (a.isFreemium || a.plan === "GRATUIT" || a.palier === "GRATUIT") {
-    const baseTime = new Date(
-      a.createdAt || a.created_at || a.updatedAt || 0
-    ).getTime();
-    if (baseTime > 0) {
-      const ageJours = (Date.now() - baseTime) / (1000 * 60 * 60 * 24);
-      const maxJours = Number(a.dureeJours || FREE_DAYS || 30);
-      if (ageJours > maxJours) return false;
-    }
-  }
   return true;
-}
-
-function lireConfigPublique(): Record<string, any> {
-  try {
-    if (typeof window === "undefined") return {};
-    const raw = localStorage.getItem("wenze_config_publique");
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch {
-    return {};
-  }
-}
-
-function safeParseArray(key: string): any[] {
-  try {
-    if (typeof window === "undefined") return [];
-    const raw = localStorage.getItem(key);
-    const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function tracerMarketNotification(
-  userObj: any,
-  produitId: string,
-  titreProduit?: string
-) {
-  try {
-    if (typeof window === "undefined") return;
-    const owner = getOwnerKey(userObj);
-    if (!owner) return;
-
-    const notifKey = `wenze_notifications_perso_${owner}`;
-    const prev = safeParseArray(notifKey);
-    const msg = `Contact WhatsApp Marché : "${titreProduit || produitId}"`;
-    const last = prev[0];
-    if (
-      !last ||
-      last.message !== msg ||
-      Date.now() - Number(last.ts || 0) >= 4000
-    ) {
-      const entry = {
-        id: `notif_mkt_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        ownerKey: owner,
-        ts: Date.now(),
-        date: new Date().toLocaleString("fr-FR", {
-          day: "2-digit",
-          month: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        titre: "Contact vendeur WhatsApp",
-        message: msg,
-        lien: `/produit/${encodeURIComponent(produitId)}`,
-        lu: false,
-      };
-      localStorage.setItem(
-        notifKey,
-        JSON.stringify([entry, ...prev].slice(0, 60))
-      );
-
-      if (supabase?.from) {
-        void supabase
-          .from("notifications_perso")
-          .insert({
-            owner_key: owner,
-            titre: entry.titre,
-            message: entry.message,
-            lien: entry.lien,
-            lu: false,
-          })
-          .then(() => {});
-      }
-
-      window.dispatchEvent(new Event("wenze-notifications-update"));
-      window.dispatchEvent(new Event("wenze-update"));
-    }
-  } catch {}
 }
 
 function formatZoneProduit(p: Product): string {
@@ -235,7 +116,6 @@ function calculerScoreLogistique(item: any, user: any): number {
   const iCommune = String(item?.commune || "").trim().toLowerCase();
   const iProvince = String(item?.province || "").trim().toLowerCase();
 
-  // 1. Quartier -> 2. Commune & Province -> 3. Pays / International
   if (uQuartier && iQuartier && iQuartier.includes(uQuartier)) return 1;
   if (
     (uCommune && iCommune && iCommune.includes(uCommune)) ||
@@ -250,40 +130,38 @@ export default function MarketPage() {
   const [loading, setLoading] = useState(true);
   const [products, setProducts] = useState<Product[]>([]);
   const [search, setSearch] = useState("");
-  const [filterCat, setFilterCat] = useState<
-    "all" | "commerces-services" | "gros-autres"
-  >("all");
+  const [marcheActif, setMarcheActif] = useState<"all" | MarcheWenzeId>("all");
   const [user, setUser] = useState<any>(null);
-  const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
-  const [tauxActif, setTauxActif] = useState<number>(() =>
-    Number(getTauxCDFActif() || TAUX_CDF || 2300)
-  );
-  const [syncTick, setSyncTick] = useState(0);
 
+  const monTypeCompte = normalizeTypeCompte(
+    user?.typeCompte || user?.type_compte || user?.role
+  );
   const monRole = String(user?.role || "client").toLowerCase();
   const jeSuisDG =
     user?.roleAdmin === "dg" ||
     monRole === "dg" ||
     Boolean(user?.dgSessionActive);
-  const jePeuxVoirGros = monRole === "grossiste" || jeSuisDG;
+  const accesMarcheGros = peutAccederAuMarche(
+    monTypeCompte,
+    "marche-gros",
+    jeSuisDG
+  );
 
   const chargerMarket = useCallback(() => {
     try {
       if (typeof window === "undefined") return;
-      setTauxActif(Number(getTauxCDFActif() || TAUX_CDF || 2300));
       const session: any = lireSession();
-      const rawUser = localStorage.getItem("wenze_user");
       const currentUser =
         session ||
         (() => {
           try {
+            const rawUser = localStorage.getItem("wenze_user");
             return rawUser ? JSON.parse(rawUser) : null;
           } catch {
             return null;
           }
         })();
       setUser(currentUser);
-      setCfgPublique(lireConfigPublique());
 
       const raw = localStorage.getItem("wenze_annonces_list");
       const parsedList = raw ? JSON.parse(raw) : [];
@@ -301,15 +179,22 @@ export default function MarketPage() {
         }
       }
 
+      const typeCourant = normalizeTypeCompte(
+        currentUser?.typeCompte || currentUser?.type_compte || currentUser?.role
+      );
       const roleCourant = String(currentUser?.role || "client").toLowerCase();
       const dgCourant =
         currentUser?.roleAdmin === "dg" ||
         roleCourant === "dg" ||
         Boolean(currentUser?.dgSessionActive);
-      const grosAutorise = roleCourant === "grossiste" || dgCourant;
+      const peutVoirGros = peutAccederAuMarche(
+        typeCourant,
+        "marche-gros",
+        dgCourant
+      );
 
       const prods: Product[] = list
-        .filter((a: any) => !(!grosAutorise && estOffreGros(a)))
+        .filter((a: any) => !(!peutVoirGros && estOffreGros(a)))
         .map((a: any) => {
           const prixVal = Number(a.prixUSD ?? a.prix ?? a.price ?? 0);
           const rawImgs: string[] = Array.isArray(a.images)
@@ -317,6 +202,12 @@ export default function MarketPage() {
             : a.photo
             ? [a.photo]
             : [];
+          const catBoutique = normalizeCategorieBoutique(
+            a.categorieBoutique ||
+              a.categorieId ||
+              a.categorie ||
+              a.typeAnnonce
+          );
           return {
             id: String(a.id || a.annonceId || ""),
             titre: a.titre || a.title || a.name || "Article",
@@ -329,9 +220,8 @@ export default function MarketPage() {
             prixGros: Number(a.prixGrosUSD ?? a.prixGros ?? 0),
             prixGrosUSD: Number(a.prixGrosUSD ?? a.prixGros ?? 0),
             uniteGros: a.uniteGros || "carton",
-            categorieId: normalizeCategorie(
-              a.categorieId || a.categorie || "commerces-services"
-            ),
+            categorieBoutique: catBoutique,
+            categorieId: catBoutique,
             categorieTitre: a.categorieTitre,
             province: a.province || "Kinshasa",
             commune: a.commune || "Kinshasa",
@@ -339,7 +229,7 @@ export default function MarketPage() {
             avenue: a.avenue || "",
             pays: a.pays || "RD Congo",
             photo: rawImgs[0] || a.photo,
-            images: rawImgs.slice(0, MAX_FREE_IMAGES),
+            images: rawImgs.slice(0, 3),
             user:
               a.user ||
               a.nomBoutique ||
@@ -356,15 +246,10 @@ export default function MarketPage() {
       const final = prods
         .filter((p) => {
           const wa = cle9(p.ownerWhatsapp || p.whatsapp || p.userId || "");
-          const u = userMap.get(wa) || {
-            ownerWhatsapp: wa,
-            whatsapp: wa,
-            createdAt: p.createdAt,
-            id: wa,
-          };
-          if (estCompteAcheteurPur(u)) return false;
+          const u = userMap.get(wa);
+          if (u && estCompteAcheteurPur(u)) return false;
           try {
-            if (typeof isCompteCache === "function" && isCompteCache(u)) {
+            if (u && typeof isCompteCache === "function" && isCompteCache(u)) {
               return false;
             }
           } catch {}
@@ -402,15 +287,6 @@ export default function MarketPage() {
           if ((a._scoreLogistique || 3) !== (b._scoreLogistique || 3)) {
             return (a._scoreLogistique || 3) - (b._scoreLogistique || 3);
           }
-          if (a._isPaye && b._isPaye) {
-            const ordre: Record<string, number> = {
-              PREMIUM: 3,
-              PRO: 2,
-              STANDARD: 1,
-              OCC: 0,
-            };
-            return (ordre[b._palierId] || 0) - (ordre[a._palierId] || 0);
-          }
           return (
             new Date(b.createdAt || 0).getTime() -
             new Date(a.createdAt || 0).getTime()
@@ -428,36 +304,19 @@ export default function MarketPage() {
 
   useEffect(() => {
     chargerMarket();
-    void (async () => {
-      try {
-        await hydraterDepuisSupabase();
-        if (supabase) {
-          await chargerConfigTarifsDepuisSupabase(supabase);
-        }
-        chargerMarket();
-      } catch {}
-    })();
     if (typeof window === "undefined") return;
-    const onSync = () => setSyncTick((t) => t + 1);
+    const onSync = () => chargerMarket();
     window.addEventListener("storage", onSync);
-    window.addEventListener("wenze-update", onSync);
-    window.addEventListener("wenze-tarifs-update", onSync);
     window.addEventListener("wenze_annonces_updated", onSync);
     return () => {
       window.removeEventListener("storage", onSync);
-      window.removeEventListener("wenze-update", onSync);
-      window.removeEventListener("wenze-tarifs-update", onSync);
       window.removeEventListener("wenze_annonces_updated", onSync);
     };
   }, [chargerMarket]);
 
-  useEffect(() => {
-    if (syncTick > 0) chargerMarket();
-  }, [syncTick, chargerMarket]);
-
   const formatPrixDouble = (p: Product) => {
     const estGros = estOffreGros(p);
-    const peutVoirGros = estGros && jePeuxVoirGros;
+    const peutVoirGros = estGros && accesMarcheGros;
     const montantUSD = peutVoirGros
       ? Number(p.prixGrosUSD || p.prixGros || p.prixUSD || p.prix || 0)
       : Number(p.prixUSD || p.prix || p.price || 0);
@@ -467,17 +326,10 @@ export default function MarketPage() {
 
   const filtered = useMemo(() => {
     let list = products;
-    if (filterCat !== "all") {
+    if (marcheActif !== "all") {
       list = list.filter((p) => {
-        const cat = normalizeCategorie(p.categorieId);
-        const obj = getCategorieById(cat) as any;
-        if (filterCat === "commerces-services") {
-          return obj?.groupe === "commerces-services" || !cat.includes("gros");
-        }
-        if (filterCat === "gros-autres") {
-          return obj?.groupe === "gros-autres" || cat.includes("gros");
-        }
-        return true;
+        const catObj = getCategorieBoutiqueById(p.categorieBoutique);
+        return catObj.marche === marcheActif;
       });
     }
     if (!search.trim()) return list;
@@ -495,27 +347,12 @@ export default function MarketPage() {
         (p.user || "").toLowerCase().includes(q) ||
         (qWa && cle9(p.ownerWhatsapp || "").includes(qWa))
     );
-  }, [products, search, filterCat]);
-
-  const totalCommerces = products.filter((p) => {
-    const c = normalizeCategorie(p.categorieId);
-    const o = getCategorieById(c) as any;
-    return o?.groupe === "commerces-services" || !c.includes("gros");
-  }).length;
-
-  const totalGros = products.filter((p) => {
-    const c = normalizeCategorie(p.categorieId);
-    const o = getCategorieById(c) as any;
-    return o?.groupe === "gros-autres" || c.includes("gros");
-  }).length;
+  }, [products, search, marcheActif]);
 
   if (loading) {
     return (
       <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-6">
         <div className="h-24 bg-white border rounded-2xl animate-pulse" />
-        <p className="text-[11px] text-gray-400 mt-3">
-          Chargement du Marché RDC • 0 % commission • Taux {tauxActif} CDF/$
-        </p>
       </div>
     );
   }
@@ -531,27 +368,24 @@ export default function MarketPage() {
             ←
           </Link>
           <div className="flex-1 min-w-0">
-            <h1 className="font-black text-[16px] truncate">
-              {cfgPublique?.titreMarket || "Marché Wenze Wenze • RDC"}
-            </h1>
+            <h1 className="font-black text-[16px] truncate">Marché</h1>
             <p className="text-[10px] text-gray-500 truncate">
-              🛍️ {totalCommerces} Détail/Services •{" "}
-              {jePeuxVoirGros ? `🏭 ${totalGros} Gros • ` : ""}
-              {products.length}/{PLAFOND_ACTIVES} max • 0 % comm
+              {filtered.length} annonce(s)
             </p>
           </div>
           <Link
-            href="/acheteur"
+            href="/onboarding"
             className="w-10 h-10 bg-black rounded-full flex items-center justify-center text-white font-black shrink-0"
           >
             +
           </Link>
         </div>
+
         <div className="mt-3 relative">
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Rechercher : produit, boutique, quartier, commune..."
+            placeholder="Rechercher produit, boutique, quartier, commune..."
             className="w-full bg-gray-100 rounded-2xl py-3.5 px-5 pl-11 text-sm outline-none focus:ring-2 focus:ring-black"
           />
           <span className="absolute left-4 top-3.5">🔍</span>
@@ -560,108 +394,78 @@ export default function MarketPage() {
         <div className="mt-3 flex gap-2 overflow-x-auto pb-0.5">
           <button
             type="button"
-            onClick={() => setFilterCat("all")}
-            className={`whitespace-nowrap py-2 px-4 rounded-full font-black text-[11px] border-2 ${
-              filterCat === "all"
+            onClick={() => setMarcheActif("all")}
+            className={`whitespace-nowrap py-2 px-3.5 rounded-full font-black text-[11px] border-2 ${
+              marcheActif === "all"
                 ? "bg-black text-white border-black"
                 : "bg-white border-gray-200"
             }`}
           >
-            Tous • {products.length}
+            Tout
           </button>
           <button
             type="button"
-            onClick={() => setFilterCat("commerces-services")}
-            className={`whitespace-nowrap py-2 px-4 rounded-full font-black text-[11px] border-2 ${
-              filterCat === "commerces-services"
+            onClick={() => setMarcheActif("marche-detail")}
+            className={`whitespace-nowrap py-2 px-3.5 rounded-full font-black text-[11px] border-2 ${
+              marcheActif === "marche-detail"
                 ? "bg-black text-white border-black"
                 : "bg-white border-gray-200"
             }`}
           >
-            🛍️ Détail &amp; Services • {totalCommerces}
+            Vente en détail
           </button>
-          {jePeuxVoirGros ? (
+          {accesMarcheGros ? (
             <button
               type="button"
-              onClick={() => setFilterCat("gros-autres")}
-              className={`whitespace-nowrap py-2 px-4 rounded-full font-black text-[11px] border-2 ${
-                filterCat === "gros-autres"
+              onClick={() => setMarcheActif("marche-gros")}
+              className={`whitespace-nowrap py-2 px-3.5 rounded-full font-black text-[11px] border-2 ${
+                marcheActif === "marche-gros"
                   ? "bg-black text-white border-black"
                   : "bg-white border-gray-200"
               }`}
             >
-              🏭 Gros &amp; Dépôts • {totalGros}
+              Grossistes et autres
             </button>
           ) : null}
-        </div>
-
-        <div className="mt-3 bg-black text-white rounded-xl p-2.5 flex justify-between items-center gap-2">
-          <div className="min-w-0">
-            <p className="font-black text-[11px]">
-              0 % commission • Taux {tauxActif} CDF/$
-            </p>
-            <p className="text-[9px] text-white/75 leading-tight mt-0.5">
-              Priorité : 1. Quartier → 2. Commune &amp; Province → 3. Pays /
-              International • Max {PLAFOND_ACTIVES} actives
-            </p>
-          </div>
-          <span className="bg-white text-black text-[9px] px-2.5 py-1 rounded-full font-black whitespace-nowrap shrink-0">
-            {usd(1)} = {toCDFString(1)}
-          </span>
+          <button
+            type="button"
+            onClick={() => setMarcheActif("marche-services")}
+            className={`whitespace-nowrap py-2 px-3.5 rounded-full font-black text-[11px] border-2 ${
+              marcheActif === "marche-services"
+                ? "bg-black text-white border-black"
+                : "bg-white border-gray-200"
+            }`}
+          >
+            Services
+          </button>
         </div>
       </header>
 
       <div className="p-3">
-        <div className="bg-white border rounded-2xl p-3 flex gap-2 text-[10px]">
-          {Object.entries(PALIERS || {}).map(([k, v]: any) => {
-            const pUSD = Number(v?.prixUSD ?? v?.prix ?? 1);
-            return (
-              <div key={k} className="flex-1 text-center">
-                <div className="font-black">{k}</div>
-                <div className="text-gray-800 font-bold">{usd(pUSD)}</div>
-                <div className="text-[8px] text-gray-500">
-                  {toCDFString(pUSD)}
-                </div>
-                <div className="text-[8px] text-gray-500">
-                  {Math.min(PLAFOND_ACTIVES, Number(v?.places || 4))} pl /{" "}
-                  {v?.jours || 7}j
-                </div>
-              </div>
-            );
-          })}
-        </div>
-
         {filtered.length === 0 ? (
           <div className="mt-6 bg-white border-2 border-dashed rounded-2xl p-8 text-center">
             <p className="text-4xl">🏪</p>
             <p className="font-black mt-2 text-[13px]">
-              {search
-                ? `Aucun résultat pour "${search}"`
-                : "Aucune annonce visible pour le moment"}
-            </p>
-            <p className="text-[11px] text-gray-500 mt-1">
-              0 % commission • Freemium {MAX_FREE_IMAGES} images / {FREE_DAYS}{" "}
-              jours • Minimum {usd(1)} ({toCDFString(1)})
+              {search ? `Aucun résultat pour "${search}"` : "Aucune annonce"}
             </p>
             <Link
-              href="/acheteur"
+              href="/onboarding"
               className="mt-4 inline-block bg-black text-white px-6 py-3 rounded-full font-black text-[12px]"
             >
-              Ouvrir une boutique / espace pro
+              Ouvrir une boutique
             </Link>
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-3 mt-4">
+          <div className="grid grid-cols-2 gap-3 mt-2">
             {filtered.map((p) => {
-              const catId = normalizeCategorie(p.categorieId);
-              const catObj = getCategorieById(catId) as any;
+              const catObj = getCategorieBoutiqueById(p.categorieBoutique);
               const prixLabel = formatPrixDouble(p);
               const waTarget = cle9(p.ownerWhatsapp || p.whatsapp || "");
               const estGros = estOffreGros(p);
 
               const waMsg = `Bonjour ${
                 p.user || "Boutique"
-              }, je vous contacte depuis Wenze Wenze (0 % commission) concernant "${
+              }, je vous contacte depuis Wenze Wenze concernant "${
                 p.titre
               }" (${prixLabel}).`;
 
@@ -681,7 +485,7 @@ export default function MarketPage() {
                         className="max-w-full max-h-full object-cover w-full h-full"
                       />
                     ) : (
-                      <span className="text-3xl">{catObj?.icon || "🏪"}</span>
+                      <span className="text-3xl">{catObj.icon}</span>
                     )}
 
                     <span className="absolute top-2 left-2 text-[8px] bg-black/75 text-white px-2 py-1 rounded-full font-bold">
@@ -691,7 +495,7 @@ export default function MarketPage() {
                     </span>
 
                     <span className="absolute bottom-2 left-2 text-[8px] bg-white/95 px-2 py-0.5 rounded-full font-bold">
-                      {catObj?.icon} {catObj?.titreCourt || catId}
+                      {catObj.icon} {catObj.titreCourt}
                     </span>
                   </Link>
 
@@ -703,9 +507,9 @@ export default function MarketPage() {
                       <p className="text-[11px] font-black text-orange-600 mt-0.5">
                         {prixLabel}
                       </p>
-                      {estGros && !jePeuxVoirGros ? (
+                      {estGros && !accesMarcheGros ? (
                         <p className="text-[9px] text-gray-500">
-                          Tarif gros : Grossiste / DG uniquement
+                          Tarif gros réservé
                         </p>
                       ) : null}
                       <p className="text-[9px] text-gray-400 truncate mt-0.5">
@@ -720,9 +524,6 @@ export default function MarketPage() {
                         )}`}
                         target="_blank"
                         rel="noopener noreferrer"
-                        onClick={() =>
-                          tracerMarketNotification(user, p.id, p.titre)
-                        }
                         className="mt-2 w-full bg-[#25D366] text-white text-[11px] font-black py-2.5 rounded-full flex justify-center"
                       >
                         💬 WhatsApp
@@ -743,28 +544,21 @@ export default function MarketPage() {
         )}
 
         <div className="mt-8 bg-white border rounded-2xl p-4">
-          <p className="font-black text-[12px]">
-            Catégories Wenze Wenze • RDC
-          </p>
-          <div className="mt-3 grid grid-cols-2 gap-2 text-[10px]">
-            {CATEGORIES_WENZE.slice(0, 6).map((c: any) => (
+          <p className="font-black text-[12px]">Catégories de boutiques</p>
+          <div className="mt-3 grid grid-cols-1 gap-2 text-[10px]">
+            {CATEGORIES_BOUTIQUES.map((c) => (
               <Link
                 key={c.id}
-                href={`/categorie/${encodeURIComponent(c.id)}`}
-                className="p-3 rounded-xl border bg-gray-50 hover:bg-black hover:text-white transition"
+                href={`/boutiques`}
+                className="p-3 rounded-xl border bg-gray-50 hover:bg-black hover:text-white transition flex items-center justify-between"
               >
-                <p className="font-black text-[12px]">
-                  {c.icon} {c.titreCourt || c.titre}
-                </p>
-                <p className="opacity-70 mt-1 text-[9px]">{c.description}</p>
+                <span className="font-black text-[12px]">
+                  {c.icon} {c.label}
+                </span>
+                <span className="text-[10px] opacity-75">→</span>
               </Link>
             ))}
           </div>
-          <p className="text-[9px] text-gray-400 mt-3 leading-relaxed">
-            0 % commission sur toutes les ventes • Freemium : {MAX_FREE_IMAGES}{" "}
-            images max / {FREE_DAYS} jours puis is_visible = false • Max{" "}
-            {PLAFOND_ACTIVES} annonces actives.
-          </p>
         </div>
       </div>
 
