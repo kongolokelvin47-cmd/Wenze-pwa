@@ -2,15 +2,8 @@
 
 import { useRef, useState, useEffect } from "react";
 import Link from "next/link";
-import { FREEMIUM, toCDFString, getTauxCDFActif } from "@/lib/paiement";
-import { normalizeTypeCompte } from "@/lib/categories";
-import {
-  MAX_PHOTOS,
-  compressImage,
-  appendNotificationPerso,
-  pousserVersDgPrive,
-  getUser,
-} from "./helpers";
+import { FREEMIUM, toCDFString } from "@/lib/paiement";
+import { MAX_PHOTOS, compressImage } from "./helpers";
 
 function readDesignPerso(): any {
   try {
@@ -41,22 +34,14 @@ export function StatusBanners({
   isEditMode: boolean;
 }) {
   const [design, setDesign] = useState<any>(() => readDesignPerso());
-  const [, setTauxTick] = useState<number>(() =>
-    Number(getTauxCDFActif() || 2300)
-  );
 
   useEffect(() => {
-    const sync = () => {
-      setDesign(readDesignPerso());
-      setTauxTick(Number(getTauxCDFActif() || 2300));
-    };
+    const sync = () => setDesign(readDesignPerso());
     sync();
     window.addEventListener("wenze-design-update", sync);
-    window.addEventListener("wenze-tarifs-update", sync);
     window.addEventListener("storage", sync);
     return () => {
       window.removeEventListener("wenze-design-update", sync);
-      window.removeEventListener("wenze-tarifs-update", sync);
       window.removeEventListener("storage", sync);
     };
   }, []);
@@ -73,18 +58,18 @@ export function StatusBanners({
         className="bg-red-50 border-2 border-red-300 p-4 space-y-2"
       >
         <p className="font-black text-[13px] text-red-800">
-          🔒 Compte en cache / masqué
+          🔒 Compte masqué
         </p>
         <p className="text-[11px] text-red-700 leading-relaxed">
           {ab.message ||
-            "Votre compte ou quota est actuellement restreint. Activez un ticket pour reprendre la publication."}
+            "Activez un ticket pour reprendre la publication."}
         </p>
         <Link
           href="/abonnement?msg=cache"
           style={{ background: couleurBtn }}
           className="inline-block text-white px-4 py-2 rounded-full text-[11px] font-black"
         >
-          Voir les tickets / abonnements →
+          Voir les tickets →
         </Link>
       </div>
     );
@@ -97,11 +82,11 @@ export function StatusBanners({
         className="bg-amber-50 border-2 border-amber-300 p-4 space-y-2"
       >
         <p className="font-black text-[13px] text-amber-900">
-          ⚠️ Quota de publication atteint
+          ⚠️ Quota atteint
         </p>
         <p className="text-[11px] text-amber-800 leading-relaxed">
           {ab.message ||
-            `Offre gratuite : ${FREEMIUM?.maxImages || 3} images max / ${
+            `Limite gratuite : ${FREEMIUM?.maxImages || 3} images / ${
               FREEMIUM?.dureeJours || 30
             } jours. Ticket dès 5$ (${toCDFString(5)}).`}
         </p>
@@ -110,7 +95,7 @@ export function StatusBanners({
           style={{ background: couleurBtn }}
           className="inline-block text-white px-4 py-2 rounded-full text-[11px] font-black"
         >
-          Recharger mes places →
+          Recharger →
         </Link>
       </div>
     );
@@ -126,7 +111,7 @@ export function StatusBanners({
     >
       <div className="min-w-0">
         <p className="font-black text-[12px]">
-          {ab.badge || "🆓"} {ab.palierId || "Freemium"} • 0 % commission
+          {ab.badge || "🆓"} {ab.palierId || "Freemium"}
         </p>
         <p className="text-[10px] text-gray-600 truncate">
           {ab.message ||
@@ -179,7 +164,7 @@ export function TicketPicker({
       }}
       className="border p-4 space-y-2.5"
     >
-      <p className="font-black text-[13px]">🎫 Choisir le ticket actif</p>
+      <p className="font-black text-[13px]">🎫 Ticket actif</p>
       <div className="space-y-2">
         {tickets.map((t: any) => {
           const used = Number(t.imagesUsed || 0);
@@ -208,15 +193,15 @@ export function TicketPicker({
                 </p>
                 <p className="text-[10px] text-gray-500">
                   {plein
-                    ? "Quota complet"
-                    : `${Math.max(0, max - used)} place(s) restante(s) (${used}/${max})`}
+                    ? "Complet"
+                    : `${Math.max(0, max - used)} place(s) (${used}/${max})`}
                 </p>
               </div>
               <span
                 style={{ background: couleurBtn }}
                 className="text-[10px] font-black px-2.5 py-1 rounded-full text-white shrink-0"
               >
-                {actif ? "Sélectionné ✓" : plein ? "Plein" : "Utiliser"}
+                {actif ? "Actif ✓" : plein ? "Plein" : "Choisir"}
               </span>
             </button>
           );
@@ -258,7 +243,7 @@ export function PhotoPicker({
 
     const restant = Math.max(0, MAX_PHOTOS - photos.length);
     if (restant <= 0) {
-      notify(`Maximum ${MAX_PHOTOS} photos par annonce`, "error");
+      notify(`Maximum ${MAX_PHOTOS} photos`, "error");
       return;
     }
 
@@ -277,21 +262,6 @@ export function PhotoPicker({
     if (ajoutees.length > 0) {
       setPhotos((prev: string[]) =>
         [...prev, ...ajoutees].slice(0, MAX_PHOTOS)
-      );
-      const u = getUser();
-      const typeCompte = normalizeTypeCompte(
-        u?.typeCompte || u?.type_compte || u?.role || "detail"
-      );
-      appendNotificationPerso(
-        "annonce",
-        `${ajoutees.length} photo(s) ajoutée(s) à la publication`,
-        typeCompte,
-        u
-      );
-      pousserVersDgPrive(
-        "publication",
-        `${ajoutees.length} photo(s) préparée(s) pour une annonce`,
-        { acteur: u?.ownerWhatsapp || u?.whatsapp || "" }
       );
       notify(`${ajoutees.length} photo(s) ajoutée(s)`);
     }
@@ -313,14 +283,9 @@ export function PhotoPicker({
       className="border p-4 space-y-3"
     >
       <div className="flex items-center justify-between">
-        <div>
-          <p className="font-black text-[13px]">
-            📷 Photos ({photos.length}/{MAX_PHOTOS}) *
-          </p>
-          <p className="text-[10px] text-gray-500">
-            Compressées automatiquement pour chargement rapide en RDC.
-          </p>
-        </div>
+        <p className="font-black text-[13px]">
+          📷 Photos ({photos.length}/{MAX_PHOTOS}) *
+        </p>
         <button
           type="button"
           disabled={disabled || photos.length >= MAX_PHOTOS}
