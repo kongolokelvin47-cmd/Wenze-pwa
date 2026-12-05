@@ -4,31 +4,17 @@ import { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
 import { useParams, useRouter } from "next/navigation";
 import { lireSession, cle9, niveauDe } from "@/lib/connexion";
-import {
-  supabase,
-  hydraterDepuisSupabase,
-  notifierFluxDG,
-} from "@/lib/supabase";
-import {
-  isCompteCache,
-  getTauxCDFActif,
-  chargerConfigTarifsDepuisSupabase,
-  toCDFString,
-  usd,
-  TAUX_CDF,
-  MAX_ANNONCES_ACTIVES,
-} from "@/lib/paiement";
+import { isCompteCache, toCDFString, usd } from "@/lib/paiement";
 import {
   normalizeTypeCompte,
   getTypeCompteMeta,
-  getCategorieById,
-  normalizeCategorie,
+  getCategorieBoutiqueById,
+  normalizeCategorieBoutique,
+  isBoutiquePublique,
 } from "@/lib/categories";
 import { waLink, fmtUSD, APP_NAME } from "../../HomeParts";
 
 export const dynamic = "force-dynamic";
-
-const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
 
 function lireListe(cle: string): any[] {
   try {
@@ -38,43 +24,6 @@ function lireListe(cle: string): any[] {
   } catch {
     return [];
   }
-}
-
-function getOwnerKey(u: any): string {
-  if (!u) return "";
-  const wa = String(
-    u?.ownerWhatsapp || u?.whatsapp || u?.phone_e164 || u?.telephone || ""
-  )
-    .replace(/[^0-9]/g, "")
-    .replace(/^0+/, "");
-  const id = String(u?.id || u?.uid || u?.email || "").trim();
-  return wa || id || "";
-}
-
-function estAcheteurSansBoutique(u: any): boolean {
-  if (!u || typeof u !== "object") return false;
-  const typeCompte = normalizeTypeCompte(
-    u?.typeCompte ||
-      u?.type_compte ||
-      u?.role ||
-      u?.activiteSlug ||
-      u?.activite
-  );
-  const aEspacePro = Boolean(
-    u?.aBoutique ||
-      u?.boutique_id ||
-      u?.nomBoutique ||
-      u?.nomEtablissement ||
-      typeCompte === "detail" ||
-      typeCompte === "grossiste" ||
-      typeCompte === "prestataire"
-  );
-  if (aEspacePro) return false;
-  return (
-    typeCompte === "acheteur" ||
-    u?.estAcheteur === true ||
-    u?.searchable === false
-  );
 }
 
 function estOffreGros(a: any): boolean {
@@ -102,16 +51,6 @@ function isAnnonceVisible(a: any): boolean {
   ) {
     return false;
   }
-  if (a.isFreemium || a.plan === "GRATUIT" || a.palier === "GRATUIT") {
-    const baseTime = new Date(
-      a.createdAt || a.created_at || a.updatedAt || 0
-    ).getTime();
-    if (baseTime > 0) {
-      const ageJours = (Date.now() - baseTime) / (1000 * 60 * 60 * 24);
-      const maxJours = Number(a.dureeJours || 30);
-      if (ageJours > maxJours) return false;
-    }
-  }
   return true;
 }
 
@@ -129,67 +68,6 @@ function formatZoneBoutique(item: any): string {
   return parts.join(" • ");
 }
 
-function pousserNotificationPerso(
-  userObj: any,
-  titre: string,
-  message: string,
-  lien: string
-) {
-  try {
-    if (typeof window === "undefined") return;
-    const owner = getOwnerKey(userObj);
-    if (!owner) return;
-
-    const notifKey = `wenze_notifications_perso_${owner}`;
-    const prev = lireListe(notifKey);
-    const last = prev[0];
-    if (
-      last &&
-      last.message === message &&
-      Date.now() - Number(last.ts || 0) < 4000
-    ) {
-      return;
-    }
-
-    const entry = {
-      id: `notif_btq_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      ownerKey: owner,
-      ts: Date.now(),
-      date: new Date().toLocaleString("fr-FR", {
-        day: "2-digit",
-        month: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
-      titre,
-      message,
-      lien,
-      lu: false,
-    };
-
-    localStorage.setItem(
-      notifKey,
-      JSON.stringify([entry, ...prev].slice(0, 60))
-    );
-
-    if (supabase?.from) {
-      void supabase
-        .from("notifications_perso")
-        .insert({
-          owner_key: owner,
-          titre,
-          message,
-          lien,
-          lu: false,
-        })
-        .then(() => {});
-    }
-
-    window.dispatchEvent(new Event("wenze-notifications-update"));
-    window.dispatchEvent(new Event("wenze-update"));
-  } catch {}
-}
-
 export default function BoutiquePage() {
   const router = useRouter();
   const params = useParams();
@@ -205,12 +83,8 @@ export default function BoutiquePage() {
   const [annonces, setAnnonces] = useState<any[]>([]);
   const [proprietaire, setProprietaire] = useState(false);
   const [moi, setMoi] = useState<any>(null);
-  const [tauxActif, setTauxActif] = useState<number>(() =>
-    Number(getTauxCDFActif() || TAUX_CDF || 2300)
-  );
 
   const chargerBoutique = useCallback(() => {
-    setTauxActif(Number(getTauxCDFActif() || TAUX_CDF || 2300));
     const cle = cle9(id);
     const comptes = [
       ...lireListe("wenze_all_users"),
@@ -223,8 +97,7 @@ export default function BoutiquePage() {
           (cle && cle9(u?.ownerWhatsapp || u?.whatsapp || u?.telephone) === cle)
       ) || null;
 
-    const toutesAnnonces = lireListe("wenze_annonces_list");
-    const liste = toutesAnnonces
+    const liste = lireListe("wenze_annonces_list")
       .filter(
         (a: any) =>
           cle &&
@@ -232,9 +105,12 @@ export default function BoutiquePage() {
           isAnnonceVisible(a)
       )
       .sort((a: any, b: any) => temps(b) - temps(a))
-      .slice(0, PLAFOND_ACTIVES);
+      .slice(0, 50);
 
-    if ((!compte || estAcheteurSansBoutique(compte)) && liste.length === 0) {
+    const compteEstAcheteurSansBoutique =
+      compte && normalizeTypeCompte(compte?.typeCompte || compte?.type_compte || compte?.role) === "acheteur" && !isBoutiquePublique(compte);
+
+    if ((!compte || compteEstAcheteurSansBoutique) && liste.length === 0) {
       setEtat("introuvable");
       return;
     }
@@ -264,7 +140,7 @@ export default function BoutiquePage() {
       typeCompte: normalizeTypeCompte(
         liste[0]?.typeCompte || liste[0]?.typeAnnonce || liste[0]?.categorieId
       ),
-      categorieId: liste[0]?.categorieId,
+      categorieBoutique: liste[0]?.categorieBoutique || liste[0]?.categorieId,
       province: liste[0]?.province,
       commune: liste[0]?.commune,
       quartier: liste[0]?.quartier,
@@ -275,9 +151,11 @@ export default function BoutiquePage() {
       base?.typeCompte ||
         base?.type_compte ||
         base?.role ||
-        base?.activiteSlug ||
-        base?.activite ||
+        base?.categorieBoutique ||
         liste[0]?.typeAnnonce
+    );
+    const catBoutiqueId = normalizeCategorieBoutique(
+      base?.categorieBoutique || base?.categorie || typeBoutique
     );
 
     const monType = normalizeTypeCompte(
@@ -292,14 +170,19 @@ export default function BoutiquePage() {
       jeSuisDG ||
       estMoi ||
       monRole === "grossiste" ||
-      monType === "grossiste";
+      monRole === "vendeur" ||
+      monType === "grossiste" ||
+      monType === "detail";
 
-    // Filtrer les annonces gros pour un acheteur simple
     const listeFiltree = peutVoirGros
       ? liste
       : liste.filter((a: any) => !estOffreGros(a));
 
-    setBoutique({ ...base, typeCompte: typeBoutique });
+    setBoutique({
+      ...base,
+      typeCompte: typeBoutique,
+      categorieBoutique: catBoutiqueId,
+    });
     setAnnonces(listeFiltree);
 
     let masquee = false;
@@ -312,7 +195,7 @@ export default function BoutiquePage() {
       return;
     }
 
-    if (typeBoutique === "grossiste" && !peutVoirGros) {
+    if (catBoutiqueId === "vente-gros" && !peutVoirGros) {
       setEtat("gros-restreint");
       return;
     }
@@ -322,25 +205,12 @@ export default function BoutiquePage() {
 
   useEffect(() => {
     chargerBoutique();
-    void (async () => {
-      try {
-        await hydraterDepuisSupabase();
-        if (supabase) {
-          await chargerConfigTarifsDepuisSupabase(supabase);
-        }
-        chargerBoutique();
-      } catch {}
-    })();
     if (typeof window === "undefined") return;
     const onSync = () => chargerBoutique();
     window.addEventListener("storage", onSync);
-    window.addEventListener("wenze-update", onSync);
-    window.addEventListener("wenze-tarifs-update", onSync);
     window.addEventListener("wenze_annonces_updated", onSync);
     return () => {
       window.removeEventListener("storage", onSync);
-      window.removeEventListener("wenze-update", onSync);
-      window.removeEventListener("wenze-tarifs-update", onSync);
       window.removeEventListener("wenze_annonces_updated", onSync);
     };
   }, [chargerBoutique]);
@@ -353,22 +223,11 @@ export default function BoutiquePage() {
       );
       return;
     }
-    const nomB =
-      boutique?.nomEtablissement ||
-      boutique?.nomBoutique ||
-      boutique?.nom ||
-      "Boutique";
     const lien = waLink(
       boutique && (boutique.ownerWhatsapp || boutique.whatsapp),
-      "Bonjour, je vous contacte depuis " + APP_NAME + " (0 % commission)."
+      "Bonjour, je vous contacte depuis " + APP_NAME + "."
     );
     if (lien) {
-      pousserNotificationPerso(
-        moi,
-        "Contact boutique WhatsApp",
-        `Contact WhatsApp boutique : "${nomB}"`,
-        cible
-      );
       window.open(lien, "_blank", "noopener");
     }
   };
@@ -383,42 +242,12 @@ export default function BoutiquePage() {
     const cle = cle9(id);
     const actuel = annonces.some((a: any) => a.recommandeParDG === true);
     const prochain = !actuel;
-    const nomB =
-      boutique?.nomEtablissement ||
-      boutique?.nomBoutique ||
-      boutique?.nom ||
-      "Boutique";
 
     const list = lireListe("wenze_annonces_list").map((a: any) => {
       if (cle9(a.ownerWhatsapp || a.whatsapp || a.userId) !== cle) return a;
       return { ...a, recommandeParDG: prochain };
     });
-    localStorage.setItem("wenze_annonces_list", JSON.stringify(list));
-
-    const msg = prochain
-      ? `Boutique recommandée par DG : "${nomB}"`
-      : `Recommandation DG retirée : "${nomB}"`;
-    const titre = prochain
-      ? "Boutique recommandée par DG"
-      : "Recommandation DG retirée";
-
-    pousserNotificationPerso(moi, titre, msg, `/boutiques/${encodeURIComponent(id)}`);
-    if (cle && cle !== getOwnerKey(moi)) {
-      pousserNotificationPerso(
-        { ownerWhatsapp: cle },
-        titre,
-        msg,
-        `/boutiques/${encodeURIComponent(id)}`
-      );
-    }
-
-    notifierFluxDG("moderation", msg, {
-      cibleWhatsapp: cle,
-      acteurWhatsapp: cle9(moi?.ownerWhatsapp || moi?.whatsapp || "dg"),
-      role: "dg",
-      recommande: prochain,
-    });
-
+    localStorage.setItem("wenze_annonces_list", JSON.stringify(list.slice(0, 200)));
     window.dispatchEvent(new Event("wenze_annonces_updated"));
     chargerBoutique();
   };
@@ -449,21 +278,21 @@ export default function BoutiquePage() {
           {etat === "masquee"
             ? "Boutique indisponible"
             : etat === "gros-restreint"
-            ? "Espace Grossiste réservé"
+            ? "Espace Vente en gros et autres"
             : "Boutique introuvable"}
         </h1>
         <p className="text-[12px] text-gray-600 mt-2">
           {etat === "masquee"
             ? "Cette boutique n'est pas visible pour le moment."
             : etat === "gros-restreint"
-            ? "Cet espace est dédié aux comptes Grossiste et au bureau DG. Les comptes acheteurs accèdent aux boutiques de vente en détail et aux prestataires de service."
-            : "Ce lien ne correspond à aucune boutique ou espace professionnel actif."}
+            ? "Cet espace est réservé aux professionnels et au bureau DG."
+            : "Aucune boutique correspondante."}
         </p>
         <Link
           href="/boutiques"
           className="mt-6 inline-block bg-black text-white px-6 py-3 rounded-full font-black text-[12px]"
         >
-          Voir les boutiques &amp; prestataires
+          Voir les boutiques
         </Link>
       </div>
     );
@@ -475,13 +304,6 @@ export default function BoutiquePage() {
     boutique.nom ||
     "Boutique";
   const niveau: any = niveauDe(boutique);
-  const depuis = boutique.createdAt
-    ? new Date(boutique.createdAt).toLocaleDateString("fr-FR", {
-        month: "long",
-        year: "numeric",
-      })
-    : "";
-
   const monType = normalizeTypeCompte(
     moi?.typeCompte || moi?.type_compte || moi?.role
   );
@@ -491,14 +313,15 @@ export default function BoutiquePage() {
     monRole === "dg" ||
     Boolean(moi?.dgSessionActive);
   const peutVoirGros =
-    monRole === "grossiste" || monType === "grossiste" || jeSuisDG;
+    monRole === "grossiste" ||
+    monRole === "vendeur" ||
+    monType === "grossiste" ||
+    monType === "detail" ||
+    jeSuisDG;
 
   const metaCompte = getTypeCompteMeta(boutique.typeCompte);
-  const catObj = getCategorieById(
-    normalizeCategorie(boutique.categorieId || metaCompte.categorieId)
-  );
+  const catBoutique = getCategorieBoutiqueById(boutique.categorieBoutique);
   const estRecommandee = annonces.some((a: any) => a.recommandeParDG === true);
-  const nbGros = annonces.filter((a: any) => estOffreGros(a)).length;
   const zoneBoutique = formatZoneBoutique(boutique);
 
   return (
@@ -545,16 +368,13 @@ export default function BoutiquePage() {
               <h2 className="font-black text-[17px] leading-tight truncate">
                 {nom}
               </h2>
-              <p className="text-[11px] text-gray-500">
-                {zoneBoutique}
-                {depuis ? " • depuis " + depuis : ""}
-              </p>
+              <p className="text-[11px] text-gray-500">{zoneBoutique}</p>
               <div className="flex flex-wrap gap-1.5 mt-2">
                 <span className="text-[9px] font-black bg-[#FFFBF0] border px-2 py-0.5 rounded-full">
-                  {metaCompte.icon} {metaCompte.label}
+                  {catBoutique.icon} {catBoutique.label}
                 </span>
                 <span className="text-[9px] font-black bg-gray-100 text-gray-700 px-2 py-0.5 rounded-full">
-                  {catObj.icon} {catObj.titreCourt}
+                  {metaCompte.icon} {metaCompte.label}
                 </span>
                 {niveau.niveau >= 2 ? (
                   <span className="text-[9px] font-black bg-green-100 text-green-800 px-2 py-0.5 rounded-full">
@@ -566,21 +386,16 @@ export default function BoutiquePage() {
                     ⭐ RECOMMANDÉ
                   </span>
                 ) : null}
-                {peutVoirGros && nbGros > 0 ? (
-                  <span className="text-[9px] font-black bg-orange-500 text-white px-2 py-0.5 rounded-full">
-                    🏭 GROS ({nbGros})
-                  </span>
-                ) : null}
               </div>
             </div>
           </div>
 
           {proprietaire ? (
             <Link
-              href="/acheteur"
+              href="/profil"
               className="mt-4 block text-center bg-white border-2 border-black rounded-full py-3 font-black text-[12px]"
             >
-              Gérer mon espace professionnel
+              Gérer ma boutique
             </Link>
           ) : (
             <button
@@ -588,22 +403,19 @@ export default function BoutiquePage() {
               onClick={contacter}
               className="mt-4 w-full bg-[#25D366] text-white rounded-full py-3.5 font-black text-[13px]"
             >
-              Contacter sur WhatsApp • 0 % commission
+              Contacter sur WhatsApp
             </button>
           )}
         </div>
 
         <p className="font-black text-[13px]">
-          {annonces.length}/{PLAFOND_ACTIVES} annonce
-          {annonces.length > 1 ? "s" : ""} • Taux {tauxActif} CDF/$
+          {annonces.length} annonce{annonces.length > 1 ? "s" : ""}
         </p>
 
         {annonces.length === 0 ? (
           <div className="text-center py-12 bg-white border-2 border-dashed rounded-2xl">
             <p className="text-4xl">📦</p>
-            <p className="text-[13px] font-black mt-3">
-              Aucune annonce pour le moment
-            </p>
+            <p className="text-[13px] font-black mt-3">Aucune annonce</p>
           </div>
         ) : (
           <div className="grid grid-cols-2 gap-3">
@@ -611,9 +423,6 @@ export default function BoutiquePage() {
               const prix = Number(a.prixUSD || a.prix || 0);
               const grosUsd = Number(a.prixGrosUSD || a.prixGros || 0);
               const estGros = estOffreGros(a);
-              const catAnnonce = getCategorieById(
-                normalizeCategorie(a.categorieId || boutique.categorieId)
-              );
 
               return (
                 <Link
@@ -629,17 +438,13 @@ export default function BoutiquePage() {
                         className="max-w-full max-h-full object-contain"
                       />
                     ) : (
-                      <span className="text-3xl">{catAnnonce.icon || "📦"}</span>
+                      <span className="text-3xl">{catBoutique.icon}</span>
                     )}
                     {estGros ? (
                       <span className="absolute bottom-2 left-2 text-[8px] bg-orange-500 text-white px-2 py-0.5 rounded-full font-black">
-                        🏭 GROS
+                        GROS
                       </span>
-                    ) : (
-                      <span className="absolute bottom-2 left-2 text-[8px] bg-white/95 px-2 py-0.5 rounded-full font-bold">
-                        {catAnnonce.icon} {catAnnonce.titreCourt}
-                      </span>
-                    )}
+                    ) : null}
                     {a.recommandeParDG ? (
                       <span className="absolute top-2 left-2 text-[8px] bg-yellow-400 px-2 py-0.5 rounded-full font-black">
                         ⭐
@@ -658,7 +463,7 @@ export default function BoutiquePage() {
                     </p>
                     {estGros && peutVoirGros ? (
                       <p className="text-[10px] font-bold text-orange-600 mt-0.5">
-                        🏭 Gros : {usd(grosUsd)} / {toCDFString(grosUsd)} /{" "}
+                        Gros : {usd(grosUsd)} / {toCDFString(grosUsd)} /{" "}
                         {a.uniteGros || "carton"}
                       </p>
                     ) : null}
