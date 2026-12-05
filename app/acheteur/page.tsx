@@ -2,16 +2,9 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { lireSession, cle9 } from "@/lib/connexion";
+import { lireSession } from "@/lib/connexion";
 import {
-  supabase,
-  hydraterDepuisSupabase,
-  notifierFluxDG,
-} from "@/lib/supabase";
-import {
-  getTauxCDFActif,
   getGrilleTarifaireComplete,
-  chargerConfigTarifsDepuisSupabase,
   usd,
   toCDFString,
 } from "@/lib/paiement";
@@ -36,21 +29,12 @@ function lireUtilisateurLocal(): any {
   }
 }
 
-function getOwnerKey(user: any): string {
-  if (!user) return "";
-  const wa = cleanWa(
-    user.ownerWhatsapp || user.whatsapp || user.phone_e164 || user.telephone
-  );
-  const id = String(user.id || user.uid || user.email || "").trim();
-  return wa || id || "";
-}
-
 function safeParseList(key: string): any[] {
   try {
     if (typeof window === "undefined") return [];
     const raw = window.localStorage.getItem(key);
     const parsed = raw ? JSON.parse(raw) : [];
-    return Array.isArray(parsed) ? parsed : [];
+    return Array.isArray(parsed) ? parsed.slice(0, 60) : [];
   } catch {
     return [];
   }
@@ -80,17 +64,13 @@ function estVisibleDansRecherchePublique(profilOuAnnonce: any): boolean {
     .trim()
     .toLowerCase();
 
-  // Un acheteur sans boutique n'apparaît jamais dans la recherche publique
   if (
-    (role === "client" || role === "acheteur" || profilOuAnnonce?.estAcheteur === true) &&
+    (role === "client" ||
+      role === "acheteur" ||
+      profilOuAnnonce?.estAcheteur === true) &&
     !profilOuAnnonce?.aBoutique
   ) {
     return false;
-  }
-
-  // Dès qu'un espace pro / boutique est créé, il est visible pour les acheteurs
-  if (profilOuAnnonce?.aBoutique === true) {
-    return true;
   }
 
   return true;
@@ -139,52 +119,12 @@ function classifierOffreDetailOuPrestataire(
   return "DETAIL";
 }
 
-function pousserNotificationPersonnelle(
-  user: any,
-  titre: string,
-  message: string,
-  lien = "/acheteur"
-) {
-  try {
-    if (typeof window === "undefined") return;
-    const owner = getOwnerKey(user);
-    if (!owner) return;
-
-    const notifKey = `wenze_notifications_perso_${owner}`;
-    const prev = safeParseList(notifKey);
-    const entry = {
-      id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-      ownerKey: owner,
-      ts: Date.now(),
-      date: new Date().toLocaleString("fr-FR", {
-        day: "2-digit",
-        month: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
-      titre,
-      message,
-      lien,
-      lu: false,
-    };
-
-    window.localStorage.setItem(
-      notifKey,
-      JSON.stringify([entry, ...prev].slice(0, 60))
-    );
-    window.dispatchEvent(new Event("wenze-notifications-update"));
-    window.dispatchEvent(new Event("wenze-update"));
-  } catch {}
-}
-
 export default function AcheteurPage() {
   const [user, setUser] = useState<any>(null);
-  const [tauxActif, setTauxActif] = useState<number>(() => getTauxCDFActif());
   const [grilleTarifs, setGrilleTarifs] = useState(() =>
     getGrilleTarifaireComplete()
   );
   const [annonces, setAnnonces] = useState<any[]>([]);
-  const [notificationsPerso, setNotificationsPerso] = useState<any[]>([]);
 
   const [inscriptionRapide, setInscriptionRapide] = useState({
     nom: "",
@@ -196,7 +136,6 @@ export default function AcheteurPage() {
   });
   const [messageStatut, setMessageStatut] = useState<string>("");
 
-  // Création espace pro (boutique) : déclenche la visibilité aux autres acheteurs
   const [creationPro, setCreationPro] = useState({
     nomBoutique: "",
     typeEspace: "detail" as TypeEspacePro,
@@ -205,7 +144,6 @@ export default function AcheteurPage() {
   });
   const [messagePro, setMessagePro] = useState<string>("");
 
-  // Moteur de recherche logistique (1. Quartier -> 2. Commune & Province -> Pays / International)
   const [requete, setRequete] = useState("");
   const [porteeLogistique, setPorteeLogistique] =
     useState<PorteeLogistique>("QUARTIER");
@@ -215,11 +153,9 @@ export default function AcheteurPage() {
   const [zoneProvince, setZoneProvince] = useState("Kinshasa");
   const [zonePays, setZonePays] = useState("RD Congo");
 
-  const synchroniserTempsReel = useCallback(async () => {
+  const synchroniserLocal = useCallback(() => {
     if (typeof window === "undefined") return;
-    setTauxActif(getTauxCDFActif());
     setGrilleTarifs(getGrilleTarifaireComplete());
-
     const localU = lireUtilisateurLocal();
     setUser(localU);
     if (localU) {
@@ -227,57 +163,21 @@ export default function AcheteurPage() {
       setZoneCommune((prev) => prev || String(localU.commune || "Gombe"));
       setZoneProvince((prev) => prev || String(localU.province || "Kinshasa"));
       setZonePays((prev) => prev || String(localU.pays || "RD Congo"));
-
-      const owner = getOwnerKey(localU);
-      if (owner) {
-        setNotificationsPerso(
-          safeParseList(`wenze_notifications_perso_${owner}`)
-        );
-      }
     }
-
     setAnnonces(safeParseList("wenze_annonces_list"));
-
-    try {
-      await hydraterDepuisSupabase();
-      if (supabase) {
-        await chargerConfigTarifsDepuisSupabase(supabase);
-      }
-      setTauxActif(getTauxCDFActif());
-      setGrilleTarifs(getGrilleTarifaireComplete());
-      setAnnonces(safeParseList("wenze_annonces_list"));
-      const refreshedUser = lireUtilisateurLocal();
-      if (refreshedUser) {
-        setUser(refreshedUser);
-        const owner = getOwnerKey(refreshedUser);
-        if (owner) {
-          setNotificationsPerso(
-            safeParseList(`wenze_notifications_perso_${owner}`)
-          );
-        }
-      }
-    } catch {}
   }, []);
 
   useEffect(() => {
-    void synchroniserTempsReel();
+    synchroniserLocal();
     if (typeof window === "undefined") return;
-    const onSync = () => {
-      void synchroniserTempsReel();
-    };
-    window.addEventListener("storage", onSync);
+    const onSync = () => synchroniserLocal();
     window.addEventListener("wenze-update", onSync);
-    window.addEventListener("wenze-notifications-update", onSync);
-    window.addEventListener("wenze-tarifs-update", onSync);
     window.addEventListener("wenze_annonces_updated", onSync);
     return () => {
-      window.removeEventListener("storage", onSync);
       window.removeEventListener("wenze-update", onSync);
-      window.removeEventListener("wenze-notifications-update", onSync);
-      window.removeEventListener("wenze-tarifs-update", onSync);
       window.removeEventListener("wenze_annonces_updated", onSync);
     };
-  }, [synchroniserTempsReel]);
+  }, [synchroniserLocal]);
 
   const inscrireAcheteurTempsReel = (e: React.FormEvent) => {
     e.preventDefault();
@@ -285,7 +185,7 @@ export default function AcheteurPage() {
     const nomClean = inscriptionRapide.nom.trim();
     const waClean = cleanWa(inscriptionRapide.telephone);
     if (!nomClean || !waClean) {
-      setMessageStatut("Nom et numéro WhatsApp requis pour l'inscription.");
+      setMessageStatut("Nom et numéro WhatsApp requis.");
       return;
     }
 
@@ -315,7 +215,7 @@ export default function AcheteurPage() {
       );
       window.localStorage.setItem(
         "wenze_all_users",
-        JSON.stringify([nouveauAcheteur, ...allUsers])
+        JSON.stringify([nouveauAcheteur, ...allUsers].slice(0, 100))
       );
     } catch {}
 
@@ -324,26 +224,7 @@ export default function AcheteurPage() {
     setZoneCommune(nouveauAcheteur.commune);
     setZoneProvince(nouveauAcheteur.province);
     setZonePays(nouveauAcheteur.pays);
-    setMessageStatut(
-      "Inscription active en temps réel (compte acheteur exclu de la recherche)."
-    );
-
-    pousserNotificationPersonnelle(
-      nouveauAcheteur,
-      "Bienvenue sur Wenze Wenze",
-      `Votre compte acheteur (${nouveauAcheteur.commune}, ${nouveauAcheteur.province}) est actif en temps réel.`,
-      "/acheteur"
-    );
-    notifierFluxDG(
-      "compte",
-      `Nouvel acheteur inscrit : ${nouveauAcheteur.nom} (${nouveauAcheteur.commune}) — non indexé recherche`,
-      {
-        role: "acheteur",
-        searchable: false,
-        commune: nouveauAcheteur.commune,
-        province: nouveauAcheteur.province,
-      }
-    );
+    setMessageStatut("Profil acheteur enregistré.");
   };
 
   const creerEspaceProBoutique = (e: React.FormEvent) => {
@@ -360,7 +241,7 @@ export default function AcheteurPage() {
     const nomBoutiqueClean = creationPro.nomBoutique.trim();
 
     if (!nomBoutiqueClean) {
-      setMessagePro("Indique le nom de ta boutique ou espace pro.");
+      setMessagePro("Indiquez le nom de la boutique ou de l'espace pro.");
       return;
     }
 
@@ -446,11 +327,14 @@ export default function AcheteurPage() {
       );
       window.localStorage.setItem(
         "wenze_all_users",
-        JSON.stringify([profilProMaj, ...allUsers])
+        JSON.stringify([profilProMaj, ...allUsers].slice(0, 100))
       );
 
       const currentAnnonces = safeParseList("wenze_annonces_list");
-      const nextAnnonces = [nouvelleVitrinePro, ...currentAnnonces];
+      const nextAnnonces = [nouvelleVitrinePro, ...currentAnnonces].slice(
+        0,
+        50
+      );
       window.localStorage.setItem(
         "wenze_annonces_list",
         JSON.stringify(nextAnnonces)
@@ -465,31 +349,7 @@ export default function AcheteurPage() {
       descriptionOffre: "",
       prixUSD: "10",
     });
-    setMessagePro(
-      `Espace pro "${nomBoutiqueClean}" créé : votre boutique est désormais visible pour les autres acheteurs.`
-    );
-
-    pousserNotificationPersonnelle(
-      profilProMaj,
-      "Boutique / Espace Pro activé",
-      `Votre espace "${nomBoutiqueClean}" (${roleCible}) est maintenant visible aux acheteurs.`,
-      "/acheteur"
-    );
-    notifierFluxDG(
-      "boutique",
-      `Nouvel espace pro créé par un acheteur : ${nomBoutiqueClean} (${roleCible}) — visible aux acheteurs`,
-      {
-        nomBoutique: nomBoutiqueClean,
-        role: roleCible,
-        searchable: true,
-        commune: profilProMaj.commune,
-      }
-    );
-
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new Event("wenze_annonces_updated"));
-      window.dispatchEvent(new Event("wenze-update"));
-    }
+    setMessagePro(`Boutique "${nomBoutiqueClean}" créée.`);
   };
 
   const acheteurPur = estAcheteurPur(user);
@@ -528,7 +388,6 @@ export default function AcheteurPage() {
           return null;
         }
 
-        // Priorité logistique : 1. Quartier -> 2. Commune & Province -> 3. Pays / International
         let priorite = 3;
         if (qQuartier && itemQuartier.includes(qQuartier)) {
           priorite = 1;
@@ -558,7 +417,8 @@ export default function AcheteurPage() {
         };
       })
       .filter(Boolean)
-      .sort((a: any, b: any) => a._prioriteLogistique - b._prioriteLogistique);
+      .sort((a: any, b: any) => a._prioriteLogistique - b._prioriteLogistique)
+      .slice(0, 20);
   }, [
     annonces,
     requete,
@@ -587,10 +447,8 @@ export default function AcheteurPage() {
           <p className="text-xs text-gray-500">
             {user?.nom ? `${user.nom} • ` : ""}
             {user?.aBoutique
-              ? `Espace Pro actif : ${user.nomBoutique || user.nomEtablissement} (visible aux acheteurs)`
-              : "Profil acheteur (masqué dans la recherche)"}
-            {" • "}Taux 1 $ = {tauxActif.toLocaleString("fr-FR")} FC • 0 %
-            commission
+              ? `Espace Pro : ${user.nomBoutique || user.nomEtablissement}`
+              : "Profil acheteur"}
           </p>
         </div>
         <div className="flex gap-2">
@@ -610,19 +468,12 @@ export default function AcheteurPage() {
         </div>
       </header>
 
-      {/* INSCRIPTION TEMPS RÉEL (EXCLUE DE LA RECHERCHE) */}
+      {/* INSCRIPTION RAPIDE */}
       <section
         className="p-4 rounded-2xl border shadow-sm space-y-3"
         style={{ background: "var(--wenze-surface, #FFFFFF)" }}
       >
-        <div className="flex items-center justify-between flex-wrap gap-2">
-          <h2 className="font-black text-sm">
-            ⚡ Inscription Acheteur en Temps Réel
-          </h2>
-          <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-gray-100">
-            Non visible dans la recherche
-          </span>
-        </div>
+        <h2 className="font-black text-sm">⚡ Inscription Acheteur</h2>
 
         <form
           onSubmit={inscrireAcheteurTempsReel}
@@ -689,7 +540,7 @@ export default function AcheteurPage() {
                   pays: e.target.value,
                 })
               }
-              placeholder="Pays / International"
+              placeholder="Pays"
               className="flex-1 border rounded-xl px-3 py-2 bg-white"
             />
             <button
@@ -707,24 +558,16 @@ export default function AcheteurPage() {
         ) : null}
       </section>
 
-      {/* CRÉATION D'ESPACE PRO / BOUTIQUE -> VISIBILITÉ POUR LES ACHETEURS */}
+      {/* CRÉATION D'ESPACE PRO / BOUTIQUE */}
       <section
         className="p-4 rounded-2xl border shadow-sm space-y-3"
         style={{ background: "var(--wenze-surface, #FFFFFF)" }}
       >
-        <div className="flex items-center justify-between flex-wrap gap-2">
-          <div>
-            <h2 className="font-black text-sm">
-              🏪 Créer un Espace Pro (Boutique)
-            </h2>
-            <p className="text-xs text-gray-500">
-              Dès que tu crées ta boutique (vente en détail, grossiste ou
-              prestataire), elle devient visible pour les autres acheteurs.
-            </p>
-          </div>
-          <span className="text-[11px] font-bold px-2.5 py-0.5 rounded-full bg-orange-100 text-orange-800">
-            Visibilité acheteurs activée à la création
-          </span>
+        <div>
+          <h2 className="font-black text-sm">🏪 Créer un Espace Pro</h2>
+          <p className="text-xs text-gray-500">
+            Activez votre boutique (détail, grossiste ou prestataire).
+          </p>
         </div>
 
         <form
@@ -736,7 +579,7 @@ export default function AcheteurPage() {
             onChange={(e) =>
               setCreationPro({ ...creationPro, nomBoutique: e.target.value })
             }
-            placeholder="Nom de la boutique / espace pro"
+            placeholder="Nom de la boutique"
             className="border rounded-xl px-3 py-2 bg-white"
           />
           <select
@@ -761,7 +604,7 @@ export default function AcheteurPage() {
                 descriptionOffre: e.target.value,
               })
             }
-            placeholder="Produit ou service principal"
+            placeholder="Produit ou service"
             className="border rounded-xl px-3 py-2 bg-white"
           />
           <div className="flex gap-2">
@@ -779,7 +622,7 @@ export default function AcheteurPage() {
               type="submit"
               className="flex-1 px-3 py-2 rounded-xl font-black text-white bg-orange-500"
             >
-              Créer boutique
+              Créer
             </button>
           </div>
         </form>
@@ -789,19 +632,17 @@ export default function AcheteurPage() {
         ) : null}
       </section>
 
-      {/* ABONNEMENT OCCASIONNEL UNIQUEMENT POUR ACHETEUR PUR */}
+      {/* FORMULES OCCASIONNELLES */}
       <section
         className="p-4 rounded-2xl border shadow-sm space-y-3"
         style={{ background: "var(--wenze-surface, #FFFFFF)" }}
       >
         <div>
-          <h2 className="font-black text-sm">
-            🎟️ Formules Occasionnelles Acheteur
-          </h2>
+          <h2 className="font-black text-sm">🎟️ Formules Occasionnelles</h2>
           <p className="text-xs text-gray-500">
             {acheteurPur
-              ? "En tant qu'acheteur sans boutique, seules les options occasionnelles sont accessibles (les abonnements ordinaires sont réservés aux espaces pro)."
-              : "Espace pro actif : accès complet aux formules et abonnements."}
+              ? "Options occasionnelles disponibles pour votre profil."
+              : "Espace pro actif."}
           </p>
         </div>
 
@@ -825,7 +666,7 @@ export default function AcheteurPage() {
                   )}`}
                   className="inline-block mt-1 text-[11px] font-black underline"
                 >
-                  Choisir cette option occasionnelle →
+                  Choisir →
                 </Link>
               </div>
             );
@@ -833,20 +674,14 @@ export default function AcheteurPage() {
         </div>
       </section>
 
-      {/* MOTEUR DE RECHERCHE LOGISTIQUE : DETAIL + PRESTATAIRE UNIQUEMENT */}
+      {/* MOTEUR DE RECHERCHE LOGISTIQUE */}
       <section
         className="p-4 rounded-2xl border shadow-sm space-y-3"
         style={{ background: "var(--wenze-surface, #FFFFFF)" }}
       >
-        <div className="flex items-center justify-between flex-wrap gap-2">
-          <h2 className="font-black text-sm">
-            🔎 Moteur de Recherche Logistique (Vente au Détail &amp;
-            Prestataires)
-          </h2>
-          <span className="text-[11px] font-bold text-orange-600">
-            Seuls Détail et Prestataires sont affichés
-          </span>
-        </div>
+        <h2 className="font-black text-sm">
+          🔎 Recherche (Détail &amp; Prestataires)
+        </h2>
 
         <div className="flex flex-wrap gap-2 text-xs">
           {(
@@ -873,8 +708,8 @@ export default function AcheteurPage() {
           <div className="ml-auto flex gap-1.5">
             {(
               [
-                { id: "TOUS", label: "Détail + Prestataires" },
-                { id: "DETAIL", label: "Vente au détail" },
+                { id: "TOUS", label: "Tous" },
+                { id: "DETAIL", label: "Détail" },
                 { id: "PRESTATAIRE", label: "Prestataires" },
               ] as const
             ).map((ft) => (
@@ -898,19 +733,19 @@ export default function AcheteurPage() {
           <input
             value={requete}
             onChange={(e) => setRequete(e.target.value)}
-            placeholder="Mot-clé produit ou service..."
+            placeholder="Mot-clé..."
             className="sm:col-span-2 border rounded-xl px-3 py-2 bg-white"
           />
           <input
             value={zoneQuartier}
             onChange={(e) => setZoneQuartier(e.target.value)}
-            placeholder="1. Quartier"
+            placeholder="Quartier"
             className="border rounded-xl px-3 py-2 bg-white"
           />
           <input
             value={zoneCommune}
             onChange={(e) => setZoneCommune(e.target.value)}
-            placeholder="2. Commune"
+            placeholder="Commune"
             className="border rounded-xl px-3 py-2 bg-white"
           />
           <input
@@ -923,10 +758,7 @@ export default function AcheteurPage() {
 
         <div className="space-y-2 pt-1">
           {resultatsRecherche.length === 0 ? (
-            <p className="text-xs text-gray-500">
-              Aucune offre détail ou prestataire ne correspond à cette zone et à
-              ce filtre.
-            </p>
+            <p className="text-xs text-gray-500">Aucune offre trouvée.</p>
           ) : (
             resultatsRecherche.map((off: any) => {
               const pUsd = Number(off?.prixUSD ?? off?.prix ?? 0);
@@ -940,12 +772,12 @@ export default function AcheteurPage() {
                       <span className="px-2 py-0.5 rounded-full text-[10px] font-black bg-orange-100 text-orange-800">
                         {off._typeClasse === "PRESTATAIRE"
                           ? "PRESTATAIRE"
-                          : "VENTE AU DÉTAIL"}
+                          : "DÉTAIL"}
                       </span>
                       <b>{off.titre || off.nom || "Offre"}</b>
                     </div>
                     <p className="text-[11px] text-gray-500 mt-1">
-                      📍 {off.quartier ? `Q/ ${off.quartier} • ` : ""}
+                      {off.quartier ? `Q/ ${off.quartier} • ` : ""}
                       {off.commune || "Kinshasa"} •{" "}
                       {off.province || "Kinshasa"} •{" "}
                       {off.pays || "RD Congo"}
@@ -961,7 +793,7 @@ export default function AcheteurPage() {
                       href={`/produit/${encodeURIComponent(String(off.id))}`}
                       className="inline-block mt-1 text-[11px] font-bold underline"
                     >
-                      Voir l&apos;offre
+                      Voir →
                     </Link>
                   </div>
                 </div>
@@ -969,34 +801,6 @@ export default function AcheteurPage() {
             })
           )}
         </div>
-      </section>
-
-      {/* NOTIFICATION PERSONNELLE UNIQUEMENT (PAS DE JOURNAL PUBLIC) */}
-      <section
-        className="p-4 rounded-2xl border shadow-sm space-y-2"
-        style={{ background: "var(--wenze-surface, #FFFFFF)" }}
-      >
-        <h2 className="font-black text-sm">🔔 Notifications personnelles</h2>
-        {notificationsPerso.length === 0 ? (
-          <p className="text-xs text-gray-500">
-            Aucune notification personnelle pour le moment.
-          </p>
-        ) : (
-          notificationsPerso.slice(0, 8).map((n: any) => (
-            <div
-              key={n.id}
-              className="border rounded-xl p-2.5 text-xs flex justify-between items-start gap-2"
-            >
-              <div>
-                <b>{n.titre}</b>
-                <p className="text-[11px] text-gray-600 mt-0.5">{n.message}</p>
-              </div>
-              <span className="text-[10px] text-gray-400 whitespace-nowrap">
-                {n.date}
-              </span>
-            </div>
-          ))
-        )}
       </section>
     </div>
   );
