@@ -4,15 +4,13 @@ import { useState, useEffect, useRef, Suspense, useMemo } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
-  getCategorieById,
-  normalizeCategorie,
+  getCategorieBoutiqueById,
+  normalizeCategorieBoutique,
   normalizeTypeCompte,
   type TypeCompteWenze,
 } from "@/lib/categories";
 import {
   FREEMIUM,
-  getTauxCDFActif,
-  chargerConfigTarifsDepuisSupabase,
   toCDF,
   toCDFString,
   verifierAbonnement,
@@ -20,12 +18,7 @@ import {
   libererPlace,
 } from "@/lib/paiement";
 import { lireSession } from "@/lib/connexion";
-import {
-  supabase,
-  syncPublicationVersSupabase,
-  notifierFluxDG,
-  hydraterDepuisSupabase,
-} from "@/lib/supabase";
+import { syncPublicationVersSupabase } from "@/lib/supabase";
 import { MAX_ACTIVES, MAX_PHOTOS, cleanWa, getUser, readList } from "./helpers";
 import { StatusBanners, TicketPicker, PhotoPicker } from "./Sections";
 import ProductForm from "./ProductForm";
@@ -97,15 +90,6 @@ function resolveCurrentUser() {
   return { ...(local || {}), ...(session || {}) };
 }
 
-function getOwnerKeyFromUser(u: any): string {
-  if (!u) return "";
-  const wa = cleanWa(u.ownerWhatsapp || u.whatsapp || u.phone_e164 || u.telephone);
-  const id = String(u.id || u.uid || u.email || "")
-    .trim()
-    .toLowerCase();
-  return wa || id || "";
-}
-
 function readDesignPerso(): any {
   try {
     if (typeof window === "undefined") return {};
@@ -128,88 +112,11 @@ function readDesignPerso(): any {
   }
 }
 
-function pousserNotificationPersoPublication(
-  type: "navigation" | "panier" | "annonce" | "contact" | "compte",
-  message: string,
-  typeCompte?: string,
-  userObj?: any
-) {
-  try {
-    if (typeof window === "undefined") return;
-    const u = userObj || resolveCurrentUser();
-    const owner = getOwnerKeyFromUser(u);
-    if (!owner) return;
-    const key = `wenze_notifications_perso_${owner}`;
-    const prev = readList(key);
-    const entry = {
-      id: `notif_${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-      ownerKey: owner,
-      ts: Date.now(),
-      date: new Date().toLocaleString("fr-FR", {
-        day: "2-digit",
-        month: "2-digit",
-        hour: "2-digit",
-        minute: "2-digit",
-      }),
-      titre: "Publication WENZE",
-      role: typeCompte || "detail",
-      type,
-      message,
-      lu: false,
-    };
-    const next = [entry, ...prev].slice(0, 60);
-    localStorage.setItem(key, JSON.stringify(next));
-
-    if (supabase?.from) {
-      void supabase
-        .from("notifications_perso")
-        .insert({
-          owner_key: owner,
-          titre: "Publication WENZE",
-          message,
-          lu: false,
-        })
-        .then(() => {});
-    }
-
-    window.dispatchEvent(new Event("wenze-notifications-update"));
-    window.dispatchEvent(new Event("wenze-update"));
-  } catch {}
-}
-
-function notifierAcheteursNouvellePublication(annonce: any) {
-  try {
-    if (typeof window === "undefined") return;
-    const prev = readList("wenze_notifications_list");
-    const notif = {
-      id: `notif-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      ts: Date.now(),
-      read: false,
-      type: annonce.venteFlash ? "vente_flash" : "nouvelle_publication",
-      titre: annonce.venteFlash
-        ? `⚡ Vente Flash : ${annonce.titre}`
-        : `🆕 Nouveau sur WENZE : ${annonce.titre}`,
-      message: `${annonce.titre} • ${annonce.prix}$ / ${annonce.prixCDFString} (${
-        annonce.province
-      }${annonce.commune ? ` - ${annonce.commune}` : ""})`,
-      annonceId: annonce.id,
-      categorieId: annonce.categorieId,
-      province: annonce.province,
-      commune: annonce.commune,
-    };
-    localStorage.setItem(
-      "wenze_notifications_list",
-      JSON.stringify([notif, ...prev].slice(0, 100))
-    );
-    window.dispatchEvent(new Event("wenze-notif"));
-  } catch {}
-}
-
 function PublierContent() {
   const router = useRouter();
   const sp = useSearchParams();
   const editId = sp.get("edit");
-  const catFromUrl = normalizeCategorie(sp.get("cat") || "");
+  const catFromUrl = normalizeCategorieBoutique(sp.get("cat") || "");
   const ticketFromUrl = sp.get("ticket") || "";
   const grosFromUrl = sp.get("gros") === "1";
 
@@ -220,26 +127,29 @@ function PublierContent() {
   const [ab, setAb] = useState<any>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [toast, setToast] = useState<{ msg: string; type: string } | null>(null);
+  const [toast, setToast] = useState<{ msg: string; type: string } | null>(
+    null
+  );
   const [showSuccess, setShowSuccess] = useState<any>(null);
   const [photos, setPhotos] = useState<string[]>([]);
-  const [selectedTicketId, setSelectedTicketId] = useState<string>(ticketFromUrl);
+  const [selectedTicketId, setSelectedTicketId] =
+    useState<string>(ticketFromUrl);
   const [isEditMode, setIsEditMode] = useState(false);
   const [original, setOriginal] = useState<any>(null);
   const [bloqueTypeCompte, setBloqueTypeCompte] =
     useState<TypeCompteWenze | null>(null);
-  const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(null);
+  const [coords, setCoords] = useState<{ lat: number; lng: number } | null>(
+    null
+  );
   const [geoLoading, setGeoLoading] = useState(false);
   const [design, setDesign] = useState<any>(() => readDesignPerso());
-  const [tauxActif, setTauxActif] = useState<number>(() =>
-    Number(getTauxCDFActif() || 2300)
-  );
 
   const [form, setForm] = useState<any>({
     titre: "",
     description: "",
     prix: "",
-    categorieId: "commerces-services",
+    categorieBoutique: "vente-detail",
+    categorieId: "vente-detail",
     activiteId: "",
     province: "Kinshasa",
     commune: "",
@@ -257,27 +167,14 @@ function PublierContent() {
   });
 
   useEffect(() => {
-    const syncConfig = () => {
-      setDesign(readDesignPerso());
-      setTauxActif(Number(getTauxCDFActif() || 2300));
-    };
+    const syncConfig = () => setDesign(readDesignPerso());
     syncConfig();
 
-    void (async () => {
-      try {
-        await hydraterDepuisSupabase();
-        if (supabase) await chargerConfigTarifsDepuisSupabase(supabase);
-        syncConfig();
-      } catch {}
-    })();
-
     window.addEventListener("wenze-design-update", syncConfig);
-    window.addEventListener("wenze-tarifs-update", syncConfig);
     window.addEventListener("storage", syncConfig);
 
     return () => {
       window.removeEventListener("wenze-design-update", syncConfig);
-      window.removeEventListener("wenze-tarifs-update", syncConfig);
       window.removeEventListener("storage", syncConfig);
       if (redirectTimerRef.current) clearTimeout(redirectTimerRef.current);
       if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
@@ -292,16 +189,7 @@ function PublierContent() {
     }
 
     const typeCompte: TypeCompteWenze = normalizeTypeCompte(
-      u.typeCompte ||
-        u.type_compte ||
-        u.role ||
-        (u.estGrossiste
-          ? "grossiste"
-          : u.estPrestataire
-          ? "prestataire"
-          : u.estVendeur
-          ? "detail"
-          : "acheteur")
+      u.typeCompte || u.type_compte || u.role
     );
     const waU = cleanWa(u.ownerWhatsapp || u.whatsapp || u.telephone || u.id);
 
@@ -355,13 +243,15 @@ function PublierContent() {
           redirectTimerRef.current = setTimeout(() => router.push("/"), 2000);
           return;
         }
+        const oldCatBoutique = normalizeCategorieBoutique(
+          old.categorieBoutique || old.categorieId || typeCompte
+        );
         setForm({
           titre: old.titre || "",
           description: old.description || "",
           prix: String(old.prixUSD || old.prix || ""),
-          categorieId: normalizeCategorie(
-            old.categorieId || "commerces-services"
-          ),
+          categorieBoutique: oldCatBoutique,
+          categorieId: oldCatBoutique,
           activiteId: old.activiteId || "",
           province: old.province || "Kinshasa",
           commune: old.commune || "",
@@ -393,11 +283,13 @@ function PublierContent() {
       } catch {}
     }
 
-    const fixedCat = normalizeCategorie(
-      catFromUrl || u.categorieId || "commerces-services"
+    const fixedCat = normalizeCategorieBoutique(
+      catFromUrl ||
+        u.categorieBoutique ||
+        (typeCompte === "grossiste" ? "vente-gros" : "vente-detail")
     );
-    const catObj: any = getCategorieById(fixedCat);
-    const firstAct = catObj?.activites?.[0]?.id || "";
+    const catObj: any = getCategorieBoutiqueById(fixedCat);
+    const firstAct = catObj?.activites?.[0]?.id || fixedCat;
     const provInit = u.province || "Kinshasa";
 
     setUser({
@@ -410,6 +302,7 @@ function PublierContent() {
       commune: u.commune || "",
       quartier: u.quartier || "",
       avenue: u.avenue || "",
+      categorieBoutique: fixedCat,
       categorieId: fixedCat,
       typeCompte,
       role: typeCompte === "detail" ? "vendeur" : typeCompte,
@@ -419,6 +312,7 @@ function PublierContent() {
     if (!old) {
       setForm((f: any) => ({
         ...f,
+        categorieBoutique: fixedCat,
         categorieId: fixedCat,
         activiteId: u.activiteId || firstAct,
         province: provInit,
@@ -432,10 +326,10 @@ function PublierContent() {
   }, [router, editId, catFromUrl]);
 
   const currentCat: any = useMemo(
-    () => getCategorieById(form.categorieId) || {},
-    [form.categorieId]
+    () => getCategorieBoutiqueById(form.categorieBoutique),
+    [form.categorieBoutique]
   );
-  const activites: any[] = currentCat.activites || [];
+  const activites: any[] = currentCat?.activites || [];
   const prixNum = Number(form.prix || 0);
   const prixGrosNum = Number(form.prixGros || 0);
   const selectedTicket: any = useMemo(
@@ -472,13 +366,7 @@ function PublierContent() {
           lng: pos.coords.longitude,
         });
         setGeoLoading(false);
-        pousserNotificationPersoPublication(
-          "navigation",
-          "Position GPS associée à la publication d'annonce",
-          user?.typeCompte,
-          user
-        );
-        notify("📍 Position GPS enregistrée pour l'annonce");
+        notify("📍 Position GPS enregistrée");
       },
       () => {
         setGeoLoading(false);
@@ -501,7 +389,7 @@ function PublierContent() {
       if (!ab.peutPublier) {
         notify(
           ab.isFreemium
-            ? `Limite gratuite atteinte (${FREEMIUM.maxImages} images / ${FREEMIUM.dureeJours || 30}j) — ticket 5$ (${toCDFString(5)})`
+            ? `Limite gratuite atteinte (${FREEMIUM.maxImages} images / ${FREEMIUM.dureeJours || 30}j)`
             : "Plus de places libres : achetez un nouveau ticket",
           "error"
         );
@@ -528,7 +416,10 @@ function PublierContent() {
         user?.role !== "dg" &&
         user?.roleAdmin !== "dg"
       ) {
-        notify("🔒 Le gros est réservé au type Grossiste et autres", "error");
+        notify(
+          "🔒 Le gros est réservé au profil Vendeur en gros et autres",
+          "error"
+        );
         return;
       }
       if (!(prixGrosNum > 0)) {
@@ -536,11 +427,11 @@ function PublierContent() {
         return;
       }
       if (Number(form.minimumCommande || 0) < 1) {
-        notify("Minimum de commande requis (ex: 10)", "error");
+        notify("Minimum de commande requis", "error");
         return;
       }
       if (!form.uniteGros) {
-        notify("Unité gros requise (Carton / Sac...)", "error");
+        notify("Unité gros requise", "error");
         return;
       }
     }
@@ -566,10 +457,7 @@ function PublierContent() {
           a.statut !== "masque"
       ).length;
       if (nbActives >= PLAFOND_ANNONCES) {
-        notify(
-          `Maximum ${PLAFOND_ANNONCES} annonces actives : archivez ou supprimez-en une pour publier`,
-          "error"
-        );
+        notify(`Maximum ${PLAFOND_ANNONCES} annonces actives`, "error");
         return;
       }
     }
@@ -587,7 +475,7 @@ function PublierContent() {
     try {
       if (!isEditMode && selectedTicketId) {
         if (!consommerPlace(selectedTicketId, id)) {
-          notify("Ticket plein ou expiré : choisissez un autre ticket", "error");
+          notify("Ticket plein ou expiré", "error");
           setSaving(false);
           return;
         }
@@ -604,7 +492,9 @@ function PublierContent() {
         ab.expireAt ||
         original?.expireAt ||
         new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString();
-      const catId = normalizeCategorie(form.categorieId);
+      const catBoutiqueId = normalizeCategorieBoutique(
+        estGros ? "vente-gros" : form.categorieBoutique || form.categorieId
+      );
       const provinceFinal = form.province || user.province || "Kinshasa";
       const communeFinal = form.commune || user.commune || "Kinshasa";
       const quartierFinal = (form.quartier || "").trim();
@@ -630,8 +520,9 @@ function PublierContent() {
         prixCDF: toCDF(prixNum),
         prixCDFString: toCDFString(prixNum),
         commissionPct: 0,
-        categorieId: catId,
-        categorie: catId,
+        categorieBoutique: catBoutiqueId,
+        categorieId: catBoutiqueId,
+        categorie: catBoutiqueId,
         activiteId: form.activiteId,
         activite: activiteObj?.label || activiteObj?.titre || form.activiteId,
         photo: photos[0],
@@ -648,7 +539,6 @@ function PublierContent() {
         ...(coords ? { lat: coords.lat, lng: coords.lng } : {}),
         stock: Number(form.stock || 1),
         livraison: form.livraison,
-        taux: tauxActif,
         created_at: createdAtFinal,
         createdAt: createdAtFinal,
         expireAt: expireAtFinal,
@@ -686,38 +576,7 @@ function PublierContent() {
         JSON.stringify(list.slice(0, 200))
       );
 
-      pousserNotificationPersoPublication(
-        "annonce",
-        isEditMode
-          ? `Annonce modifiée : "${annonce.titre}" (${provinceFinal} • ${communeFinal})`
-          : `Annonce publiée : "${annonce.titre}" (${prixNum}$ • ${provinceFinal} • ${communeFinal})`,
-        user?.typeCompte,
-        user
-      );
-
-      if (!isEditMode) {
-        notifierAcheteursNouvellePublication(annonce);
-      }
-
       void syncPublicationVersSupabase(annonce);
-      notifierFluxDG(
-        "publication",
-        isEditMode
-          ? `Mise à jour annonce publique "${annonce.titre}" (${prixNum}$)`
-          : `Nouvelle publication publique "${annonce.titre}" (${prixNum}$ / ${toCDFString(
-              prixNum
-            )})${estVenteFlash ? " [VENTE FLASH]" : ""}`,
-        {
-          annonceId: id,
-          vendeurWa: wa,
-          boutique: annonce.ownerName,
-          province: provinceFinal,
-          commune: communeFinal,
-          venteFlash: estVenteFlash,
-          is_public: true,
-          is_visible: true,
-        }
-      );
 
       let ticketLabel = "";
       if (!isEditMode) {
@@ -743,10 +602,7 @@ function PublierContent() {
           libererPlace(id);
         } catch {}
       }
-      notify(
-        "Stockage plein : réduisez les photos ou supprimez d'anciennes annonces",
-        "error"
-      );
+      notify("Stockage plein ou erreur de publication", "error");
       setSaving(false);
     }
   }
@@ -774,18 +630,18 @@ function PublierContent() {
       >
         <p className="text-5xl">🛍️</p>
         <h1 className="font-black text-[18px] mt-4">
-          Votre compte est Acheteur
+          Compte Acheteur
         </h1>
         <p className="text-[12px] text-gray-600 mt-2">
-          Pour publier une annonce, ouvrez d&apos;abord votre espace Vente en
-          détail ou Grossiste et autres. 0 % de commission sur vos ventes.
+          Ouvrez votre espace professionnel (Vente en détail ou Vente en gros et
+          autres) pour publier.
         </p>
         <Link
-          href="/acheteur"
+          href="/onboarding"
           style={{ background: couleurBtn }}
           className="text-white py-3.5 rounded-full font-black text-[13px] mt-6 block"
         >
-          Ouvrir mon espace professionnel →
+          Ouvrir un espace professionnel →
         </Link>
         <Link
           href="/"
@@ -805,10 +661,10 @@ function PublierContent() {
       >
         <p className="text-5xl">🔧</p>
         <h1 className="font-black text-[18px] mt-4">
-          Votre compte est Prestataire de service
+          Compte Prestataire de service
         </h1>
         <p className="text-[12px] text-gray-600 mt-2">
-          Vous ne publiez pas des produits, vous publiez des services.
+          Publiez vos prestations depuis l&apos;espace service.
         </p>
         <Link
           href="/publier-service"
@@ -898,9 +754,7 @@ function PublierContent() {
               ? "Publier un produit gros"
               : "Publier une annonce"}
           </h1>
-          <p className="text-[9px] text-gray-500 truncate">
-            {headerStatus} • Taux {tauxActif} CDF/$ • 0 % comm
-          </p>
+          <p className="text-[9px] text-gray-500 truncate">{headerStatus}</p>
         </div>
         <span
           className={
@@ -914,7 +768,7 @@ function PublierContent() {
               : "bg-orange-500")
           }
         >
-          {estGrossiste ? "🏭 GROSSISTE" : ab?.badge || "..."}
+          {estGrossiste ? "GROS & AUTRES" : ab?.badge || "..."}
         </span>
       </header>
 
@@ -935,28 +789,19 @@ function PublierContent() {
         {estGrossiste ? (
           <div
             style={{ borderRadius: rayonCarte }}
-            className="bg-orange-50 border border-orange-200 p-4"
+            className="bg-white border p-4"
           >
-            <p className="font-black text-[12px]">
-              🏭 Mode Grossiste et autres
-            </p>
-            <p className="text-[11px] text-gray-600 mt-1">
-              Vous pouvez publier en Vente en détail OU en Gros. Le prix détail
-              est visible par tous ; le prix gros est réservé aux Grossistes et
-              DG.
-            </p>
+            <p className="font-black text-[12px]">Type d&apos;offre</p>
             <div className="flex gap-2 mt-3">
               <button
                 type="button"
                 onClick={() => setField("typeAnnonce", "detail")}
                 className={
                   "flex-1 py-2.5 rounded-full font-black text-[11px] border-2 " +
-                  (!estGros
-                    ? "bg-black text-white border-black"
-                    : "bg-white")
+                  (!estGros ? "bg-black text-white border-black" : "bg-white")
                 }
               >
-                🛍️ Détail
+                Vente en détail
               </button>
               <button
                 type="button"
@@ -968,7 +813,7 @@ function PublierContent() {
                     : "bg-white")
                 }
               >
-                🏭 Gros
+                Gros et autres
               </button>
             </div>
           </div>
@@ -1002,14 +847,7 @@ function PublierContent() {
           className="bg-white border p-4 space-y-2.5"
         >
           <div className="flex items-center justify-between">
-            <div>
-              <p className="font-black text-[13px]">
-                ⚡ Vente Flash &amp; Visibilité
-              </p>
-              <p className="text-[10px] text-gray-500">
-                Publication publique immédiate + notification aux acheteurs.
-              </p>
-            </div>
+            <p className="font-black text-[13px]">⚡ Vente Flash</p>
             <label className="flex items-center gap-2 text-[11px] font-black">
               <input
                 type="checkbox"
@@ -1017,13 +855,13 @@ function PublierContent() {
                 onChange={(e) => setField("venteFlash", e.target.checked)}
                 className="h-4 w-4 accent-[#FF6B00]"
               />
-              Vente Flash
+              Activer
             </label>
           </div>
           {form.venteFlash && (
             <div>
               <label className="text-[10px] font-bold text-gray-600">
-                Remise promotionnelle (%)
+                Remise (%)
               </label>
               <input
                 type="number"
@@ -1042,7 +880,7 @@ function PublierContent() {
           className="bg-white border p-4 space-y-3"
         >
           <div className="flex items-center justify-between">
-            <p className="font-black text-[13px]">📍 Localisation (RDC)</p>
+            <p className="font-black text-[13px]">📍 Localisation</p>
             <button
               type="button"
               onClick={capturerPositionGPS}
@@ -1054,14 +892,14 @@ function PublierContent() {
                 ? "GPS..."
                 : coords
                 ? "✓ GPS actif"
-                : "📍 Ma position GPS"}
+                : "📍 Position GPS"}
             </button>
           </div>
 
           <div className="grid grid-cols-2 gap-2">
             <div>
               <label className="text-[10px] font-bold text-gray-600">
-                Province (26)
+                Province
               </label>
               <select
                 value={form.province}
@@ -1198,10 +1036,6 @@ function PublierContent() {
                 </select>
               </div>
             </div>
-            <p className="text-[10px] text-orange-700">
-              Exemple : Prix détail 6$ / pièce. Prix gros 45$ / carton de 10.
-              L&apos;Acheteur voit 6$, le Grossiste voit 45$.
-            </p>
           </div>
         ) : null}
       </div>
