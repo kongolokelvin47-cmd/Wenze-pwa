@@ -1,6 +1,4 @@
 // lib/categories.ts - WENZE WENZE BUSINESS
-// Catégories, activités et 4 sortes de comptes = classement, filtrage & cohérence métier.
-// Source unique des tarifs, paliers et taux CDF = lib/paiement.ts (synchronisé avec config_publique).
 
 export type TypeCompteWenze =
   | "acheteur"
@@ -8,16 +6,33 @@ export type TypeCompteWenze =
   | "grossiste"
   | "prestataire";
 
+export type CategorieBoutiqueId =
+  | "vente-detail"
+  | "vente-gros"
+  | "prestataire-service";
+
+export type MarcheWenzeId =
+  | "marche-detail"
+  | "marche-gros"
+  | "marche-services";
+
 export type TypeCompteMeta = {
   id: TypeCompteWenze;
   label: string;
   titreCourt: string;
   icon: string;
-  description: string;
-  categorieId: string;
-  regime: string;
-  estRechercheableSansBoutique: boolean;
-  visibleAcheteurSimple: boolean;
+  categorieBoutique: CategorieBoutiqueId | null;
+  aBoutiquePublique: boolean;
+};
+
+export type CategorieBoutique = {
+  id: CategorieBoutiqueId;
+  label: string;
+  titreCourt: string;
+  icon: string;
+  typeCompte: Exclude<TypeCompteWenze, "acheteur">;
+  marche: MarcheWenzeId;
+  couleur: string;
 };
 
 export const TYPES_COMPTE_WENZE: Record<TypeCompteWenze, TypeCompteMeta> = {
@@ -26,48 +41,32 @@ export const TYPES_COMPTE_WENZE: Record<TypeCompteWenze, TypeCompteMeta> = {
     label: "Acheteur",
     titreCourt: "Acheteur",
     icon: "🛒",
-    description:
-      "Compte acheteur — achats, abonnements occasionnels uniquement sans espace pro, exclu des recherches publiques sans boutique",
-    categorieId: "client",
-    regime: "client-occasionnel",
-    estRechercheableSansBoutique: false,
-    visibleAcheteurSimple: false,
+    categorieBoutique: null,
+    aBoutiquePublique: false,
   },
   detail: {
     id: "detail",
-    label: "Vente en détail",
+    label: "Vendeur en détail",
     titreCourt: "Détail",
     icon: "🛍️",
-    description:
-      "Boutique de vente au détail — visible dès création et accessible aux acheteurs",
-    categorieId: "commerces-services",
-    regime: "petites-activites",
-    estRechercheableSansBoutique: true,
-    visibleAcheteurSimple: true,
+    categorieBoutique: "vente-detail",
+    aBoutiquePublique: true,
   },
   grossiste: {
     id: "grossiste",
-    label: "Grossiste et autres",
+    label: "Vendeur en gros et autres",
     titreCourt: "Gros & Autres",
     icon: "🏭",
-    description:
-      "Espace grossiste, dépôt, production, import et autres activités — soumis aux règles d'accès gros / DG",
-    categorieId: "gros-autres",
-    regime: "grossiste",
-    estRechercheableSansBoutique: true,
-    visibleAcheteurSimple: false,
+    categorieBoutique: "vente-gros",
+    aBoutiquePublique: true,
   },
   prestataire: {
     id: "prestataire",
     label: "Prestataire de service",
     titreCourt: "Prestataire",
     icon: "🛠️",
-    description:
-      "Espace prestataire de service — visible dès création et accessible aux acheteurs",
-    categorieId: "commerces-services",
-    regime: "prestataire",
-    estRechercheableSansBoutique: true,
-    visibleAcheteurSimple: true,
+    categorieBoutique: "prestataire-service",
+    aBoutiquePublique: true,
   },
 };
 
@@ -78,163 +77,64 @@ export const TYPES_COMPTE_LISTE: TypeCompteMeta[] = [
   TYPES_COMPTE_WENZE.prestataire,
 ];
 
-export type Activite = {
-  id: string;
-  label: string;
-  slug: string;
-  regime: string;
-  typeCompte?: TypeCompteWenze;
-};
-
-export type Categorie = {
-  id: string;
-  numero: string;
-  titre: string;
-  titreCourt: string;
-  icon: string;
-  description: string;
-  activites: Activite[];
-  regime: string;
-  couleur: string;
-  typeCompte?: TypeCompteWenze;
-};
-
-export const CATEGORIES_WENZE: Categorie[] = [
+// Les 3 catégories officielles des boutiques (espace professionnel)
+export const CATEGORIES_BOUTIQUES: CategorieBoutique[] = [
   {
-    id: "commerces-services",
-    numero: "01",
-    titre: "Vente en détail & Prestataires de service",
-    titreCourt: "Détail & Services",
+    id: "vente-detail",
+    label: "Vente en détail",
+    titreCourt: "Vente en détail",
     icon: "🛍️",
-    description:
-      "Vente en détail, prestataires de service, technique, alimentation, beauté — filtre catalogue",
-    regime: "petites-activites",
-    couleur: "#6C3CE0",
     typeCompte: "detail",
-    activites: [
-      {
-        id: "cs1",
-        label: "Vente en détail",
-        slug: "detail",
-        regime: "petites-activites",
-        typeCompte: "detail",
-      },
-      {
-        id: "cs2",
-        label: "Prestataire de service",
-        slug: "prestataire",
-        regime: "prestataire",
-        typeCompte: "prestataire",
-      },
-      {
-        id: "cs3",
-        label: "Services & Technique",
-        slug: "service",
-        regime: "petites-activites",
-        typeCompte: "prestataire",
-      },
-      {
-        id: "cs4",
-        label: "Alimentation & Restauration",
-        slug: "alimentation",
-        regime: "petites-activites",
-        typeCompte: "detail",
-      },
-      {
-        id: "cs5",
-        label: "Beauté & Mode",
-        slug: "beaute",
-        regime: "petites-activites",
-        typeCompte: "detail",
-      },
-    ],
+    marche: "marche-detail",
+    couleur: "#6C3CE0",
   },
   {
-    id: "gros-autres",
-    numero: "02",
-    titre: "Grossiste et autres activités",
-    titreCourt: "Grossiste & Autres",
+    id: "vente-gros",
+    label: "Vente en gros et autres",
+    titreCourt: "Gros et autres",
     icon: "🏭",
-    description:
-      "Grossistes, dépôts, production, import, autres activités — filtre catalogue",
-    regime: "grossiste",
-    couleur: "#111111",
     typeCompte: "grossiste",
-    activites: [
-      {
-        id: "ga1",
-        label: "Grossiste",
-        slug: "gros",
-        regime: "grossiste",
-        typeCompte: "grossiste",
-      },
-      {
-        id: "ga2",
-        label: "Autres activités & Production",
-        slug: "autres",
-        regime: "grossiste",
-        typeCompte: "grossiste",
-      },
-    ],
+    marche: "marche-gros",
+    couleur: "#111111",
   },
   {
-    id: "client",
-    numero: "03",
-    titre: "Acheteur — Occasionnel",
-    titreCourt: "Acheteur / Occasionnel",
-    icon: "🛒",
-    description:
-      "Compte acheteur — abonnements occasionnels uniquement sans boutique",
-    regime: "client-occasionnel",
-    couleur: "#FF8C00",
-    typeCompte: "acheteur",
-    activites: [
-      {
-        id: "cl1",
-        label: "Achat & Occasionnel",
-        slug: "occasionnel",
-        regime: "client-occasionnel",
-        typeCompte: "acheteur",
-      },
-      {
-        id: "cl2",
-        label: "Vidéo occasionnelle",
-        slug: "video-occ",
-        regime: "client-occasionnel",
-        typeCompte: "acheteur",
-      },
-    ],
+    id: "prestataire-service",
+    label: "Prestataire de service",
+    titreCourt: "Prestataire de service",
+    icon: "🛠️",
+    typeCompte: "prestataire",
+    marche: "marche-services",
+    couleur: "#7C3AED",
   },
 ];
 
-export const CATEGORIES_ALIAS: Record<string, string> = {
-  commerce: "commerces-services",
-  detail: "commerces-services",
-  "vente-en-detail": "commerces-services",
-  "vente en détail": "commerces-services",
-  prestataire: "commerces-services",
-  "prestataire-de-service": "commerces-services",
-  "prestataire de service": "commerces-services",
-  beaute: "commerces-services",
-  technique: "commerces-services",
-  alimentation: "commerces-services",
-  menage: "commerces-services",
-  evenement: "commerces-services",
-  evenementiel: "commerces-services",
-  "commerce-general": "commerces-services",
-  "beaute-mode": "commerces-services",
-  "technique-btp": "commerces-services",
-  grossiste: "gros-autres",
-  "grossiste-et-autres": "gros-autres",
-  "grossiste et autres": "gros-autres",
-  production: "gros-autres",
-  autres: "gros-autres",
-  occasionnelle: "client",
-  occasionnel: "client",
-  "client-occasionnel": "client",
-  acheteur: "client",
-  client: "client",
+// Compatibilité avec l'ancien nom si importé ailleurs
+export type Categorie = CategorieBoutique & {
+  numero: string;
+  titre: string;
+  description: string;
+  regime: string;
+  activites: { id: string; label: string; slug: string; regime: string; typeCompte: TypeCompteWenze }[];
 };
+
+export const CATEGORIES_WENZE: Categorie[] = CATEGORIES_BOUTIQUES.map(
+  (b, idx) => ({
+    ...b,
+    numero: `0${idx + 1}`,
+    titre: b.label,
+    description: b.label,
+    regime: b.id,
+    activites: [
+      {
+        id: b.id,
+        label: b.label,
+        slug: b.id,
+        regime: b.id,
+        typeCompte: b.typeCompte,
+      },
+    ],
+  })
+);
 
 export function normalizeTypeCompte(raw: any): TypeCompteWenze {
   if (!raw) return "acheteur";
@@ -242,8 +142,7 @@ export function normalizeTypeCompte(raw: any): TypeCompteWenze {
   if (
     v.includes("prestataire") ||
     v.includes("service") ||
-    v.includes("technicien") ||
-    v.includes("tout-travaux")
+    v.includes("technicien")
   ) {
     return "prestataire";
   }
@@ -251,8 +150,11 @@ export function normalizeTypeCompte(raw: any): TypeCompteWenze {
     v.includes("grossiste") ||
     v === "gros" ||
     v.includes("autre") ||
-    v.includes("production") ||
-    v.includes("import") ||
+    v.includes("depot") ||
+    v.includes("dépôt") ||
+    v.includes("societe") ||
+    v.includes("société") ||
+    v.includes("industrie") ||
     v.includes("b2b")
   ) {
     return "grossiste";
@@ -273,131 +175,90 @@ export function getTypeCompteMeta(raw: any): TypeCompteMeta {
   return TYPES_COMPTE_WENZE[normalizeTypeCompte(raw)];
 }
 
-export function isComptePublicRecherche(compte: any): boolean {
-  if (!compte || typeof compte !== "object") return false;
-  const typeCompte = normalizeTypeCompte(
-    compte.typeCompte ||
-      compte.type_compte ||
-      compte.role ||
-      compte.activiteSlug ||
-      compte.activite
+export function normalizeCategorieBoutique(raw: any): CategorieBoutiqueId {
+  if (!raw) return "vente-detail";
+  const v = String(raw).toLowerCase().trim();
+  if (
+    v.includes("prestataire") ||
+    v.includes("service")
+  ) {
+    return "prestataire-service";
+  }
+  if (
+    v.includes("gros") ||
+    v.includes("autre") ||
+    v.includes("depot") ||
+    v.includes("dépôt") ||
+    v.includes("societe") ||
+    v.includes("société") ||
+    v.includes("industrie") ||
+    v.includes("b2b")
+  ) {
+    return "vente-gros";
+  }
+  return "vente-detail";
+}
+
+export function getCategorieBoutiqueById(id: any): CategorieBoutique {
+  const norm = normalizeCategorieBoutique(id);
+  return (
+    CATEGORIES_BOUTIQUES.find((c) => c.id === norm) || CATEGORIES_BOUTIQUES[0]
   );
-  const aBoutique = Boolean(
-    compte.aBoutique ||
-      compte.boutique_id ||
-      compte.nomBoutique ||
-      compte.nomEtablissement
-  );
-  if (typeCompte === "acheteur" && !aBoutique) {
+}
+
+// Règles d'accès aux 3 marchés :
+// - marche-detail : vendeurs en détail <-> acheteurs (et visiteurs)
+// - marche-gros : vendeurs en gros et autres <-> vendeurs en détail, grossistes/autres (et DG)
+// - marche-services : prestataires de service <-> tout le monde
+export function peutAccederAuMarche(
+  typeCompteRaw: any,
+  marche: MarcheWenzeId,
+  estDG = false
+): boolean {
+  if (estDG) return true;
+  const typeCompte = normalizeTypeCompte(typeCompteRaw);
+
+  if (marche === "marche-services") {
+    return true; // Tout le monde (acheteurs, détail, gros & autres, prestataires)
+  }
+  if (marche === "marche-gros") {
+    return typeCompte === "detail" || typeCompte === "grossiste";
+  }
+  // marche-detail : acheteurs et vendeurs en détail (et visiteurs)
+  return typeCompte === "acheteur" || typeCompte === "detail";
+}
+
+export function isBoutiquePublique(compteOrBoutique: any): boolean {
+  if (!compteOrBoutique || typeof compteOrBoutique !== "object") return false;
+  if (
+    compteOrBoutique.searchable === false ||
+    compteOrBoutique.is_visible === false
+  ) {
     return false;
   }
-  return compte.searchable !== false && compte.is_visible !== false;
-}
-
-export function normalizeCategorie(raw: string): string {
-  if (!raw) return "commerces-services";
-  const lower = raw.toLowerCase().trim();
-  if (CATEGORIES_ALIAS[lower]) return CATEGORIES_ALIAS[lower];
-  if (
-    lower.includes("client") ||
-    lower.includes("acheteur") ||
-    lower.includes("occasion")
-  ) {
-    return "client";
-  }
-  if (
-    lower.includes("gros") ||
-    lower.includes("production") ||
-    lower.includes("import") ||
-    lower.includes("autre")
-  ) {
-    return "gros-autres";
-  }
-  return "commerces-services";
-}
-
-export function getCategorieById(id: string): Categorie {
-  if (!id) return CATEGORIES_WENZE[0];
-  const normalized = normalizeCategorie(id);
-  return (
-    CATEGORIES_WENZE.find((c) => c.id === normalized) || CATEGORIES_WENZE[0]
+  const typeCompte = normalizeTypeCompte(
+    compteOrBoutique.typeCompte ||
+      compteOrBoutique.type_compte ||
+      compteOrBoutique.role ||
+      compteOrBoutique.categorieBoutique ||
+      compteOrBoutique.categorie
   );
+  // Les acheteurs n'ont pas de boutique publique
+  return typeCompte !== "acheteur";
 }
 
-export function getActiviteById(catId: string, actSlug: string): Activite {
-  const cat = getCategorieById(catId);
-  if (!actSlug) return cat.activites[0];
-  const lower = actSlug.toLowerCase();
-  return (
-    cat.activites.find(
-      (a) => a.slug === lower || a.label.toLowerCase().includes(lower)
-    ) || cat.activites[0]
-  );
-}
-
-export function getAllActivites() {
-  return CATEGORIES_WENZE.flatMap((c) =>
-    c.activites.map((a) => ({
-      id: a.id,
-      label: a.label,
-      slug: a.slug,
-      regime: a.regime,
-      typeCompte: a.typeCompte || c.typeCompte || "detail",
-      categorieId: c.id,
-      categorieTitre: c.titreCourt,
-    }))
-  );
-}
-
-export function normalizeActivite(raw: string): string {
-  if (!raw) return "detail";
-  const lower = raw.toLowerCase().trim();
-  if (lower.includes("gros")) return "gros";
-  if (lower.includes("autre")) return "autres";
-  if (lower.includes("prestataire")) return "prestataire";
-  if (lower.includes("service")) return "service";
-  if (lower.includes("occasion") || lower.includes("acheteur")) {
-    return "occasionnel";
-  }
-  return "detail";
-}
-
-export function isCategorieValide(id: string): boolean {
-  if (!id) return false;
-  const norm = normalizeCategorie(id);
-  return CATEGORIES_WENZE.some((c) => c.id === norm);
-}
-
-export function getCategorieByActiviteSlug(actSlug: string): Categorie {
-  const norm = normalizeActivite(actSlug);
-  if (norm === "gros" || norm === "autres") return CATEGORIES_WENZE[1];
-  if (norm === "occasionnel") return CATEGORIES_WENZE[2];
-  return CATEGORIES_WENZE[0];
-}
+export const isComptePublicRecherche = isBoutiquePublique;
 
 export const NOMBRE_METIERS = 4;
+export const NOMBRE_CATEGORIES_BOUTIQUES = 3;
 export const NOMBRE_CATEGORIES = 3;
 
-export const CATEGORIES_OPTIONS = CATEGORIES_WENZE.map((c) => ({
+export const CATEGORIES_BOUTIQUES_OPTIONS = CATEGORIES_BOUTIQUES.map((c) => ({
   value: c.id,
-  label: `${c.icon} ${c.titreCourt}`,
-  fullLabel: `${c.icon} ${c.titre}`,
-  regime: c.regime,
-  numero: c.numero,
+  label: `${c.icon} ${c.label}`,
+  typeCompte: c.typeCompte,
+  marche: c.marche,
   couleur: c.couleur,
-  typeCompte: c.typeCompte || "detail",
 }));
 
-export function getAllSousCategoriesLabels(): string[] {
-  return CATEGORIES_WENZE.flatMap((c) => c.activites.map((a) => a.label));
-}
-
-export function getCategorieCouleur(id: string) {
-  return getCategorieById(id).couleur;
-}
-export function getCategorieIcon(id: string) {
-  return getCategorieById(id).icon;
-}
-export function isSoudeurOrToutTravaux(slug: string) {
-  return normalizeCategorie(slug) === "commerces-services";
-}
+export const CATEGORIES_OPTIONS = CATEGORIES_BOUTIQUES_OPTIONS;
