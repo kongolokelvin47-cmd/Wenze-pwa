@@ -12,8 +12,26 @@ import {
 } from "@/lib/paiement";
 import { supabase, notifierFluxDG } from "@/lib/supabase";
 
-const DAY_MS = 86400000;
+const DAY_MS = 86_400_000;
 const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
+
+function useTauxCDF(): number {
+  const [tauxActif, setTauxActif] = useState<number>(() => getTauxCDFActif());
+
+  useEffect(() => {
+    const sync = () => setTauxActif(getTauxCDFActif());
+    window.addEventListener("wenze-tarifs-update", sync);
+    window.addEventListener("wenze-update", sync);
+    window.addEventListener("storage", sync);
+    return () => {
+      window.removeEventListener("wenze-tarifs-update", sync);
+      window.removeEventListener("wenze-update", sync);
+      window.removeEventListener("storage", sync);
+    };
+  }, []);
+
+  return tauxActif;
+}
 
 function formaterCdfActif(montantUSD: number, taux: number): string {
   const n = Number(montantUSD || 0);
@@ -21,8 +39,8 @@ function formaterCdfActif(montantUSD: number, taux: number): string {
   return `${Math.round(n * taux).toLocaleString("fr-FR")} CDF`;
 }
 
-function cleanWa(n: any): string {
-  return (n || "").toString().replace(/[^0-9]/g, "").replace(/^0+/, "");
+function cleanWa(n: unknown): string {
+  return (n ?? "").toString().replace(/[^0-9]/g, "").replace(/^0+/, "");
 }
 
 function getCurrentUser() {
@@ -66,9 +84,8 @@ function tracerPublicationDepuisTicket(ticket: any) {
     if (typeof window === "undefined") return;
     const u = getCurrentUser();
     const owner = getOwnerKey(u);
-    const msg = `Publication lancée via ticket ${
-      ticket?.palierId || ticket?.ticketId || ""
-    }`.trim();
+    const ref = ticket?.palierId || ticket?.ticketId || "";
+    const msg = `Publication lancée via ticket ${ref}`.trim();
 
     if (owner) {
       const notifKey = `wenze_notifications_perso_${owner}`;
@@ -76,11 +93,13 @@ function tracerPublicationDepuisTicket(ticket: any) {
       const parsed = raw ? JSON.parse(raw) : [];
       const prevAct = Array.isArray(parsed) ? parsed : [];
       const last = prevAct[0];
-      if (
-        !last ||
-        last.message !== msg ||
-        Date.now() - Number(last.ts || 0) >= 4000
-      ) {
+
+      const isDuplicateRecent =
+        last &&
+        last.message === msg &&
+        Date.now() - Number(last.ts || 0) < 4000;
+
+      if (!isDuplicateRecent) {
         const entry = {
           id: `notif_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
           ownerKey: owner,
@@ -96,6 +115,7 @@ function tracerPublicationDepuisTicket(ticket: any) {
           lien: "/publier",
           lu: false,
         };
+
         localStorage.setItem(
           notifKey,
           JSON.stringify([entry, ...prevAct].slice(0, 60))
@@ -127,28 +147,26 @@ function tracerPublicationDepuisTicket(ticket: any) {
 }
 
 /* ---------- Fenêtre de confirmation d'achat ---------- */
-export function SuccessModal({ success }: { success: any }) {
-  const [tauxActif, setTauxActif] = useState<number>(() => getTauxCDFActif());
-
-  useEffect(() => {
-    const sync = () => setTauxActif(getTauxCDFActif());
-    window.addEventListener("wenze-tarifs-update", sync);
-    window.addEventListener("wenze-update", sync);
-    window.addEventListener("storage", sync);
-    return () => {
-      window.removeEventListener("wenze-tarifs-update", sync);
-      window.removeEventListener("wenze-update", sync);
-      window.removeEventListener("storage", sync);
-    };
-  }, []);
+export function SuccessModal({
+  success,
+  onClose,
+}: {
+  success: any;
+  onClose?: () => void;
+}) {
+  const tauxActif = useTauxCDF();
 
   if (!success) return null;
 
   return (
-    <div className="fixed inset-0 bg-black/70 z-[100] flex items-center justify-center p-4">
+    <div
+      className="fixed inset-0 bg-black/70 z-[100] flex items-center justify-center p-4"
+      onClick={onClose}
+    >
       <div
         className="rounded-[24px] max-w-[340px] w-full p-6 text-center border-2 border-black"
         style={{ background: "var(--wenze-surface, #FFFFFF)" }}
+        onClick={(e) => e.stopPropagation()}
       >
         <div className="w-16 h-16 bg-green-500 rounded-full flex items-center justify-center mx-auto text-white text-3xl">
           ✓
@@ -203,6 +221,17 @@ export function SuccessModal({ success }: { success: any }) {
             </>
           ) : null}
         </div>
+
+        {onClose ? (
+          <button
+            type="button"
+            onClick={onClose}
+            className="mt-4 w-full py-2 rounded-full text-[11px] font-black text-white"
+            style={{ background: "var(--wenze-btn, #111111)" }}
+          >
+            OK
+          </button>
+        ) : null}
       </div>
     </div>
   );
@@ -218,19 +247,7 @@ export function MesAbonnements({
   paying: boolean;
   onRenew: (t: any) => void;
 }) {
-  const [tauxActif, setTauxActif] = useState<number>(() => getTauxCDFActif());
-
-  useEffect(() => {
-    const sync = () => setTauxActif(getTauxCDFActif());
-    window.addEventListener("wenze-tarifs-update", sync);
-    window.addEventListener("wenze-update", sync);
-    window.addEventListener("storage", sync);
-    return () => {
-      window.removeEventListener("wenze-tarifs-update", sync);
-      window.removeEventListener("wenze-update", sync);
-      window.removeEventListener("storage", sync);
-    };
-  }, []);
+  const tauxActif = useTauxCDF();
 
   return (
     <>
@@ -326,21 +343,9 @@ export function MesAbonnements({
 
 /* ---------- Comparatif des abonnements ---------- */
 export function Comparatif() {
-  const [tauxActif, setTauxActif] = useState<number>(() => getTauxCDFActif());
+  const tauxActif = useTauxCDF();
   const maxFreeImages = Number(FREEMIUM?.maxImages || 3);
   const freeDays = Number(FREEMIUM?.dureeJours || 30);
-
-  useEffect(() => {
-    const sync = () => setTauxActif(getTauxCDFActif());
-    window.addEventListener("wenze-tarifs-update", sync);
-    window.addEventListener("wenze-update", sync);
-    window.addEventListener("storage", sync);
-    return () => {
-      window.removeEventListener("wenze-tarifs-update", sync);
-      window.removeEventListener("wenze-update", sync);
-      window.removeEventListener("storage", sync);
-    };
-  }, []);
 
   return (
     <div
