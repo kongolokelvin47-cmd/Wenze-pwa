@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect } from "react";
 import { useRouter, usePathname } from "next/navigation";
-import { getTauxCDFActif, toCDFString, usd } from "@/lib/paiement";
+import { toCDFString, usd } from "@/lib/paiement";
 import { normalizeTypeCompte } from "@/lib/categories";
 
 export const APP_NAME = "WENZE WENZE";
@@ -69,9 +69,6 @@ function readCurrentUser(): any {
 
 // ================= HEADER =================
 export function HomeHeader({
-  ab,
-  payantCount,
-  boostedCount,
   search,
   onSearch,
   selectedCat,
@@ -81,24 +78,19 @@ export function HomeHeader({
   filtreOuvert,
 }: any) {
   const [design, setDesign] = useState<any>(() => readDesign());
-  const [tauxActif, setTauxActif] = useState<number>(() =>
-    Number(getTauxCDFActif() || 2850)
-  );
 
   useEffect(() => {
     const syncDesign = () => {
       setDesign(readDesign());
-      setTauxActif(Number(getTauxCDFActif() || 2850));
     };
     window.addEventListener("wenze-design-update", syncDesign);
-    window.addEventListener("wenze-tarifs-update", syncDesign);
+    window.addEventListener("storage", syncDesign);
     return () => {
       window.removeEventListener("wenze-design-update", syncDesign);
-      window.removeEventListener("wenze-tarifs-update", syncDesign);
+      window.removeEventListener("storage", syncDesign);
     };
   }, []);
 
-  const couleurAccent = design.couleur || "#6C3CE0";
   const couleurBtn = `var(--wenze-btn, ${design.couleurBouton || "#6C3CE0"})`;
   const couleurFond = `var(--wenze-bg, ${design.couleurFond || "#FFFBF0"})`;
 
@@ -153,30 +145,6 @@ export function HomeHeader({
         <span className="text-[10px] font-black bg-white border px-2.5 py-1 rounded-full">
           {totalCount} annonces
         </span>
-        <span className="text-[10px] font-black bg-white border px-2.5 py-1 rounded-full">
-          {usd(1)} = {toCDFString(1)} ({tauxActif.toLocaleString("fr-FR")} FC)
-        </span>
-        <span className="text-[10px] font-black bg-emerald-50 text-emerald-800 border border-emerald-200 px-2.5 py-1 rounded-full">
-          0 % commission
-        </span>
-        {payantCount > 0 && (
-          <span className="text-[10px] font-black bg-green-100 px-2.5 py-1 rounded-full">
-            ✅ {payantCount} vérifiés
-          </span>
-        )}
-        {boostedCount > 0 && (
-          <span className="text-[10px] font-black bg-yellow-100 px-2.5 py-1 rounded-full">
-            🔥 {boostedCount} boostés
-          </span>
-        )}
-        {ab?.palierId && (
-          <span
-            className="text-[10px] font-black px-2.5 py-1 rounded-full"
-            style={{ background: couleurAccent, color: "#fff" }}
-          >
-            {ab.palierId}
-          </span>
-        )}
         {selectedCat && selectedCat !== "all" && onSelectCat && (
           <button
             type="button"
@@ -206,23 +174,13 @@ export function AnnonceCard(props: any) {
   const monType = normalizeTypeCompte(
     moi?.typeCompte || moi?.type_compte || moi?.role
   );
-  const monRole = String(moi?.role || "client").toLowerCase();
-  const jeSuisDG =
-    Boolean(props.jeSuisDG) ||
-    moi?.roleAdmin === "dg" ||
-    monRole === "dg" ||
-    Boolean(moi?.dgSessionActive);
   const jeSuisGrossiste =
-    Boolean(props.jeSuisGrossiste) ||
-    monRole === "grossiste" ||
-    monType === "grossiste" ||
-    jeSuisDG;
-  const estAcheteurSimple = !jeSuisDG && !jeSuisGrossiste;
+    Boolean(props.jeSuisGrossiste) || monType === "grossiste";
 
   const estGros =
     item.typeAnnonce === "gros" ||
     String(item.typeOffre || "").toLowerCase() === "gros";
-  const afficherTarifGros = estGros && !estAcheteurSimple;
+  const afficherTarifGros = estGros && jeSuisGrossiste;
 
   const estFlash = Boolean(
     item.venteFlash ||
@@ -241,10 +199,6 @@ export function AnnonceCard(props: any) {
   const lieuAffiche = item.quartier
     ? `${item.commune || "Kinshasa"} • Q/ ${item.quartier}`
     : item.commune || item.province || "Kinshasa";
-  const distLabel =
-    typeof item._distanceKm === "number"
-      ? ` • ${item._distanceKm.toFixed(1)} km`
-      : "";
 
   const rayon = `var(--wenze-radius, ${props.rayonCarte || "16px"})`;
   const couleurBtn = `var(--wenze-btn, ${props.couleurBouton || "#6C3CE0"})`;
@@ -255,7 +209,7 @@ export function AnnonceCard(props: any) {
       style={{ borderRadius: rayon }}
       className="bg-white border overflow-hidden flex flex-col shadow-sm relative min-w-0"
     >
-      {jeSuisDG && handleToggleRecommande && (
+      {props.jeSuisDG && handleToggleRecommande && (
         <button
           type="button"
           onClick={(e) => {
@@ -322,11 +276,6 @@ export function AnnonceCard(props: any) {
             🏭 GROS
           </span>
         )}
-        {item.recommandeParDG && (
-          <span className="absolute bottom-2 right-2 bg-yellow-400 text-black text-[9px] font-black px-2 py-0.5 rounded-full">
-            ⭐
-          </span>
-        )}
       </button>
 
       <button
@@ -347,9 +296,7 @@ export function AnnonceCard(props: any) {
           {prixAffiche}
         </p>
         <p className="text-[10px] text-gray-500 mt-0.5 line-clamp-1">
-          {item.vendeurBadge || "🆓"} {item.vendeurPalier || "Standard"} •{" "}
           {lieuAffiche}
-          {distLabel}
           {afficherTarifGros && item.minimumCommande
             ? ` • Min: ${item.minimumCommande}`
             : ""}
@@ -393,13 +340,7 @@ export function ImageViewer(props: any) {
   const monType = normalizeTypeCompte(
     moi?.typeCompte || moi?.type_compte || moi?.role
   );
-  const monRole = String(moi?.role || "client").toLowerCase();
-  const peutVoirGros =
-    moi?.roleAdmin === "dg" ||
-    monRole === "dg" ||
-    Boolean(moi?.dgSessionActive) ||
-    monRole === "grossiste" ||
-    monType === "grossiste";
+  const peutVoirGros = monType === "grossiste";
 
   const photo = data.photo || data.src || src;
   const estGros = data.typeAnnonce === "gros";
@@ -427,7 +368,9 @@ export function ImageViewer(props: any) {
       </div>
 
       <div className="flex-1 flex items-center justify-center p-4 overflow-hidden max-w-4xl w-full mx-auto">
-        {data.isVideo && typeof photo === "string" && photo.startsWith("data:video") ? (
+        {data.isVideo &&
+        typeof photo === "string" &&
+        photo.startsWith("data:video") ? (
           <video
             src={photo}
             controls
