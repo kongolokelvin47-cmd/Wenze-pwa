@@ -193,7 +193,14 @@ function normaliserSessionUtilisateur(user: any): any {
 }
 
 function destinationApresConnexion(nextParam: string): string {
-  if (nextParam && nextParam !== "/" && nextParam !== "/profil") {
+  if (
+    nextParam &&
+    nextParam.startsWith("/") &&
+    !nextParam.startsWith("//") &&
+    nextParam !== "/connexion" &&
+    nextParam !== "/inscription" &&
+    nextParam !== "/profil"
+  ) {
     return nextParam;
   }
   return "/";
@@ -225,6 +232,7 @@ function ConnexionContent() {
     setTimeout(() => setToast(""), 4500);
   };
 
+  // Charge uniquement la config et les taux au montage sans rediriger automatiquement
   useEffect(() => {
     setTauxActif(Number(getTauxCDFActif() || TAUX_CDF || 2300));
     void (async () => {
@@ -233,50 +241,6 @@ function ConnexionContent() {
         if (supabase) {
           await chargerConfigTarifsDepuisSupabase(supabase);
           setTauxActif(Number(getTauxCDFActif() || TAUX_CDF || 2300));
-
-          const { data } = await supabase.auth.getSession();
-          const authUser = data?.session?.user;
-          if (authUser?.email) {
-            const emailNorm = authUser.email.trim().toLowerCase();
-            const found = trouverUtilisateur({
-              type: "email",
-              cle: emailNorm,
-              affichage: emailNorm,
-            });
-
-            if (found) {
-              const roleMembre = String(found.role || "").toUpperCase();
-              if (
-                roleMembre === "DG" ||
-                roleMembre === "SUPERVISEUR" ||
-                roleMembre === "AMBASSADEUR"
-              ) {
-                router.replace("/dg-prive");
-                return;
-              }
-              const userNorm = normaliserSessionUtilisateur(found);
-              localStorage.setItem("wenze_user", JSON.stringify(userNorm));
-              window.dispatchEvent(new Event("wenze-update"));
-              pousserNotificationPersoConnexion(
-                userNorm,
-                "Connexion Gmail réussie",
-                `Session ouverte via Gmail (${emailNorm}).`
-              );
-              router.replace(destinationApresConnexion(next));
-            } else {
-              const nomGoogle =
-                authUser.user_metadata?.full_name ||
-                authUser.user_metadata?.name ||
-                "";
-              router.replace(
-                `/inscription?email=${encodeURIComponent(
-                  emailNorm
-                )}&nom=${encodeURIComponent(nomGoogle)}&provider=gmail&next=${encodeURIComponent(
-                  destinationApresConnexion(next)
-                )}`
-              );
-            }
-          }
         }
       } catch {}
     })();
@@ -284,7 +248,7 @@ function ConnexionContent() {
     return () => {
       if (timerRef.current) clearInterval(timerRef.current);
     };
-  }, [next, router]);
+  }, []);
 
   const plafondActives = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
   const maxFreeImages = Math.min(3, Number(FREEMIUM?.maxImages || 3));
