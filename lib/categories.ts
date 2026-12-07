@@ -114,7 +114,13 @@ export type Categorie = CategorieBoutique & {
   titre: string;
   description: string;
   regime: string;
-  activites: { id: string; label: string; slug: string; regime: string; typeCompte: TypeCompteWenze }[];
+  activites: {
+    id: string;
+    label: string;
+    slug: string;
+    regime: string;
+    typeCompte: TypeCompteWenze;
+  }[];
 };
 
 export const CATEGORIES_WENZE: Categorie[] = CATEGORIES_BOUTIQUES.map(
@@ -178,10 +184,7 @@ export function getTypeCompteMeta(raw: any): TypeCompteMeta {
 export function normalizeCategorieBoutique(raw: any): CategorieBoutiqueId {
   if (!raw) return "vente-detail";
   const v = String(raw).toLowerCase().trim();
-  if (
-    v.includes("prestataire") ||
-    v.includes("service")
-  ) {
+  if (v.includes("prestataire") || v.includes("service")) {
     return "prestataire-service";
   }
   if (
@@ -206,6 +209,10 @@ export function getCategorieBoutiqueById(id: any): CategorieBoutique {
   );
 }
 
+// Alias de compatibilité pour les pages non encore migrées
+export const normalizeCategorie = normalizeCategorieBoutique;
+export const getCategorieById = getCategorieBoutiqueById;
+
 // Règles d'accès aux 3 marchés :
 // - marche-detail : vendeurs en détail <-> acheteurs (et visiteurs)
 // - marche-gros : vendeurs en gros et autres <-> vendeurs en détail, grossistes/autres (et DG)
@@ -219,12 +226,11 @@ export function peutAccederAuMarche(
   const typeCompte = normalizeTypeCompte(typeCompteRaw);
 
   if (marche === "marche-services") {
-    return true; // Tout le monde (acheteurs, détail, gros & autres, prestataires)
+    return true;
   }
   if (marche === "marche-gros") {
     return typeCompte === "detail" || typeCompte === "grossiste";
   }
-  // marche-detail : acheteurs et vendeurs en détail (et visiteurs)
   return typeCompte === "acheteur" || typeCompte === "detail";
 }
 
@@ -243,7 +249,6 @@ export function isBoutiquePublique(compteOrBoutique: any): boolean {
       compteOrBoutique.categorieBoutique ||
       compteOrBoutique.categorie
   );
-  // Les acheteurs n'ont pas de boutique publique
   return typeCompte !== "acheteur";
 }
 
