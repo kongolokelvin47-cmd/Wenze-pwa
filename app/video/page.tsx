@@ -12,25 +12,20 @@ import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { lireSession, cle9 } from "@/lib/connexion";
 import {
-  CATEGORIES_WENZE,
-  getCategorieById,
-  normalizeCategorie,
+  CATEGORIES_BOUTIQUES,
+  getCategorieBoutiqueById,
+  normalizeCategorieBoutique,
+  normalizeTypeCompte,
 } from "@/lib/categories";
 import {
-  TAUX_CDF,
-  FREEMIUM,
   MAX_ANNONCES_ACTIVES,
   toCDFString,
   usd,
-  isCompteCache,
-  checkFreemiumWenze,
 } from "@/lib/paiement";
 
 export const dynamic = "force-dynamic";
 
 const PLAFOND_ACTIVES = Math.min(50, Number(MAX_ANNONCES_ACTIVES || 50));
-const MAX_FREE_IMAGES = Math.min(3, Number(FREEMIUM?.maxImages || 3));
-const FREE_DAYS = Number(FREEMIUM?.dureeJours || 30);
 
 const safeParse = (k: string) => {
   try {
@@ -51,16 +46,6 @@ function isAnnonceVisibleVideo(a: any): boolean {
     a.statut === "expire"
   ) {
     return false;
-  }
-  if (a.isFreemium || a.plan === "GRATUIT" || a.palier === "GRATUIT") {
-    const baseTime = new Date(
-      a.createdAt || a.created_at || a.updatedAt || 0
-    ).getTime();
-    if (baseTime > 0) {
-      const ageJours = (Date.now() - baseTime) / (1000 * 60 * 60 * 24);
-      const maxJours = Number(a.dureeJours || FREE_DAYS || 30);
-      if (ageJours > maxJours) return false;
-    }
   }
   return true;
 }
@@ -86,57 +71,6 @@ function formatZoneVideo(v: any): string {
   return parts.length > 0 ? parts.join(" • ") : "RDC";
 }
 
-function tracerVideoJournal(
-  action: "VIDEO_CONTACT_WA" | "VIDEO_OUVERTE",
-  acteurWa: string,
-  roleActuel: string,
-  detail?: string
-) {
-  try {
-    if (typeof window === "undefined") return;
-    const arr = safeParse("wenze_journal");
-    arr.push({
-      id: "jrn_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7),
-      action,
-      acteurWhatsapp: acteurWa,
-      detail: detail || "",
-      createdAt: new Date().toISOString(),
-    });
-    localStorage.setItem("wenze_journal", JSON.stringify(arr.slice(-500)));
-
-    const prevAct = safeParse("wenze_journal_activite");
-    const msg =
-      action === "VIDEO_CONTACT_WA"
-        ? `Contact WhatsApp depuis vidéo : ${detail || ""}`.trim()
-        : `Vidéo ouverte en plein écran : ${detail || ""}`.trim();
-    const last = prevAct[0];
-    if (
-      !last ||
-      last.message !== msg ||
-      Date.now() - Number(last.ts || 0) >= 4000
-    ) {
-      const entry = {
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-        ts: Date.now(),
-        date: new Date().toLocaleString("fr-FR", {
-          day: "2-digit",
-          month: "2-digit",
-          hour: "2-digit",
-          minute: "2-digit",
-        }),
-        role: roleActuel || "client",
-        type: "video",
-        message: msg,
-      };
-      localStorage.setItem(
-        "wenze_journal_activite",
-        JSON.stringify([entry, ...prevAct].slice(0, 60))
-      );
-      window.dispatchEvent(new Event("wenze-update"));
-    }
-  } catch {}
-}
-
 function VideoContent() {
   const searchParams = useSearchParams();
   const focusId = searchParams.get("id");
@@ -150,7 +84,7 @@ function VideoContent() {
   const [moi, setMoi] = useState<any>(null);
   const [cfgPublique, setCfgPublique] = useState<Record<string, any>>({});
 
-  const videoRefs = useRef>(new Map());
+  const videoRefs = useRef(new Map());
   const pleinRef = useRef<HTMLVideoElement>(null);
 
   const chargerVideos = useCallback(() => {
@@ -192,20 +126,8 @@ function VideoContent() {
       const vids = list
         .filter((a: any) => isAnnonceVisibleVideo(a))
         .filter((a: any) => {
-          const wa = cle9(a?.ownerWhatsapp || a?.whatsapp || a?.userId || "");
-          const vendeur = usersMap.get(wa);
-          try {
-            if (
-              vendeur &&
-              typeof isCompteCache === "function" &&
-              isCompteCache(vendeur)
-            ) {
-              return false;
-            }
-          } catch {}
-
           const firstImg = Array.isArray(a?.images) ? a.images[0] : "";
-          const hasVideo = Boolean(
+          return Boolean(
             a?.isVideo ||
               a?.videoUrl ||
               (typeof a?.photo === "string" &&
@@ -213,35 +135,17 @@ function VideoContent() {
               (typeof firstImg === "string" &&
                 firstImg.startsWith("data:video"))
           );
-          if (!hasVideo) return false;
-
-          if (vendeur) {
-            try {
-              const ab = checkFreemiumWenze && checkFreemiumWenze(vendeur, 0);
-              if (ab && !ab.isPaye) return false;
-            } catch {}
-          }
-          return true;
         })
         .map((a: any) => {
           const wa = cle9(a?.ownerWhatsapp || a?.whatsapp || a?.userId || "");
           const vendeur = usersMap.get(wa);
-          const cat: any = getCategorieById(
-            normalizeCategorie(
-              a?.categorieId || a?.categorie || "commerces-services"
-            )
+          const catId = normalizeCategorieBoutique(
+            a?.categorieBoutique ||
+              a?.categorieId ||
+              a?.categorie ||
+              "vente-detail"
           );
-
-          let ab: any = null;
-          try {
-            ab = vendeur
-              ? checkFreemiumWenze && checkFreemiumWenze(vendeur, 0)
-              : null;
-          } catch {}
-
-          const palierId = ab?.palierId || "ACTIF";
-          const videoSec =
-            palierId === "PREMIUM" ? 60 : palierId === "PRO" ? 30 : 15;
+          const cat = getCategorieBoutiqueById(catId);
 
           const firstImg = Array.isArray(a?.images) ? a.images[0] : undefined;
           const src =
@@ -256,23 +160,20 @@ function VideoContent() {
             firstImg ||
             "";
 
-          const prixDetailUSD = Number(a?.prixUSD ?? a?.prix ?? 0);
-          const prixGrosUSD = Number(a?.prixGrosUSD ?? a?.prixGros ?? 0);
-
           return {
             ...a,
             _wa: wa,
+            _catId: catId,
             _cat: cat,
-            _prixDetailUSD: prixDetailUSD,
-            _prixGrosUSD: prixGrosUSD,
-            _isGros: a?.typeAnnonce === "gros",
+            _prixDetailUSD: Number(a?.prixUSD ?? a?.prix ?? 0),
+            _prixGrosUSD: Number(a?.prixGrosUSD ?? a?.prixGros ?? 0),
+            _isGros:
+              a?.typeAnnonce === "gros" || catId === "vente-gros",
             _vendeurNom:
               vendeur?.nomEtablissement ||
               vendeur?.nomBoutique ||
               a?.ownerName ||
               "Boutique",
-            _palier: palierId,
-            _videoSec: videoSec,
             _src: src,
           };
         })
@@ -301,23 +202,17 @@ function VideoContent() {
     if (typeof window === "undefined") return;
     const onSync = () => chargerVideos();
     window.addEventListener("storage", onSync);
-    window.addEventListener("wenze-update", onSync);
     window.addEventListener("wenze_annonces_updated", onSync);
-    window.addEventListener("wenze_abonnements_updated", onSync);
     return () => {
       window.removeEventListener("storage", onSync);
-      window.removeEventListener("wenze-update", onSync);
       window.removeEventListener("wenze_annonces_updated", onSync);
-      window.removeEventListener("wenze_abonnements_updated", onSync);
     };
   }, [chargerVideos]);
 
-  const monRole = String(moi?.role || "client").toLowerCase();
-  const jeSuisDG =
-    moi?.roleAdmin === "dg" ||
-    monRole === "dg" ||
-    Boolean(moi?.dgSessionActive);
-  const jePeuxVoirGros = monRole === "grossiste" || jeSuisDG;
+  const monTypeCompte = normalizeTypeCompte(
+    moi?.typeCompte || moi?.type_compte || moi?.role
+  );
+  const jePeuxVoirGros = monTypeCompte === "grossiste";
 
   const getPrixVideoUSD = useCallback(
     (v: any): number => {
@@ -332,10 +227,7 @@ function VideoContent() {
   const filtered = useMemo(() => {
     let f = videos;
     if (filter !== "all") {
-      f = f.filter(
-        (v: any) =>
-          normalizeCategorie(v.categorieId || v.categorie || "") === filter
-      );
+      f = f.filter((v: any) => v._catId === filter);
     }
     if (search.trim()) {
       const q = search.toLowerCase().trim();
@@ -384,12 +276,6 @@ function VideoContent() {
   useEffect(() => {
     if (!pleinEcran) return;
     document.body.style.overflow = "hidden";
-    tracerVideoJournal(
-      "VIDEO_OUVERTE",
-      cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
-      monRole,
-      String(pleinEcran.titre || pleinEcran.id || "")
-    );
     const t = setTimeout(() => {
       pleinRef.current?.play().catch(() => {});
     }, 100);
@@ -404,7 +290,7 @@ function VideoContent() {
       clearTimeout(t);
       window.removeEventListener("keydown", onKey);
     };
-  }, [pleinEcran, videoSuivante, videoPrecedente, moi, monRole]);
+  }, [pleinEcran, videoSuivante, videoPrecedente]);
 
   const handlePlay = (id: string) => {
     const vid = videoRefs.current.get(id);
@@ -442,9 +328,6 @@ function VideoContent() {
     setPleinEcran(v);
   };
 
-  const zoneSession =
-    [moi?.commune, moi?.province].filter(Boolean).join(" • ") || "RDC";
-
   return (
     <div className="max-w-[430px] mx-auto min-h-screen bg-black pb-24">
       <header className="sticky top-0 bg-black/90 backdrop-blur z-20 p-3 border-b border-white/10 flex items-center gap-2">
@@ -456,18 +339,14 @@ function VideoContent() {
         </Link>
         <div className="flex-1 min-w-0">
           <h1 className="font-black text-white text-[13px] truncate">
-            {cfgPublique?.titreVideo || "Wenze Wenze Vidéo 🎬"}
+            {cfgPublique?.titreVideo || "Wenze Wenze Vidéo"}
           </h1>
-          <p className="text-[8px] text-white/60 leading-[10px] mt-0.5 truncate">
-            {zoneSession} • 0 % commission • Taux {TAUX_CDF} CDF/$ • Max{" "}
-            {PLAFOND_ACTIVES} actives
-          </p>
         </div>
         <Link
-          href="/tarif"
+          href="/abonnement"
           className="text-[10px] bg-white text-black px-3 py-1.5 rounded-full font-bold shrink-0"
         >
-          Tarifs
+          Abonnements
         </Link>
       </header>
 
@@ -477,7 +356,7 @@ function VideoContent() {
             <input
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Rechercher vidéo, province, commune, boutique..."
+              placeholder="Rechercher vidéo, zone, boutique..."
               className="w-full bg-white/10 border border-white/20 rounded-full pl-9 pr-4 py-2.5 text-[12px] text-white placeholder-white/50 focus:ring-2 focus:ring-white outline-none"
             />
             <span className="absolute left-3 top-1/2 -translate-y-1/2 text-white/50">
@@ -504,7 +383,7 @@ function VideoContent() {
           >
             Tous • {filtered.length}
           </button>
-          {CATEGORIES_WENZE.map((c: any) => (
+          {CATEGORIES_BOUTIQUES.map((c) => (
             <button
               key={c.id}
               type="button"
@@ -520,25 +399,11 @@ function VideoContent() {
           ))}
         </div>
 
-        <div className="bg-white/10 border border-white/20 rounded-xl p-2.5 text-[9px] text-white/75 leading-[13px]">
-          <b className="text-white">0 % commission</b> • Freemium :{" "}
-          <b>
-            {MAX_FREE_IMAGES} images max / {FREE_DAYS} jours
-          </b>{" "}
-          puis <b>is_visible = false</b> • Max <b>{PLAFOND_ACTIVES}</b>{" "}
-          annonces actives • Taux {TAUX_CDF} CDF/$ • Min {usd(1)} (
-          {toCDFString(1)}).
-        </div>
-
         {filtered.length === 0 ? (
           <div className="text-center py-20">
             <p className="text-5xl">🎬</p>
             <p className="font-black text-white text-[14px] mt-3">
               Aucune vidéo disponible
-            </p>
-            <p className="text-[11px] text-white/50 mt-2 max-w-[280px] mx-auto">
-              0 % commission • Taux {TAUX_CDF} CDF/$ • Max {PLAFOND_ACTIVES}{" "}
-              actives.
             </p>
             <Link
               href="/publier"
@@ -625,7 +490,7 @@ function VideoContent() {
                         {v._cat?.icon} {v._cat?.titreCourt}
                       </span>
                       <span className="bg-white text-black text-[9px] px-2.5 py-1 rounded-full font-bold">
-                        {v._vendeurNom} • {v._videoSec}s
+                        {v._vendeurNom}
                       </span>
                     </div>
 
@@ -640,8 +505,7 @@ function VideoContent() {
                         {v.titre || v.title}
                       </p>
                       <p className="text-[11px] text-white/75 mt-1">
-                        {formatZoneVideo(v)} • {v._vendeurNom} • {v._palier} •{" "}
-                        {v._videoSec}s
+                        {formatZoneVideo(v)} • {v._vendeurNom}
                       </p>
                     </div>
                   </div>
@@ -661,7 +525,7 @@ function VideoContent() {
                         href={`https://wa.me/${v._wa}?text=${encodeURIComponent(
                           `Bonjour ${v._vendeurNom}, j'ai vu "${
                             v.titre || v.title
-                          }" sur Wenze Wenze (0 % commission) : ${
+                          }" sur Wenze Wenze : ${
                             prixUSD > 0
                               ? `${usd(prixUSD)} / ${toCDFString(prixUSD)}`
                               : "Sur demande"
@@ -669,14 +533,6 @@ function VideoContent() {
                         )}`}
                         target="_blank"
                         rel="noopener noreferrer"
-                        onClick={() =>
-                          tracerVideoJournal(
-                            "VIDEO_CONTACT_WA",
-                            cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
-                            monRole,
-                            String(v.titre || vidId)
-                          )
-                        }
                         className="bg-[#25D366] text-white px-5 py-3 rounded-full font-black text-[11px] flex items-center"
                       >
                         WhatsApp
@@ -763,18 +619,10 @@ function VideoContent() {
                   href={`https://wa.me/${pleinEcran._wa}?text=${encodeURIComponent(
                     `Bonjour ${pleinEcran._vendeurNom}, j'ai vu "${
                       pleinEcran.titre || pleinEcran.title
-                    }" sur Wenze Wenze (0 % commission)`
+                    }" sur Wenze Wenze`
                   )}`}
                   target="_blank"
                   rel="noopener noreferrer"
-                  onClick={() =>
-                    tracerVideoJournal(
-                      "VIDEO_CONTACT_WA",
-                      cle9(moi?.ownerWhatsapp || moi?.whatsapp || ""),
-                      monRole,
-                      String(pleinEcran.titre || pleinEcran.id || "")
-                    )
-                  }
                   className="w-11 h-11 bg-[#25D366] rounded-full flex items-center justify-center text-[18px]"
                 >
                   💬
@@ -795,8 +643,7 @@ function VideoContent() {
                 {pleinEcran.titre || pleinEcran.title}
               </p>
               <p className="text-[11px] text-white/80 mt-1">
-                {pleinEcran._vendeurNom} • {formatZoneVideo(pleinEcran)} •{" "}
-                {pleinEcran._palier} • {pleinEcran._videoSec}s
+                {pleinEcran._vendeurNom} • {formatZoneVideo(pleinEcran)}
               </p>
               {getPrixVideoUSD(pleinEcran) > 0 ? (
                 <p className="text-[12px] text-white font-black mt-1">
