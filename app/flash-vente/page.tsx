@@ -359,15 +359,8 @@ export default function FlashVentePage() {
   const monTypeCompte: TypeCompteWenze = normalizeTypeCompte(
     user?.typeCompte || user?.type_compte || user?.role || "acheteur"
   );
-  const monRole = String(user?.role || "").toLowerCase();
-  const jeSuisDG =
-    user?.roleAdmin === "dg" ||
-    monRole === "dg" ||
-    Boolean(user?.dgSessionActive);
   const peutPublierOffre =
-    monTypeCompte === "detail" ||
-    monTypeCompte === "grossiste" ||
-    jeSuisDG;
+    monTypeCompte === "detail" || monTypeCompte === "grossiste";
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -423,46 +416,6 @@ export default function FlashVentePage() {
     } catch {}
   };
 
-  const masquerParDG = (
-    e: React.MouseEvent,
-    id: string,
-    titre: string,
-    ownerWa?: string
-  ) => {
-    e.preventDefault();
-    e.stopPropagation();
-    if (!jeSuisDG) return;
-    try {
-      const rawList = localStorage.getItem("wenze_annonces_list") || "[]";
-      const parsed = JSON.parse(rawList);
-      if (!Array.isArray(parsed)) return;
-      const next = parsed.map((item: any) =>
-        String(item.id) === String(id)
-          ? { ...item, is_visible: false, masque: true, statut: "masque" }
-          : item
-      );
-      localStorage.setItem("wenze_annonces_list", JSON.stringify(next));
-
-      if (supabase?.from) {
-        void supabase
-          .from("annonces")
-          .update({ is_visible: false, statut: "masque" })
-          .eq("id", String(id))
-          .then(() => {});
-      }
-
-      pousserEvenementFlash(
-        user,
-        "moderation",
-        `Offre Vente Flash masquée par DG : "${titre}" (#${id})`,
-        { annonceId: id },
-        ownerWa
-      );
-      window.dispatchEvent(new Event("wenze-update"));
-      chargerVentesFlash();
-    } catch {}
-  };
-
   const bgCouleur = design.couleurFond || "#FFFBF0";
   const couleurBtn = design.couleurBouton || "#000000";
   const rayonCarte = design.rayonCarte || "16px";
@@ -482,10 +435,6 @@ export default function FlashVentePage() {
               {cfgPublique?.titreFlashVente ||
                 "⚡ Ventes Flash • Kinshasa & 26 provinces"}
             </h1>
-            <p className="text-[10px] text-white/75 truncate">
-              0 % commission • Taux {tauxActif} CDF/$ • Max {PLAFOND_ACTIVES}{" "}
-              annonces actives
-            </p>
           </div>
           <button
             type="button"
@@ -515,23 +464,13 @@ export default function FlashVentePage() {
             </Link>
           ) : null}
         </div>
-
-        <div className="mt-2.5 text-[10px] text-white/80 bg-white/10 px-3 py-2 rounded-xl leading-relaxed">
-          <b>0 % commission</b> • Freemium :{" "}
-          <b>
-            {MAX_FREE_IMAGES} images max / {FREE_DAYS} jours
-          </b>{" "}
-          puis <b>is_visible = false</b> • Tarif minimum : <b>{usd(1)}</b> (
-          {toCDFString(1)})
-        </div>
       </header>
 
       <div className="p-3 grid grid-cols-2 gap-3">
         {filtered.map((a: any) => {
           const tl = getTimeLeft(a._expireAt, now);
           const estGros = a?.typeAnnonce === "gros";
-          const peutVoirGros =
-            estGros && (monTypeCompte === "grossiste" || jeSuisDG);
+          const peutVoirGros = estGros && monTypeCompte === "grossiste";
 
           const prixUnitaire = peutVoirGros
             ? Number(
@@ -584,27 +523,7 @@ export default function FlashVentePage() {
                   ⚡ {tl.text}
                 </div>
 
-                <div className="absolute top-1.5 right-1.5 text-[9px] bg-black/75 text-white px-2 py-0.5 rounded-full font-bold">
-                  {a._isPaye ? a._palierId : "FREEMIUM"}
-                </div>
-
-                {jeSuisDG ? (
-                  <button
-                    type="button"
-                    onClick={(e) =>
-                      masquerParDG(
-                        e,
-                        String(a.id || a.annonceId),
-                        String(a.titre || a.title || "Offre"),
-                        waClean
-                      )
-                    }
-                    className="absolute bottom-1.5 right-1.5 bg-black text-white text-[9px] font-black px-2 py-0.5 rounded-full"
-                  >
-                    Masquer (DG)
-                  </button>
-                ) : prixAncienNum > prixUnitaire ||
-                  Number(a?.remise || 0) > 0 ? (
+                {prixAncienNum > prixUnitaire || Number(a?.remise || 0) > 0 ? (
                   <div className="absolute bottom-1.5 left-1.5 bg-amber-300 text-black text-[9px] font-black px-2 py-0.5 rounded-full">
                     {Number(a?.remise || 0) > 0 ? `-${a.remise}%` : "PROMO"}
                   </div>
@@ -653,11 +572,6 @@ export default function FlashVentePage() {
           <div className="text-5xl mb-3">⚡</div>
           <div className="font-black text-[15px]">
             Aucune vente flash active pour le moment
-          </div>
-          <div className="text-[11px] text-gray-600 mt-2 max-w-[340px] mx-auto leading-relaxed">
-            Les offres freemium expirées après {FREE_DAYS} jours (
-            <b>is_visible = false</b>) sont masquées. Tarif minimum :{" "}
-            <b>{usd(1)}</b> ({toCDFString(1)}) • 0 % commission.
           </div>
           {peutPublierOffre ? (
             <Link
