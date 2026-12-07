@@ -173,20 +173,27 @@ function trouverUtilisateur(
   );
 }
 
-function destinationApresConnexion(user: any, nextParam: string): string {
-  if (nextParam && nextParam !== "/profil") return nextParam;
+function normaliserSessionUtilisateur(user: any): any {
   const typeCompte = normalizeTypeCompte(
-    user?.typeCompte || user?.type_compte || user?.role
+    user?.typeCompte ||
+      user?.type_compte ||
+      user?.role ||
+      (user?.estGrossiste
+        ? "grossiste"
+        : user?.estPrestataire
+        ? "prestataire"
+        : user?.estVendeur
+        ? "detail"
+        : "acheteur")
   );
-  const aBoutique = Boolean(
-    user?.aBoutique ||
-      user?.boutique_id ||
-      user?.nomBoutique ||
-      user?.nomEtablissement
-  );
-  if (typeCompte === "acheteur" && !aBoutique) {
-    return "/acheteur";
-  }
+  return {
+    ...user,
+    typeCompte,
+  };
+}
+
+function destinationApresConnexion(nextParam: string): string {
+  if (nextParam && nextParam !== "/profil") return nextParam;
   return "/profil";
 }
 
@@ -216,7 +223,6 @@ function ConnexionContent() {
     setTimeout(() => setToast(""), 4500);
   };
 
-  // Synchronisation taux & gestion retour Google OAuth (Gmail)
   useEffect(() => {
     setTauxActif(Number(getTauxCDFActif() || TAUX_CDF || 2300));
     void (async () => {
@@ -246,14 +252,15 @@ function ConnexionContent() {
                 router.replace("/dg-prive");
                 return;
               }
-              localStorage.setItem("wenze_user", JSON.stringify(found));
+              const userNorm = normaliserSessionUtilisateur(found);
+              localStorage.setItem("wenze_user", JSON.stringify(userNorm));
               window.dispatchEvent(new Event("wenze-update"));
               pousserNotificationPersoConnexion(
-                found,
+                userNorm,
                 "Connexion Gmail réussie",
                 `Session ouverte via Gmail (${emailNorm}).`
               );
-              router.replace(destinationApresConnexion(found, next));
+              router.replace(destinationApresConnexion(next));
             } else {
               const nomGoogle =
                 authUser.user_metadata?.full_name ||
@@ -380,22 +387,20 @@ function ConnexionContent() {
       devEntry.deviceId === deviceId &&
       Number(devEntry.expiresAt || 0) > Date.now()
     ) {
-      localStorage.setItem("wenze_user", JSON.stringify(found));
+      const userNorm = normaliserSessionUtilisateur(found);
+      localStorage.setItem("wenze_user", JSON.stringify(userNorm));
       if (typeof window !== "undefined") {
         window.dispatchEvent(new Event("wenze-update"));
       }
       pousserNotificationPersoConnexion(
-        found,
+        userNorm,
         "Connexion rapide",
         `Connexion reconnue sur cet appareil (${idNorm.affichage}).`
       );
       showToast(
-        `Bienvenue ${found.nomEtablissement || found.nom || ""}`.trim()
+        `Bienvenue ${userNorm.nomEtablissement || userNorm.nom || ""}`.trim()
       );
-      setTimeout(
-        () => router.push(destinationApresConnexion(found, next)),
-        600
-      );
+      setTimeout(() => router.push(destinationApresConnexion(next)), 600);
       return;
     }
 
@@ -415,7 +420,6 @@ function ConnexionContent() {
         })
       );
 
-      // Envoi réel par Gmail via /api/send si identifiant email
       if (idNorm.type === "email") {
         try {
           await fetch("/api/send", {
@@ -540,25 +544,23 @@ function ConnexionContent() {
     };
     localStorage.setItem("wenze_trusted_devices", JSON.stringify(trusted));
 
-    localStorage.setItem("wenze_user", JSON.stringify(found));
+    const userNorm = normaliserSessionUtilisateur(found);
+    localStorage.setItem("wenze_user", JSON.stringify(userNorm));
     localStorage.removeItem("wenze_otp_temp");
     if (typeof window !== "undefined") {
       window.dispatchEvent(new Event("wenze-update"));
     }
 
     pousserNotificationPersoConnexion(
-      found,
+      userNorm,
       "Connexion réussie",
       `Session ouverte (${stored.cle}).`
     );
 
     showToast(
-      `Bienvenue ${found.nomEtablissement || found.nom || ""}`.trim()
+      `Bienvenue ${userNorm.nomEtablissement || userNorm.nom || ""}`.trim()
     );
-    setTimeout(
-      () => router.push(destinationApresConnexion(found, next)),
-      600
-    );
+    setTimeout(() => router.push(destinationApresConnexion(next)), 600);
   };
 
   return (
