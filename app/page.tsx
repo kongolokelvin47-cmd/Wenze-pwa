@@ -4,8 +4,8 @@ import React, { useState, useEffect, useMemo, useCallback, useRef } from "react"
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
-  CATEGORIES_WENZE,
-  normalizeCategorie,
+  CATEGORIES_BOUTIQUES,
+  normalizeCategorieBoutique,
   normalizeTypeCompte,
 } from "@/lib/categories";
 import {
@@ -198,7 +198,9 @@ function estOffreGros(a: any): boolean {
 }
 
 function estOffreService(a: any): boolean {
-  const cat = String(a?.categorieId || a?.categorie || "").toLowerCase();
+  const cat = String(
+    a?.categorieBoutique || a?.categorieId || a?.categorie || ""
+  ).toLowerCase();
   const typeC = String(a?.typeCompte || a?.role || "").toLowerCase();
   return (
     cat.includes("service") ||
@@ -221,7 +223,9 @@ function readDesign(): any {
       titre: cfg?.titre || pub?.titre || mapped.title,
       slogan: cfg?.slogan || pub?.slogan || mapped.slogan,
       whatsapp: cfg?.whatsapp || pub?.whatsapp || mapped.whats,
-      logo: isSafeImageSrc(cfg?.logo || pub?.logo || themeDesign?.logo || mapped.logo)
+      logo: isSafeImageSrc(
+        cfg?.logo || pub?.logo || themeDesign?.logo || mapped.logo
+      )
         ? cfg?.logo || pub?.logo || themeDesign?.logo || mapped.logo
         : "",
       couleur:
@@ -282,10 +286,13 @@ export default function WenzeBusiness() {
   const [utilisateursBruts, setUtilisateursBruts] = useState<any[]>([]);
   const [favoris, setFavoris] = useState<string[]>([]);
   const [selectedCat, setSelectedCat] = useState<string>("all");
+  const [selectedZone, setSelectedZone] = useState<string>("all");
   const [filtrePole, setFiltrePole] = useState<
     "TOUS" | "detail" | "grossiste" | "prestataire"
   >("TOUS");
   const [modalCategoriesOuvert, setModalCategoriesOuvert] = useState(false);
+  const [notifsPerso, setNotifsPerso] = useState<any[]>([]);
+  const [modalNotifsOuvert, setModalNotifsOuvert] = useState(false);
 
   const [secondesFlash, setSecondesFlash] = useState<number>(
     4 * 3600 + 27 * 60 + 3
@@ -339,6 +346,21 @@ export default function WenzeBusiness() {
   const maCommune = moi?.commune || "Kinshasa";
   const ownerKey = useMemo(() => getOwnerKey(moi), [moi]);
 
+  const unreadNotifsCount = useMemo(
+    () => notifsPerso.filter((n: any) => !n?.lu).length,
+    [notifsPerso]
+  );
+
+  const marquerNotifsLus = useCallback(() => {
+    if (typeof window === "undefined") return;
+    const updated = notifsPerso.map((n: any) => ({ ...n, lu: true }));
+    setNotifsPerso(updated);
+    const key = ownerKey
+      ? `wenze_notifications_perso_${ownerKey}`
+      : "wenze_notifications_perso";
+    safeWriteStorage(key, JSON.stringify(updated));
+  }, [notifsPerso, ownerKey]);
+
   const afficherToast = useCallback((messageActivite: string) => {
     if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
     setActiviteToast(messageActivite);
@@ -376,6 +398,12 @@ export default function WenzeBusiness() {
       }
       const cur = readUser();
       setMoi(cur);
+
+      const curKey = getOwnerKey(cur);
+      const rawPerso = curKey
+        ? readList(`wenze_notifications_perso_${curKey}`)
+        : readList("wenze_notifications_perso");
+      setNotifsPerso(rawPerso);
 
       if (cur && !estAcheteurSansBoutique(cur)) {
         const wa = cleanWa(cur.ownerWhatsapp || cur.whatsapp || cur.telephone);
@@ -431,6 +459,9 @@ export default function WenzeBusiness() {
           const prix = Number(a.prixUSD || a.prix || 0);
           const remiseNum = Number(a.remise || 0);
           const photoSafe = isSafeImageSrc(a.photo) ? a.photo : "";
+          const catBoutique = normalizeCategorieBoutique(
+            a.categorieBoutique || a.categorieId || a.categorie || "vente-detail"
+          );
           return {
             ...a,
             photo: photoSafe,
@@ -448,9 +479,8 @@ export default function WenzeBusiness() {
                 remiseNum > 0
             ),
             remise: remiseNum,
-            categorieId: normalizeCategorie(
-              a.categorieId || a.categorie || "commerces-services"
-            ),
+            categorieBoutique: catBoutique,
+            categorieId: catBoutique,
             prix,
             prixCDF: toCDFString(prix),
             isVideo:
@@ -550,7 +580,7 @@ export default function WenzeBusiness() {
               row.prix ?? existing.prixUSD ?? existing.prix ?? 0
             ),
             categorieId:
-              row.categorie || existing.categorieId || "commerces-services",
+              row.categorie || existing.categorieId || "vente-detail",
             province: row.province || existing.province || "Kinshasa",
             commune: row.commune || existing.commune || "",
             whatsapp: row.whatsapp || existing.whatsapp || "",
@@ -610,18 +640,28 @@ export default function WenzeBusiness() {
       list = list.filter((a) => !estOffreGros(a));
     }
 
+    if (selectedZone !== "all") {
+      const z = selectedZone.toLowerCase();
+      list = list.filter(
+        (a) =>
+          String(a.province || "").toLowerCase().includes(z) ||
+          String(a.commune || "").toLowerCase().includes(z) ||
+          String(a.quartier || "").toLowerCase().includes(z)
+      );
+    }
+
     if (filtrePole === "detail") {
       list = list.filter((a) => !estOffreGros(a) && !estOffreService(a));
     } else if (filtrePole === "grossiste" && !estAcheteurSimple) {
       list = list.filter(
-        (a) => estOffreGros(a) || a.categorieId === "gros-autres"
+        (a) => estOffreGros(a) || a.categorieBoutique === "vente-gros"
       );
     } else if (filtrePole === "prestataire") {
       list = list.filter((a) => estOffreService(a));
     }
 
     if (selectedCat !== "all") {
-      list = list.filter((a) => a.categorieId === selectedCat);
+      list = list.filter((a) => a.categorieBoutique === selectedCat);
     }
 
     if (debounced) {
@@ -645,7 +685,14 @@ export default function WenzeBusiness() {
         return time(b) - time(a);
       })
       .slice(0, MAX_ANNONCES_ACTIVES);
-  }, [annonces, estAcheteurSimple, filtrePole, debounced, selectedCat]);
+  }, [
+    annonces,
+    estAcheteurSimple,
+    selectedZone,
+    filtrePole,
+    debounced,
+    selectedCat,
+  ]);
 
   const grilleAnnonces = useMemo(
     () => filtered.slice(0, MAX_GRILLE_MOBILE),
@@ -722,27 +769,28 @@ export default function WenzeBusiness() {
   }, [filtered, maCommune]);
 
   const optionsModalCategories = useMemo(() => {
-    const cats = Array.isArray(CATEGORIES_WENZE) ? CATEGORIES_WENZE : [];
+    const cats = Array.isArray(CATEGORIES_BOUTIQUES)
+      ? CATEGORIES_BOUTIQUES
+      : [];
     return [
       {
         id: "all",
         emoji: "🌐",
         titre: "Tout le service",
-        description: "Vente en détail et prestataires de service disponibles",
+        description: "Vente en détail, gros et prestataires disponibles",
         count: filtered.length,
       },
       ...cats
-        .filter((c: any) => {
-          if (!c || c.id === "client") return false;
-          if (estAcheteurSimple && c.id === "gros-autres") return false;
+        .filter((c) => {
+          if (estAcheteurSimple && c.id === "vente-gros") return false;
           return true;
         })
-        .map((c: any) => ({
+        .map((c) => ({
           id: String(c.id),
           emoji: c.icon || "🛍️",
-          titre: c.titre || c.titreCourt || c.id,
-          description: c.description || c.titreCourt || "",
-          count: filtered.filter((a) => a.categorieId === c.id).length,
+          titre: c.label || c.titreCourt || c.id,
+          description: c.titreCourt || "",
+          count: filtered.filter((a) => a.categorieBoutique === c.id).length,
         })),
     ];
   }, [filtered, estAcheteurSimple]);
@@ -750,7 +798,7 @@ export default function WenzeBusiness() {
   const choisirCategorieModal = (catId: string) => {
     setSelectedCat(catId);
     setModalCategoriesOuvert(false);
-    afficherToast(`Filtre catégorie : ${catId}`);
+    afficherToast(`Filtre : ${catId}`);
     if (typeof window !== "undefined") {
       window.scrollTo({ top: 0, behavior: "auto" });
     }
@@ -765,6 +813,24 @@ export default function WenzeBusiness() {
       : [keyStr, ...favoris];
     setFavoris(suivant);
     safeWriteStorage("wenze_favoris_ids", JSON.stringify(suivant));
+
+    const prevFavs = readList("wenze_favoris");
+    if (existe) {
+      safeWriteStorage(
+        "wenze_favoris",
+        JSON.stringify(
+          prevFavs.filter((item: any) => String(item?.id) !== keyStr)
+        )
+      );
+    } else {
+      const cible = annonces.find((a: any) => String(a.id) === keyStr);
+      if (cible) {
+        safeWriteStorage(
+          "wenze_favoris",
+          JSON.stringify([cible, ...prevFavs].slice(0, 100))
+        );
+      }
+    }
     afficherToast(existe ? "Retiré des favoris" : "Ajouté aux favoris");
   };
 
@@ -828,7 +894,7 @@ export default function WenzeBusiness() {
         prix: a.prix,
         prixUSD: a.prix,
         prixCDF: a.prixCDF,
-        categorieId: a.categorieId,
+        categorieId: a.categorieBoutique || a.categorieId,
         province: a.province || "Kinshasa",
         commune: a.commune || "",
         quartier: a.quartier || "",
@@ -914,7 +980,9 @@ export default function WenzeBusiness() {
   };
   const openVideo = (a: any) => {
     keepCurrent(a);
-    router.push(a?.id ? `/video?id=${encodeURIComponent(String(a.id))}` : "/video");
+    router.push(
+      a?.id ? `/video?id=${encodeURIComponent(String(a.id))}` : "/video"
+    );
   };
 
   const bgCouleur = "var(--wenze-bg, " + (design.couleurFond || "#FFFBF0") + ")";
@@ -958,7 +1026,7 @@ export default function WenzeBusiness() {
   return (
     <div className="min-h-dvh pb-24" style={{ background: bgCouleur }}>
       <div className="w-full max-w-[460px] sm:max-w-xl md:max-w-4xl mx-auto px-3.5 sm:px-5 pt-3 space-y-4">
-        {/* 1. HEADER : LOGO WENZE WENZE + COMPTE */}
+        {/* 1. HEADER : LOGO + CLOCHE NOTIFS PERSO + CONNEXION */}
         <header className="flex items-center justify-between gap-2">
           <Link href="/" className="flex items-center gap-2 min-w-0">
             {design.logo && isSafeImageSrc(design.logo) ? (
@@ -991,21 +1059,28 @@ export default function WenzeBusiness() {
                 👑 DG
               </Link>
             )}
+
             <button
               type="button"
-              onClick={() =>
-                router.push(
-                  moi
-                    ? estAcheteurSimple
-                      ? "/acheteur"
-                      : "/profil"
-                    : "/connexion"
-                )
-              }
+              onClick={() => setModalNotifsOuvert(true)}
+              aria-label="Notifications personnelles"
+              className="relative w-9 h-9 rounded-full bg-white border border-gray-200 flex items-center justify-center text-[15px]"
+            >
+              🔔
+              {unreadNotifsCount > 0 ? (
+                <span className="absolute -top-1 -right-1 min-w-[16px] h-4 px-1 rounded-full bg-red-600 text-white text-[9px] font-black flex items-center justify-center">
+                  {unreadNotifsCount > 99 ? "99+" : unreadNotifsCount}
+                </span>
+              ) : null}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => router.push("/connexion")}
               style={{ background: btnCouleur }}
               className="text-white px-3.5 py-1.5 rounded-full font-black text-[11px]"
             >
-              {moi ? "Compte" : "Connexion"}
+              Connexion
             </button>
           </div>
         </header>
@@ -1016,25 +1091,64 @@ export default function WenzeBusiness() {
           </div>
         ) : null}
 
-        {/* 2. BARRE DE RECHERCHE */}
-        <div className="flex items-center gap-2 bg-white border border-gray-200 rounded-2xl px-3.5 py-2 shadow-2xs">
-          <span className="text-sm text-gray-400">🔍</span>
-          <input
-            type="search"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder="Que recherchez-vous ?"
-            className="flex-1 min-w-0 text-xs font-medium text-gray-900 placeholder:text-gray-400 bg-transparent outline-none"
-          />
-          {search && (
-            <button
-              type="button"
-              onClick={() => setSearch("")}
-              className="text-xs font-black text-gray-500 px-1"
+        {/* 2. RECHERCHE + LOCALISATION + FILTRE */}
+        <div className="space-y-2">
+          <div className="flex items-center gap-2 bg-white border border-gray-200 rounded-2xl px-3.5 py-2 shadow-2xs">
+            <span className="text-sm text-gray-400">🔍</span>
+            <input
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Que recherchez-vous ?"
+              className="flex-1 min-w-0 text-xs font-medium text-gray-900 placeholder:text-gray-400 bg-transparent outline-none"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch("")}
+                className="text-xs font-black text-gray-500 px-1"
+              >
+                ✕
+              </button>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <select
+              value={selectedZone}
+              onChange={(e) => setSelectedZone(e.target.value)}
+              aria-label="Localisation"
+              className="border border-gray-200 rounded-xl px-2.5 py-1.5 text-[11px] font-bold bg-white text-gray-900"
             >
-              ✕
-            </button>
-          )}
+              <option value="all">📍 Toutes zones</option>
+              {COMMUNES_KINSHASA.map((c) => (
+                <option key={c} value={c}>
+                  📍 {c}
+                </option>
+              ))}
+              {PROVINCES_RDC.filter((p) => p !== "Kinshasa").map((p) => (
+                <option key={p} value={p}>
+                  📍 {p}
+                </option>
+              ))}
+            </select>
+
+            <select
+              value={selectedCat}
+              onChange={(e) => setSelectedCat(e.target.value)}
+              aria-label="Filtre catégorie"
+              className="flex-1 border border-gray-200 rounded-xl px-2.5 py-1.5 text-[11px] font-bold bg-white text-gray-900"
+            >
+              <option value="all">Tout filtrer</option>
+              {CATEGORIES_BOUTIQUES.filter(
+                (c) => !(estAcheteurSimple && c.id === "vente-gros")
+              ).map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.icon} {c.label}
+                </option>
+              ))}
+            </select>
+          </div>
         </div>
 
         {/* 3. BANNIÈRE HÉRO */}
@@ -1050,8 +1164,7 @@ export default function WenzeBusiness() {
             {design.titre || APP_NAME}
           </h1>
           <p className="text-[12px] text-white/90 leading-snug">
-            {design.slogan ||
-              "Là où les opportunités deviennent une réalité."}
+            {design.slogan || "Là où les opportunités deviennent une réalité."}
           </p>
           <Link
             href="/boutiques"
@@ -1109,7 +1222,7 @@ export default function WenzeBusiness() {
                 🛍️ Recommandé pour vous
               </h2>
               <Link
-                href="/categories"
+                href="/recommandations"
                 className="text-[11px] font-bold text-[#6C3CE0]"
               >
                 Voir tout &gt;
@@ -1138,7 +1251,9 @@ export default function WenzeBusiness() {
                       className="w-full text-left"
                     >
                       <div className="h-24 rounded-xl bg-gray-100 overflow-hidden mb-2 flex items-center justify-center">
-                        {rec.photo && !rec.isVideo && isSafeImageSrc(rec.photo) ? (
+                        {rec.photo &&
+                        !rec.isVideo &&
+                        isSafeImageSrc(rec.photo) ? (
                           <img
                             src={rec.photo}
                             alt={rec.titre || "Article"}
@@ -1421,6 +1536,73 @@ export default function WenzeBusiness() {
           )}
         </section>
       </div>
+
+      {/* MODALE NOTIFICATIONS PERSONNELLES */}
+      {modalNotifsOuvert && (
+        <div
+          className="fixed inset-0 z-50 flex items-end justify-center bg-black/50 p-3"
+          onClick={() => setModalNotifsOuvert(false)}
+        >
+          <div
+            className="w-full max-w-[460px] rounded-2xl bg-white p-4 space-y-2.5"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center justify-between border-b pb-2">
+              <p className="font-black text-[14px] text-gray-900">
+                🔔 Notifications personnelles ({notifsPerso.length})
+              </p>
+              <div className="flex items-center gap-2">
+                {notifsPerso.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={marquerNotifsLus}
+                    className="text-[10px] font-bold underline"
+                  >
+                    Tout lu
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setModalNotifsOuvert(false)}
+                  className="w-8 h-8 rounded-full bg-gray-100 font-black text-[13px] flex items-center justify-center"
+                >
+                  ✕
+                </button>
+              </div>
+            </div>
+
+            <div className="grid gap-2 max-h-[60vh] overflow-y-auto">
+              {notifsPerso.length === 0 ? (
+                <p className="text-[11px] text-gray-500 text-center py-6">
+                  Aucune notification liée à votre compte (abonnements,
+                  plateforme, tombola).
+                </p>
+              ) : (
+                notifsPerso.map((n: any, i: number) => (
+                  <div
+                    key={n.id || i}
+                    className={`rounded-xl border p-3 text-[11px] ${
+                      n.lu
+                        ? "bg-gray-50 border-gray-200"
+                        : "bg-[#FFFBF0] border-black"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-black text-gray-900">
+                        {n.titre || "Activité compte"}
+                      </span>
+                      <span className="text-[9px] text-gray-500">
+                        {n.date || ""}
+                      </span>
+                    </div>
+                    <p className="text-gray-700 mt-1">{n.message}</p>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* MODALE CATÉGORIES */}
       {modalCategoriesOuvert && (
