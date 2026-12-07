@@ -112,7 +112,7 @@ function pousserNotificationPersoConnexion(
       }),
       titre,
       message,
-      lien: "/profil",
+      lien: "/",
       lu: false,
     };
 
@@ -128,7 +128,7 @@ function pousserNotificationPersoConnexion(
           owner_key: owner,
           titre,
           message,
-          lien: "/profil",
+          lien: "/",
           lu: false,
         })
         .then(() => {});
@@ -193,14 +193,16 @@ function normaliserSessionUtilisateur(user: any): any {
 }
 
 function destinationApresConnexion(nextParam: string): string {
-  if (nextParam && nextParam !== "/profil") return nextParam;
-  return "/profil";
+  if (nextParam && nextParam !== "/" && nextParam !== "/profil") {
+    return nextParam;
+  }
+  return "/";
 }
 
 function ConnexionContent() {
   const router = useRouter();
   const sp = useSearchParams();
-  const next = sp.get("next") || "/profil";
+  const next = sp.get("next") || "/";
 
   const [identifiantInput, setIdentifiantInput] = useState("");
   const [otp, setOtp] = useState("");
@@ -269,7 +271,9 @@ function ConnexionContent() {
               router.replace(
                 `/inscription?email=${encodeURIComponent(
                   emailNorm
-                )}&nom=${encodeURIComponent(nomGoogle)}&provider=gmail`
+                )}&nom=${encodeURIComponent(nomGoogle)}&provider=gmail&next=${encodeURIComponent(
+                  destinationApresConnexion(next)
+                )}`
               );
             }
           }
@@ -312,9 +316,10 @@ function ConnexionContent() {
     }
     setChargementGoogle(true);
     try {
+      const dest = destinationApresConnexion(next);
       const redirectTo =
         typeof window !== "undefined"
-          ? `${window.location.origin}/connexion?next=${encodeURIComponent(next)}`
+          ? `${window.location.origin}/connexion?next=${encodeURIComponent(dest)}`
           : undefined;
       const { error } = await supabase.auth.signInWithOAuth({
         provider: "google",
@@ -518,7 +523,11 @@ function ConnexionContent() {
           idNorm.type === "tel"
             ? `?tel=${encodeURIComponent(idNorm.cle)}`
             : `?email=${encodeURIComponent(idNorm.cle)}`;
-        router.push(`/inscription${param}`);
+        router.push(
+          `/inscription${param}&next=${encodeURIComponent(
+            destinationApresConnexion(next)
+          )}`
+        );
       }, 800);
       return;
     }
