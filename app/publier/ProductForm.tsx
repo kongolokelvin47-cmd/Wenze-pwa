@@ -57,6 +57,8 @@ export default function ProductForm({
   estGros?: boolean;
 }) {
   const [design, setDesign] = useState<any>(() => readDesignPerso());
+  const [generatingGroq, setGeneratingGroq] = useState(false);
+  const [groqError, setGroqError] = useState("");
 
   useEffect(() => {
     const syncAll = () => setDesign(readDesignPerso());
@@ -86,6 +88,47 @@ export default function ProductForm({
   const couleurBtn = design.couleurBouton || "#111111";
   const rayonCarte = design.rayonCarte || "16px";
 
+  const handleGenerateWithGroq = async () => {
+    if (generatingGroq) return;
+    setGeneratingGroq(true);
+    setGroqError("");
+
+    try {
+      const zoneLabel =
+        [form?.commune, form?.quartier, form?.province]
+          .filter(Boolean)
+          .join(", ") || "Kinshasa";
+
+      const res = await fetch("/api/groq-texte", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          titre: form?.titre || form?.title || "",
+          categorie: catCourante,
+          zone: zoneLabel,
+          prix: form?.prix || prixNum || "",
+          typeCompte,
+        }),
+      });
+
+      const data = await res.json();
+      if (!res.ok) {
+        setGroqError(data?.error || "Génération impossible");
+        return;
+      }
+
+      setForm((prev: any) => ({
+        ...prev,
+        ...(data?.titre ? { titre: data.titre } : {}),
+        ...(data?.description ? { description: data.description } : {}),
+      }));
+    } catch {
+      setGroqError("Erreur lors de la génération du texte");
+    } finally {
+      setGeneratingGroq(false);
+    }
+  };
+
   return (
     <div
       className="border p-4 space-y-3 shadow-sm"
@@ -94,9 +137,25 @@ export default function ProductForm({
         borderRadius: rayonCarte,
       }}
     >
-      <p className="font-black text-[13px]">
-        {modeGros ? "🏭 Détails du produit gros" : "Détails du produit"}
-      </p>
+      <div className="flex items-center justify-between gap-2">
+        <p className="font-black text-[13px]">
+          {modeGros ? "🏭 Détails du produit gros" : "Détails du produit"}
+        </p>
+
+        <button
+          type="button"
+          onClick={() => void handleGenerateWithGroq()}
+          disabled={generatingGroq}
+          className="px-3 py-1.5 rounded-full text-white text-[10px] font-black disabled:opacity-50 shrink-0"
+          style={{ background: couleurBtn }}
+        >
+          {generatingGroq ? "Génération..." : "✨ Générer texte (Groq)"}
+        </button>
+      </div>
+
+      {groqError ? (
+        <p className="text-[10px] font-bold text-red-600">{groqError}</p>
+      ) : null}
 
       <input
         value={form.titre}
@@ -128,7 +187,9 @@ export default function ProductForm({
             className={INPUT + " mt-1 font-black"}
           />
           <p className="text-[10px] text-gray-500 mt-1">
-            {prixNum > 0 ? `${prixNum}$ = ${toCDFString(prixNum)}` : toCDFString(0)}
+            {prixNum > 0
+              ? `${prixNum}$ = ${toCDFString(prixNum)}`
+              : toCDFString(0)}
           </p>
         </div>
 
