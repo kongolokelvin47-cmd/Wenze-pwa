@@ -116,11 +116,22 @@ const ACTIVITES_PAR_TYPE: Record<
   ],
 };
 
+function getDestinationAccueil(rawNext: string | null): string {
+  if (!rawNext || !rawNext.startsWith("/") || rawNext.startsWith("//")) {
+    return "/";
+  }
+  if (rawNext === "/connexion" || rawNext === "/inscription") {
+    return "/";
+  }
+  return rawNext;
+}
+
 function InscriptionContent() {
   const router = useRouter();
   const sp = useSearchParams();
 
   const initialTypeParam = sp.get("type") || sp.get("role") || "acheteur";
+  const destinationFinale = getDestinationAccueil(sp.get("next"));
 
   const [etape, setEtape] = useState<"coordonnees" | "authentification">(
     "coordonnees"
@@ -375,6 +386,7 @@ function InscriptionContent() {
           ),
         ].slice(0, 500);
         localStorage.setItem("wenze_all_users", JSON.stringify(nextUsers));
+        window.dispatchEvent(new Event("wenze-update"));
       }
 
       if (typeCompte !== "acheteur") {
@@ -402,7 +414,7 @@ function InscriptionContent() {
 
       setBienvenueVisible(true);
       setTimeout(() => {
-        router.push("/");
+        router.push(destinationFinale);
       }, 900);
     } catch (err: any) {
       setErreur(err?.message || "Erreur lors de la création du compte.");
@@ -419,7 +431,7 @@ function InscriptionContent() {
           <p className="text-xs text-white/75">Votre compte est prêt.</p>
           <button
             type="button"
-            onClick={() => router.push("/")}
+            onClick={() => router.push(destinationFinale)}
             className="w-full rounded-full bg-white py-3 text-xs font-black text-black"
           >
             Continuer →
@@ -432,7 +444,7 @@ function InscriptionContent() {
   return (
     <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] p-4 pb-20">
       <div className="flex items-center justify-between text-xs mb-3">
-        <Link href="/auth" className="font-bold text-[#6C3CE0]">
+        <Link href="/connexion" className="font-bold text-[#6C3CE0]">
           ← Connexion
         </Link>
       </div>
