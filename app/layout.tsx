@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
 import { GlobalBridgeProvider } from "./GlobalBridgeProvider";
+import SplashScreen from "./components/SplashScreen";
 
 export const metadata: Metadata = {
   title: "WENZE WENZE BUSINESS - Achetez, Vendez, Gagnez à Kinshasa",
@@ -80,6 +81,7 @@ export default function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: BRIDGE_SYNC_SCRIPT }} />
       </head>
       <body className="bg-gray-50 antialiased min-h-screen">
+        <SplashScreen />
         <GlobalBridgeProvider>{children}</GlobalBridgeProvider>
       </body>
     </html>
