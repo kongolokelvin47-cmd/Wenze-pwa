@@ -205,13 +205,9 @@ export default function ProfilPage() {
       (sum: number, a: any) => sum + Number(a.prixUSD || a.prix || 0),
       0
     );
-    const recommandeesCount = annonces.filter(
-      (a: any) => a.recommandeParDG === true
-    ).length;
 
     return {
       valeurCatalogueUsd,
-      recommandeesCount,
       servicesCount: mesServices.length,
       demandesCount: demandes.length,
       panierCount,
@@ -238,17 +234,15 @@ export default function ProfilPage() {
     compte.typeCompte || compte.type_compte || compte.role
   );
   const metaCompte = getTypeCompteMeta(typeCompte);
-  const roleBrut = String(compte.role || "").toLowerCase();
 
   const estAcheteur = typeCompte === "acheteur";
   const estDetail = typeCompte === "detail";
   const estGrossiste = typeCompte === "grossiste";
   const estPrestataire = typeCompte === "prestataire";
   const estVendeurOuGrossiste = estDetail || estGrossiste;
-  const estDG = compte.roleAdmin === "dg" || roleBrut === "dg";
-  const peutInviter =
-    !estDG &&
-    ["acheteur", "detail", "grossiste", "prestataire"].includes(typeCompte);
+  const peutInviter = ["acheteur", "detail", "grossiste", "prestataire"].includes(
+    typeCompte
+  );
 
   return (
     <div className="max-w-[430px] mx-auto min-h-screen bg-[#FFFBF0] pb-24">
@@ -262,11 +256,6 @@ export default function ProfilPage() {
         <div className="flex-1 min-w-0">
           <h1 className="font-black text-[16px] truncate">Mon profil</h1>
         </div>
-        {estDG ? (
-          <span className="text-[10px] px-3 py-1 rounded-full font-bold bg-red-600 text-white">
-            DG
-          </span>
-        ) : null}
         {ab && ab.badge ? (
           <span className="text-[10px] px-3 py-1 rounded-full font-bold bg-black text-white">
             {ab.badge}
@@ -284,7 +273,6 @@ export default function ProfilPage() {
           </div>
         ) : null}
 
-        {/* ===== CARTE PROFIL ===== */}
         <div className="bg-white border-2 border-black rounded-[24px] p-5">
           <div className="flex gap-4 items-center">
             <div className="relative shrink-0">
@@ -372,7 +360,7 @@ export default function ProfilPage() {
                   <p className="text-[9px] text-gray-500">Commandes</p>
                 </Link>
                 <Link
-                  href="/favoris"
+                  href="/profil/favoris"
                   className="bg-[#FFFBF0] rounded-xl py-2.5 block"
                 >
                   <p className="font-black text-[16px]">❤️</p>
@@ -481,7 +469,6 @@ export default function ProfilPage() {
           ) : null}
         </div>
 
-        {/* ===== RÉSUMÉ RAPIDE ===== */}
         <div className="bg-white border rounded-2xl p-4">
           <div className="grid grid-cols-2 gap-2">
             <div className="bg-[#FFFBF0] border rounded-xl p-3">
@@ -512,26 +499,6 @@ export default function ProfilPage() {
             </div>
           </div>
         </div>
-
-        {estDG ? (
-          <div className="bg-black text-white rounded-2xl p-4">
-            <p className="font-black text-[13px]">Espace DG</p>
-            <div className="grid grid-cols-2 gap-2 mt-3">
-              <Link
-                href="/dg-prive"
-                className="bg-white text-black py-2.5 rounded-full text-[11px] font-black text-center"
-              >
-                Bureau DG
-              </Link>
-              <Link
-                href="/"
-                className="bg-yellow-400 text-black py-2.5 rounded-full text-[11px] font-black text-center"
-              >
-                Accueil
-              </Link>
-            </div>
-          </div>
-        ) : null}
 
         {estGrossiste ? (
           <div className="bg-orange-50 border border-orange-200 rounded-2xl p-4">
