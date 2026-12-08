@@ -566,13 +566,18 @@ export function deconnecter(): void {
   try {
     window.localStorage.removeItem(CLE_USER);
     window.localStorage.removeItem(CLE_SESSION);
+    window.dispatchEvent(new Event("wenze-update"));
+    const sb = supabaseSingleton || createClient();
+    if (sb?.auth?.signOut) {
+      void sb.auth.signOut().catch(() => {});
+    }
   } catch {}
 }
 
-export function quitterSession(redirectTo = "/"): void {
+export function quitterSession(redirectTo = "/connexion"): void {
   deconnecter();
   if (estNavigateur()) {
-    window.location.href = cheminSur(redirectTo);
+    window.location.href = cheminSur(redirectTo || "/connexion");
   }
 }
 
@@ -1664,23 +1669,23 @@ export function getKeepDates(annonce: any) {
 
 export const ROLES = {
   acheteur: {
-    canPublish: true,
+    canPublish: false,
     canPublishOccasionnel: true,
     canPublishBoutique: false,
     maxAnnonces: MAX_ANNONCES_ACTIVES,
     freemium: false,
     prix: 0,
-    needsPayment: false,
+    needsPayment: true,
     badge: "🛍️ Acheteur",
   },
   client: {
-    canPublish: true,
+    canPublish: false,
     canPublishOccasionnel: true,
     canPublishBoutique: false,
     maxAnnonces: MAX_ANNONCES_ACTIVES,
     freemium: false,
     prix: 0,
-    needsPayment: false,
+    needsPayment: true,
     badge: "🛍️ Acheteur",
   },
   detail: {
