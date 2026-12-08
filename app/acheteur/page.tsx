@@ -2,16 +2,17 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { lireSession } from "@/lib/connexion";
+import { lireSession, sauverCompte } from "@/lib/connexion";
+import { normalizeTypeCompte, type TypeCompteWenze } from "@/lib/categories";
 import {
   getGrilleTarifaireComplete,
   usd,
   toCDFString,
 } from "@/lib/paiement";
 
-type PorteeLogistique = "QUARTIER" | "COMMUNE_PROVINCE" | "PAYS_INTERNATIONAL";
+type PorteeLogistique = "QUARTIER" | "COMMUNE_PROVINCE" | "TOUTES_ZONES";
 type TypeVisibleAcheteur = "TOUS" | "DETAIL" | "PRESTATAIRE";
-type TypeEspacePro = "detail" | "grossiste" | "prestataire";
+type TypeEspacePro = Exclude<TypeCompteWenze, "acheteur">;
 
 function cleanWa(n: unknown): string {
   return (n ?? "").toString().replace(/[^0-9]/g, "").replace(/^0+/, "");
@@ -41,57 +42,45 @@ function safeParseList(key: string): any[] {
 }
 
 function estAcheteurPur(user: any): boolean {
-  const role = String(user?.role || user?.user_type || "client")
-    .trim()
-    .toLowerCase();
+  const typeNorm = normalizeTypeCompte(
+    user?.typeCompte || user?.type_compte || user?.role || "acheteur"
+  );
   const aBoutique = Boolean(
     user?.aBoutique ||
       user?.boutique_id ||
       user?.nomBoutique ||
       user?.nomEtablissement ||
-      ["vendeur", "grossiste", "prestataire", "boutique"].includes(role)
+      typeNorm !== "acheteur"
   );
-  return !aBoutique && (role === "client" || role === "acheteur" || role === "");
+  return !aBoutique && typeNorm === "acheteur";
 }
 
-function estVisibleDansRecherchePublique(profilOuAnnonce: any): boolean {
-  const role = String(
-    profilOuAnnonce?.role ||
-      profilOuAnnonce?.user_type ||
-      profilOuAnnonce?.typeCompte ||
-      ""
-  )
-    .trim()
-    .toLowerCase();
-
+function estVisibleDansRecherchePublique(item: any): boolean {
+  const typeNorm = normalizeTypeCompte(
+    item?.typeCompte || item?.type_compte || item?.role || ""
+  );
   if (
-    (role === "client" ||
-      role === "acheteur" ||
-      profilOuAnnonce?.estAcheteur === true) &&
-    !profilOuAnnonce?.aBoutique
+    (typeNorm === "acheteur" || item?.estAcheteur === true) &&
+    !item?.aBoutique
   ) {
     return false;
   }
-
-  return true;
+  return (
+    item?.is_visible !== false &&
+    item?.is_public !== false &&
+    item?.masque !== true
+  );
 }
 
 function classifierOffreDetailOuPrestataire(
   item: any
 ): "DETAIL" | "PRESTATAIRE" | null {
   if (!estVisibleDansRecherchePublique(item)) return null;
-  if (
-    item?.is_visible === false ||
-    item?.is_public === false ||
-    item?.masque === true
-  ) {
-    return null;
-  }
 
   const typeOffre = String(
-    item?.typeAnnonce ||
+    item?.typeCompte ||
+      item?.typeAnnonce ||
       item?.typeOffre ||
-      item?.typeEspacePro ||
       item?.categorie ||
       item?.type ||
       ""
@@ -126,23 +115,9 @@ export default function AcheteurPage() {
   );
   const [annonces, setAnnonces] = useState<any[]>([]);
 
-  const [inscriptionRapide, setInscriptionRapide] = useState({
-    nom: "",
-    telephone: "",
-    quartier: "",
-    commune: "Gombe",
-    province: "Kinshasa",
-    pays: "RD Congo",
-  });
-  const [messageStatut, setMessageStatut] = useState<string>("");
-
-  const [creationPro, setCreationPro] = useState({
-    nomBoutique: "",
-    typeEspace: "detail" as TypeEspacePro,
-    descriptionOffre: "",
-    prixUSD: "10",
-  });
-  const [messagePro, setMessagePro] = useState<string>("");
+  const [nomBoutique, setNomBoutique] = useState("");
+  const [typeEspace, setTypeEspace] = useState<TypeEspacePro>("detail");
+  const [messagePro, setMessagePro] = useState("");
 
   const [requete, setRequete] = useState("");
   const [porteeLogistique, setPorteeLogistique] =
@@ -151,7 +126,6 @@ export default function AcheteurPage() {
   const [zoneQuartier, setZoneQuartier] = useState("");
   const [zoneCommune, setZoneCommune] = useState("Gombe");
   const [zoneProvince, setZoneProvince] = useState("Kinshasa");
-  const [zonePays, setZonePays] = useState("RD Congo");
 
   const synchroniserLocal = useCallback(() => {
     if (typeof window === "undefined") return;
@@ -162,7 +136,6 @@ export default function AcheteurPage() {
       setZoneQuartier((prev) => prev || String(localU.quartier || ""));
       setZoneCommune((prev) => prev || String(localU.commune || "Gombe"));
       setZoneProvince((prev) => prev || String(localU.province || "Kinshasa"));
-      setZonePays((prev) => prev || String(localU.pays || "RD Congo"));
     }
     setAnnonces(safeParseList("wenze_annonces_list"));
   }, []);
@@ -179,177 +152,50 @@ export default function AcheteurPage() {
     };
   }, [synchroniserLocal]);
 
-  const inscrireAcheteurTempsReel = (e: React.FormEvent) => {
+  const migrerVersEspacePro = (e: React.FormEvent) => {
     e.preventDefault();
     if (typeof window === "undefined") return;
-    const nomClean = inscriptionRapide.nom.trim();
-    const waClean = cleanWa(inscriptionRapide.telephone);
-    if (!nomClean || !waClean) {
-      setMessageStatut("Nom et numéro WhatsApp requis.");
+
+    const nomClean = nomBoutique.trim();
+    if (!nomClean) {
+      setMessagePro("Indiquez le nom de votre boutique ou espace pro.");
       return;
     }
-
-    const nouveauAcheteur = {
-      id: `ach_${waClean || Date.now()}`,
-      nom: nomClean,
-      telephone: inscriptionRapide.telephone.trim(),
-      whatsapp: waClean,
-      ownerWhatsapp: waClean,
-      role: "acheteur",
-      user_type: "client",
-      estAcheteur: true,
-      aBoutique: false,
-      searchable: false,
-      quartier: inscriptionRapide.quartier.trim(),
-      commune: inscriptionRapide.commune.trim() || "Kinshasa",
-      province: inscriptionRapide.province.trim() || "Kinshasa",
-      pays: inscriptionRapide.pays.trim() || "RD Congo",
-      inscritLe: new Date().toISOString(),
-    };
-
-    try {
-      window.localStorage.setItem("wenze_user", JSON.stringify(nouveauAcheteur));
-      const allUsers = safeParseList("wenze_all_users").filter(
-        (u: any) =>
-          cleanWa(u?.ownerWhatsapp || u?.whatsapp || u?.telephone) !== waClean
-      );
-      window.localStorage.setItem(
-        "wenze_all_users",
-        JSON.stringify([nouveauAcheteur, ...allUsers].slice(0, 100))
-      );
-    } catch {}
-
-    setUser(nouveauAcheteur);
-    setZoneQuartier(nouveauAcheteur.quartier);
-    setZoneCommune(nouveauAcheteur.commune);
-    setZoneProvince(nouveauAcheteur.province);
-    setZonePays(nouveauAcheteur.pays);
-    setMessageStatut("Profil acheteur enregistré.");
-  };
-
-  const creerEspaceProBoutique = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (typeof window === "undefined") return;
 
     const baseUser = user || lireUtilisateurLocal();
     const waClean = cleanWa(
-      baseUser?.ownerWhatsapp ||
-        baseUser?.whatsapp ||
-        baseUser?.telephone ||
-        inscriptionRapide.telephone
+      baseUser?.ownerWhatsapp || baseUser?.whatsapp || baseUser?.telephone
     );
-    const nomBoutiqueClean = creationPro.nomBoutique.trim();
-
-    if (!nomBoutiqueClean) {
-      setMessagePro("Indiquez le nom de la boutique ou de l'espace pro.");
-      return;
-    }
-
-    const roleCible =
-      creationPro.typeEspace === "grossiste"
-        ? "grossiste"
-        : creationPro.typeEspace === "prestataire"
-        ? "prestataire"
-        : "vendeur";
-
-    const typeAnnoncePro =
-      creationPro.typeEspace === "grossiste"
-        ? "gros"
-        : creationPro.typeEspace === "prestataire"
-        ? "prestataire"
-        : "detail";
 
     const profilProMaj = {
       ...(baseUser || {}),
       id: baseUser?.id || `pro_${waClean || Date.now()}`,
-      nom: baseUser?.nom || inscriptionRapide.nom.trim() || nomBoutiqueClean,
-      nomBoutique: nomBoutiqueClean,
-      nomEtablissement: nomBoutiqueClean,
+      nom: baseUser?.nom || nomClean,
+      nomBoutique: nomClean,
+      nomEtablissement: nomClean,
       whatsapp: waClean || baseUser?.whatsapp || "",
       ownerWhatsapp: waClean || baseUser?.ownerWhatsapp || "",
-      role: roleCible,
-      user_type: roleCible,
+      typeCompte: typeEspace,
+      role: typeEspace,
+      user_type: typeEspace,
       aBoutique: true,
       estAcheteur: false,
       searchable: true,
-      quartier:
-        baseUser?.quartier || inscriptionRapide.quartier.trim() || zoneQuartier,
-      commune:
-        baseUser?.commune ||
-        inscriptionRapide.commune.trim() ||
-        zoneCommune ||
-        "Gombe",
-      province:
-        baseUser?.province ||
-        inscriptionRapide.province.trim() ||
-        zoneProvince ||
-        "Kinshasa",
-      pays:
-        baseUser?.pays ||
-        inscriptionRapide.pays.trim() ||
-        zonePays ||
-        "RD Congo",
+      quartier: baseUser?.quartier || zoneQuartier.trim(),
+      commune: baseUser?.commune || zoneCommune.trim() || "Gombe",
+      province: baseUser?.province || zoneProvince.trim() || "Kinshasa",
       espaceProCreeLe: new Date().toISOString(),
     };
 
-    const prixVal = Math.max(0, Number(creationPro.prixUSD || 0));
-    const nouvelleVitrinePro = {
-      id: `bout_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-      titre:
-        creationPro.descriptionOffre.trim() ||
-        `${nomBoutiqueClean} — Espace Pro`,
-      nom: nomBoutiqueClean,
-      vendeur: nomBoutiqueClean,
-      nomBoutique: nomBoutiqueClean,
-      whatsapp: profilProMaj.whatsapp,
-      ownerWhatsapp: profilProMaj.ownerWhatsapp,
-      role: roleCible,
-      aBoutique: true,
-      searchable: true,
-      typeAnnonce: typeAnnoncePro,
-      typeOffre: typeAnnoncePro,
-      prixUSD: prixVal,
-      prix: prixVal,
-      quartier: profilProMaj.quartier,
-      commune: profilProMaj.commune,
-      province: profilProMaj.province,
-      pays: profilProMaj.pays,
-      is_visible: true,
-      is_public: true,
-      createdAt: new Date().toISOString(),
-    };
-
     try {
+      sauverCompte(profilProMaj);
       window.localStorage.setItem("wenze_user", JSON.stringify(profilProMaj));
-      const allUsers = safeParseList("wenze_all_users").filter(
-        (u: any) =>
-          cleanWa(u?.ownerWhatsapp || u?.whatsapp || u?.telephone) !== waClean
-      );
-      window.localStorage.setItem(
-        "wenze_all_users",
-        JSON.stringify([profilProMaj, ...allUsers].slice(0, 100))
-      );
-
-      const currentAnnonces = safeParseList("wenze_annonces_list");
-      const nextAnnonces = [nouvelleVitrinePro, ...currentAnnonces].slice(
-        0,
-        50
-      );
-      window.localStorage.setItem(
-        "wenze_annonces_list",
-        JSON.stringify(nextAnnonces)
-      );
-      setAnnonces(nextAnnonces);
+      window.dispatchEvent(new Event("wenze-update"));
     } catch {}
 
     setUser(profilProMaj);
-    setCreationPro({
-      nomBoutique: "",
-      typeEspace: "detail",
-      descriptionOffre: "",
-      prixUSD: "10",
-    });
-    setMessagePro(`Boutique "${nomBoutiqueClean}" créée.`);
+    setNomBoutique("");
+    setMessagePro(`Espace "${nomClean}" activé (${typeEspace}).`);
   };
 
   const acheteurPur = estAcheteurPur(user);
@@ -359,7 +205,6 @@ export default function AcheteurPage() {
     const qQuartier = zoneQuartier.trim().toLowerCase();
     const qCommune = zoneCommune.trim().toLowerCase();
     const qProvince = zoneProvince.trim().toLowerCase();
-    const qPays = zonePays.trim().toLowerCase();
 
     return annonces
       .map((item) => {
@@ -375,7 +220,6 @@ export default function AcheteurPage() {
         const itemQuartier = String(item?.quartier || "").toLowerCase();
         const itemCommune = String(item?.commune || "").toLowerCase();
         const itemProvince = String(item?.province || "").toLowerCase();
-        const itemPays = String(item?.pays || "rd congo").toLowerCase();
 
         if (
           q &&
@@ -404,10 +248,6 @@ export default function AcheteurPage() {
           const okComm = !qCommune || itemCommune.includes(qCommune);
           const okProv = !qProvince || itemProvince.includes(qProvince);
           if (!okComm && !okProv) return null;
-        } else if (porteeLogistique === "PAYS_INTERNATIONAL") {
-          if (qPays && !itemPays.includes(qPays) && priorite === 3) {
-            // Maintient l'accès à l'international
-          }
         }
 
         return {
@@ -427,7 +267,6 @@ export default function AcheteurPage() {
     zoneQuartier,
     zoneCommune,
     zoneProvince,
-    zonePays,
   ]);
 
   const offresOccasionnelles = useMemo(
@@ -452,6 +291,14 @@ export default function AcheteurPage() {
           </p>
         </div>
         <div className="flex gap-2">
+          {!user && (
+            <Link
+              href="/inscription?type=acheteur"
+              className="text-xs font-black px-3 py-2 rounded-xl bg-orange-500 text-white"
+            >
+              S&apos;inscrire
+            </Link>
+          )}
           <Link
             href="/panier"
             className="text-xs font-black px-3 py-2 rounded-xl text-white"
@@ -468,163 +315,44 @@ export default function AcheteurPage() {
         </div>
       </header>
 
-      {/* INSCRIPTION RAPIDE */}
-      <section
-        className="p-4 rounded-2xl border shadow-sm space-y-3"
-        style={{ background: "var(--wenze-surface, #FFFFFF)" }}
-      >
-        <h2 className="font-black text-sm">⚡ Inscription Acheteur</h2>
-
-        <form
-          onSubmit={inscrireAcheteurTempsReel}
-          className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs"
-        >
-          <input
-            value={inscriptionRapide.nom}
-            onChange={(e) =>
-              setInscriptionRapide({ ...inscriptionRapide, nom: e.target.value })
-            }
-            placeholder="Nom complet"
-            className="border rounded-xl px-3 py-2 bg-white"
-          />
-          <input
-            value={inscriptionRapide.telephone}
-            onChange={(e) =>
-              setInscriptionRapide({
-                ...inscriptionRapide,
-                telephone: e.target.value,
-              })
-            }
-            placeholder="WhatsApp (+243...)"
-            className="border rounded-xl px-3 py-2 bg-white"
-          />
-          <input
-            value={inscriptionRapide.quartier}
-            onChange={(e) =>
-              setInscriptionRapide({
-                ...inscriptionRapide,
-                quartier: e.target.value,
-              })
-            }
-            placeholder="1. Quartier"
-            className="border rounded-xl px-3 py-2 bg-white"
-          />
-          <input
-            value={inscriptionRapide.commune}
-            onChange={(e) =>
-              setInscriptionRapide({
-                ...inscriptionRapide,
-                commune: e.target.value,
-              })
-            }
-            placeholder="2. Commune"
-            className="border rounded-xl px-3 py-2 bg-white"
-          />
-          <input
-            value={inscriptionRapide.province}
-            onChange={(e) =>
-              setInscriptionRapide({
-                ...inscriptionRapide,
-                province: e.target.value,
-              })
-            }
-            placeholder="Province"
-            className="border rounded-xl px-3 py-2 bg-white"
-          />
-          <div className="flex gap-2">
-            <input
-              value={inscriptionRapide.pays}
-              onChange={(e) =>
-                setInscriptionRapide({
-                  ...inscriptionRapide,
-                  pays: e.target.value,
-                })
-              }
-              placeholder="Pays"
-              className="flex-1 border rounded-xl px-3 py-2 bg-white"
-            />
-            <button
-              type="submit"
-              className="px-4 py-2 rounded-xl font-black text-white shrink-0"
-              style={{ background: "var(--wenze-btn, #111111)" }}
-            >
-              Valider
-            </button>
-          </div>
-        </form>
-
-        {messageStatut ? (
-          <p className="text-xs font-bold text-emerald-700">{messageStatut}</p>
-        ) : null}
-      </section>
-
-      {/* CRÉATION D'ESPACE PRO / BOUTIQUE */}
+      {/* MIGRATION VERS ESPACE PRO */}
       <section
         className="p-4 rounded-2xl border shadow-sm space-y-3"
         style={{ background: "var(--wenze-surface, #FFFFFF)" }}
       >
         <div>
-          <h2 className="font-black text-sm">🏪 Créer un Espace Pro</h2>
+          <h2 className="font-black text-sm">🏪 Ouvrir un Espace Pro</h2>
           <p className="text-xs text-gray-500">
-            Activez votre boutique (détail, grossiste ou prestataire).
+            Migrez votre compte acheteur vers une boutique (détail, grossiste ou
+            prestataire).
           </p>
         </div>
 
         <form
-          onSubmit={creerEspaceProBoutique}
-          className="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs"
+          onSubmit={migrerVersEspacePro}
+          className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs"
         >
           <input
-            value={creationPro.nomBoutique}
-            onChange={(e) =>
-              setCreationPro({ ...creationPro, nomBoutique: e.target.value })
-            }
-            placeholder="Nom de la boutique"
+            value={nomBoutique}
+            onChange={(e) => setNomBoutique(e.target.value)}
+            placeholder="Nom de la boutique ou service"
             className="border rounded-xl px-3 py-2 bg-white"
           />
           <select
-            value={creationPro.typeEspace}
-            onChange={(e) =>
-              setCreationPro({
-                ...creationPro,
-                typeEspace: e.target.value as TypeEspacePro,
-              })
-            }
+            value={typeEspace}
+            onChange={(e) => setTypeEspace(e.target.value as TypeEspacePro)}
             className="border rounded-xl px-3 py-2 bg-white font-bold"
           >
             <option value="detail">Vente en détail</option>
-            <option value="grossiste">Grossiste</option>
+            <option value="grossiste">Vente en gros et autres</option>
             <option value="prestataire">Prestataire de service</option>
           </select>
-          <input
-            value={creationPro.descriptionOffre}
-            onChange={(e) =>
-              setCreationPro({
-                ...creationPro,
-                descriptionOffre: e.target.value,
-              })
-            }
-            placeholder="Produit ou service"
-            className="border rounded-xl px-3 py-2 bg-white"
-          />
-          <div className="flex gap-2">
-            <input
-              type="number"
-              step="0.5"
-              value={creationPro.prixUSD}
-              onChange={(e) =>
-                setCreationPro({ ...creationPro, prixUSD: e.target.value })
-              }
-              placeholder="Prix ($)"
-              className="w-24 border rounded-xl px-2.5 py-2 bg-white font-bold"
-            />
-            <button
-              type="submit"
-              className="flex-1 px-3 py-2 rounded-xl font-black text-white bg-orange-500"
-            >
-              Créer
-            </button>
-          </div>
+          <button
+            type="submit"
+            className="px-4 py-2 rounded-xl font-black text-white bg-orange-500"
+          >
+            Activer l&apos;espace pro
+          </button>
         </form>
 
         {messagePro ? (
@@ -638,10 +366,10 @@ export default function AcheteurPage() {
         style={{ background: "var(--wenze-surface, #FFFFFF)" }}
       >
         <div>
-          <h2 className="font-black text-sm">🎟️ Formules Occasionnelles</h2>
+          <h2 className="font-black text-sm">🎟️ Options Occasionnelles</h2>
           <p className="text-xs text-gray-500">
             {acheteurPur
-              ? "Options occasionnelles disponibles pour votre profil."
+              ? "Accès aux options occasionnelles (abonnement ordinaire réservé aux espaces pro)."
               : "Espace pro actif."}
           </p>
         </div>
@@ -674,7 +402,7 @@ export default function AcheteurPage() {
         </div>
       </section>
 
-      {/* MOTEUR DE RECHERCHE LOGISTIQUE */}
+      {/* RECHERCHE DÉTAIL & PRESTATAIRES */}
       <section
         className="p-4 rounded-2xl border shadow-sm space-y-3"
         style={{ background: "var(--wenze-surface, #FFFFFF)" }}
@@ -688,7 +416,7 @@ export default function AcheteurPage() {
             [
               { id: "QUARTIER", label: "1. Quartier" },
               { id: "COMMUNE_PROVINCE", label: "2. Commune & Province" },
-              { id: "PAYS_INTERNATIONAL", label: "3. Pays / International" },
+              { id: "TOUTES_ZONES", label: "3. Toutes zones" },
             ] as const
           ).map((p) => (
             <button
@@ -729,12 +457,12 @@ export default function AcheteurPage() {
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-5 gap-2 text-xs">
+        <div className="grid grid-cols-1 sm:grid-cols-4 gap-2 text-xs">
           <input
             value={requete}
             onChange={(e) => setRequete(e.target.value)}
-            placeholder="Mot-clé..."
-            className="sm:col-span-2 border rounded-xl px-3 py-2 bg-white"
+            placeholder="Produit, service ou mot-clé..."
+            className="border rounded-xl px-3 py-2 bg-white"
           />
           <input
             value={zoneQuartier}
@@ -779,8 +507,7 @@ export default function AcheteurPage() {
                     <p className="text-[11px] text-gray-500 mt-1">
                       {off.quartier ? `Q/ ${off.quartier} • ` : ""}
                       {off.commune || "Kinshasa"} •{" "}
-                      {off.province || "Kinshasa"} •{" "}
-                      {off.pays || "RD Congo"}
+                      {off.province || "Kinshasa"}
                     </p>
                   </div>
                   <div className="text-right">
